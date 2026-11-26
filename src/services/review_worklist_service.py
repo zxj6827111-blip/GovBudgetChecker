@@ -38,6 +38,10 @@ _WORKLIST_SUMMARY_CACHE_MAX_SIZE = max(
     2048,
     int(os.getenv("WORKLIST_SUMMARY_CACHE_MAX_SIZE", "16384") or 16384),
 )
+_WORKLIST_Q2_BATCH_SIZE = max(
+    20,
+    int(os.getenv("WORKLIST_Q2_BATCH_SIZE", "100") or 100),
+)
 _WORKLIST_SUMMARY_CACHE_FILENAME = ".review_worklist_cache.json"
 _WORKLIST_SUMMARY_CACHE: Dict[Tuple[str, str], Dict[str, Any]] = {}
 _WORKLIST_CACHE_LOCK = threading.RLock()
@@ -79,6 +83,19 @@ def _disk_cache_path() -> Any:
     return runtime.UPLOAD_ROOT / _WORKLIST_SUMMARY_CACHE_FILENAME
 
 
+def _freeze_sig(value: Any) -> Any:
+    """将磁盘反序列化后的嵌套 list 递归转为 tuple，保证与内存签名逐层可比。"""
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_sig(item) for item in value)
+    return value
+
+
+def _thaw_sig(value: Any) -> Any:
+    if isinstance(value, (list, tuple)):
+        return [_thaw_sig(item) for item in value]
+    return value
+
+
 def _ensure_disk_cache_loaded(scope: str) -> None:
     global _DISK_CACHE_LOADED
     if scope != "pg" or _is_testing_env():
@@ -100,7 +117,7 @@ def _ensure_disk_cache_loaded(scope: str) -> None:
             key = (scope, str(slot_id))
             if key not in _WORKLIST_SUMMARY_CACHE:
                 _WORKLIST_SUMMARY_CACHE[key] = {
-                    "sig": tuple(entry["sig"]),
+                    "sig": _freeze_sig(entry["sig"]),
                     "pending_findings": entry.get("pending_findings"),
                     "pending_checks": entry.get("pending_checks"),
                 }
@@ -114,7 +131,7 @@ def _persist_disk_cache(scope: str) -> None:
     with _WORKLIST_CACHE_LOCK:
         entries = {
             slot_id: {
-                "sig": list(entry["sig"]),
+                "sig": _thaw_sig(entry["sig"]),
                 "pending_findings": entry.get("pending_findings"),
                 "pending_checks": entry.get("pending_checks"),
             }
@@ -266,10 +283,10 @@ def _lookup_cached_runs(
     scope: str,
     targets: Sequence[Tuple[Dict[str, Any], List[Dict[str, Any]], Dict[str, Any]]],
     decisions_by_session: Dict[str, List[Dict[str, Any]]],
-) -> Tuple[Dict[str, Dict[str, Any]], List[Tuple[Dict[str, Any], List[Dict[str, Any]], Dict[str, Any], Optional[Tuple[Any, ...]]]]]:
+) -> Tuple[Dict[str, Dict[str, Any]], List[Tuple[Dict[str, Any], List[Dict[str, Any]], Dict[str, Any]]]]:
     _ensure_disk_cache_loaded(scope)
     cached_hits: Dict[str, Dict[str, Any]] = {}
-    misses: List[Tuple[Dict[str, Any], List[Dict[str, Any]], Dict[str, Any], Optional[Tuple[Any, ...]]]] = []
+    misses: List[Tuple[Dict[str, Any], List[Dict[str, Any]], Dict[str, Any]]] = []
     for run, history, session_state in targets:
         slot_id = str(run["slot_id"])
         if _is_run_cacheable(run):
@@ -283,21 +300,19 @@ def _lookup_cached_runs(
                     "pending_checks": hit.get("pending_checks"),
                 }
                 continue
-            misses.append((run, history, session_state, sig))
-        else:
-            misses.append((run, history, session_state, None))
+        misses.append((run, history, session_state))
     return cached_hits, misses
 
 
 def _compute_missed_summaries(
     scope: str,
-    missed_candidates: Sequence[Tuple[Dict[str, Any], List[Dict[str, Any]], Optional[Tuple[Any, ...]]]],
+    missed_candidates: Sequence[Tuple[Dict[str, Any], List[Dict[str, Any]]]],
     decisions_by_session: Dict[str, List[Dict[str, Any]]],
 ) -> Tuple[List[Tuple[Dict[str, Any], Dict[str, Any]]], bool]:
     """在单次线程池调用中批量装载工作流快照、预解码 JSON 并计算摘要。"""
     completed_job_ids = [
         str(row.get("job_uuid") or "")
-        for row, _history, _sig in missed_candidates
+        for row, _history in missed_candidates
         if row.get("job_uuid")
         and row.get("result_id") is not None
         and normalize_job_status(row.get("status")) in COMPLETED_JOB_STATUSES
@@ -305,7 +320,7 @@ def _compute_missed_summaries(
     snapshots = load_worklist_problem_snapshots(completed_job_ids)
     computed: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
     dirty_cache = False
-    for row, history, pre_sig in missed_candidates:
+    for row, history in missed_candidates:
         for field in ("metadata", "ai_findings", "rule_findings", "merged_result"):
             if field in row and isinstance(row[field], str):
                 row[field] = _json_value(row[field])
@@ -325,14 +340,17 @@ def _compute_missed_summaries(
         )
         computed.append((row, summary))
         if analysis.completed and _is_run_cacheable(row):
-            sig = pre_sig or _build_cache_signature(
+            post_session_state = resolve_worklist_session_state(
                 row,
-                [
-                    d
-                    for s in history
-                    for d in decisions_by_session.get(s["review_session_id"], [])
-                ],
+                document_version_id=analysis.document_version_id,
+                job_uuid=analysis.job_uuid,
+                analysis_revision=analysis.analysis_revision,
+                completed=analysis.completed,
+                history=history,
             )
+            eff_id = post_session_state.get("effective_session_id")
+            eff_decisions = decisions_by_session.get(eff_id, []) if eff_id else []
+            sig = _build_cache_signature(row, eff_decisions)
             _remember_cached_summary(
                 scope,
                 str(row["slot_id"]),
@@ -341,8 +359,6 @@ def _compute_missed_summaries(
                 summary.get("pending_checks"),
             )
             dirty_cache = True
-    if dirty_cache:
-        _persist_disk_cache(scope)
     return computed, dirty_cache
 
 
@@ -497,10 +513,12 @@ async def _hydrate_run_summaries(
             }
 
     vanished_slots: Set[str] = set()
-    if misses:
-        missed_ids = [int(run["id"]) for run, _h, _s, _sig in misses]
-        # 第二段：只为缓存未命中的当前运行取摘要要读的字段与分析结论；
-        # 非当前运行与已缓存运行不再传输。
+    any_dirty = False
+    for offset in range(0, len(misses), _WORKLIST_Q2_BATCH_SIZE):
+        chunk = misses[offset : offset + _WORKLIST_Q2_BATCH_SIZE]
+        missed_ids = [int(run["id"]) for run, _h, _s in chunk]
+        # 第二段：分批为缓存未命中的当前运行取摘要要读的字段与分析结论，
+        # 控制全量预热峰值内存；非当前运行与已缓存运行不再传输。
         details = await conn.fetch(
             f"""SELECT j.id, j.status, j.analysis_revision, j.analysis_result_fingerprint,
                        {_RUN_SUMMARY_METADATA_PROJECTION},
@@ -510,18 +528,19 @@ async def _hydrate_run_summaries(
             missed_ids,
         )
         details_by_job = {int(row["id"]): dict(row) for row in details}
-        missed_candidates: List[Tuple[Dict[str, Any], List[Dict[str, Any]], Optional[Tuple[Any, ...]]]] = []
-        for run, history, _session_state, sig in misses:
+        missed_candidates: List[Tuple[Dict[str, Any], List[Dict[str, Any]]]] = []
+        for run, history, _session_state in chunk:
             detail = details_by_job.get(int(run["id"]))
             if detail is None:
                 vanished_slots.add(str(run["slot_id"]))
                 continue
             merged_run = {**run, **detail}
-            missed_candidates.append((merged_run, history, sig))
+            missed_candidates.append((merged_run, history))
         if missed_candidates:
-            computed, _dirty = await run_in_threadpool(
+            computed, dirty = await run_in_threadpool(
                 _compute_missed_summaries, scope, missed_candidates, decisions_by_session
             )
+            any_dirty = any_dirty or dirty
             for row, summary in computed:
                 slot_id = str(row["slot_id"])
                 summaries_by_slot[slot_id] = {
@@ -530,6 +549,8 @@ async def _hydrate_run_summaries(
                     "_document_version_id": int(row["current_document_version_id"]),
                     "_updated_at": _moment(row.get("updated_at") or row.get("slot_updated_at")),
                 }
+    if any_dirty:
+        await run_in_threadpool(_persist_disk_cache, scope)
     return summaries_by_slot, vanished_slots
 
 

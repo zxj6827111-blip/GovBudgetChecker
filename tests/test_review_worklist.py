@@ -318,3 +318,110 @@ async def test_worklist_page_hydrates_only_visible_page_rows():
     assert page_view["years"] == [2026, 2025]
     assert len(page_view["organizations"]) == 3
     assert page_view["last_review"]["job_id"] == "job-00"
+
+
+@pytest.mark.asyncio
+async def test_disk_cache_roundtrip_preserves_nested_signature_tuples(tmp_path, monkeypatch):
+    from api import runtime
+    from src.services import review_worklist_service as wsvc
+
+    clear_worklist_summary_cache()
+    disk_file = tmp_path / ".review_worklist_cache.json"
+    monkeypatch.setattr(runtime, "UPLOAD_ROOT", tmp_path)
+    monkeypatch.setattr(wsvc, "_disk_cache_path", lambda: disk_file)
+    monkeypatch.setattr(wsvc, "_is_testing_env", lambda: False)
+    monkeypatch.setattr(wsvc, "_cache_scope", lambda _conn: "pg")
+
+    now = datetime(2026, 10, 12, tzinfo=timezone.utc)
+    job_dir = tmp_path / "job-disk"
+    job_dir.mkdir()
+    (job_dir / "status.json").write_text("{}")
+    (job_dir / "ignored_issues.json").write_text('{"issue_ids": []}')
+
+    q2_calls = 0
+
+    class Connection:
+        async def fetch(self, sql, *params):
+            nonlocal q2_calls
+            if "WITH visible_slots" in sql:
+                return [dict(
+                    slot_id="slot-disk", current_document_version_id=12, document_version_id=12,
+                    subject_org_id="unit", subject_org_name="单位", department_name="部门",
+                    fiscal_year=2026, report_kind="budget", original_filename="预算.pdf",
+                    id=2, job_uuid="job-disk", status="done", analysis_revision=2,
+                    analysis_result_fingerprint="fp-disk",
+                    started_at=now, completed_at=now, created_at=now, updated_at=now,
+                    result_id=10, history=[{
+                        "id": "sess-disk", "slot_id": "slot-disk", "document_version_id": 12,
+                        "analysis_job_uuid": "job-disk", "analysis_basis_token": "job-disk:2",
+                        "status": "in_progress", "started_by": "r", "started_at": now.isoformat(),
+                    }],
+                )]
+            if "FROM review_obligation_decisions" in sql:
+                return [{"review_session_id": "sess-disk", "obligation_id": "OBL-1", "decision": "verified_ok"}]
+            if "WHERE j.id = ANY" in sql:
+                q2_calls += 1
+                return [dict(
+                    id=2, status="done", analysis_revision=2,
+                    analysis_result_fingerprint="fp-disk",
+                    metadata={}, result_id=10, ai_findings=[], rule_findings=[], merged_result={},
+                )]
+            raise AssertionError(f"Unexpected query: {sql}")
+
+    await load_review_worklist(Connection(), jobs=[], visible_org_ids=None, job_accessible=lambda _: True, viewer="r")
+    assert q2_calls == 1 and disk_file.is_file()
+
+    # 模拟进程重启：清空内存缓存，从磁盘 JSON 重载带嵌套 tuple 的签名后应 100% 命中缓存。
+    clear_worklist_summary_cache()
+    res = await load_review_worklist(Connection(), jobs=[], visible_org_ids=None, job_accessible=lambda _: True, viewer="r")
+    assert len(res.items) == 1
+    assert q2_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_q1_processing_to_q2_done_caches_under_effective_post_merge_signature():
+    clear_worklist_summary_cache()
+    now = datetime(2026, 10, 12, tzinfo=timezone.utc)
+    q1_done = False
+    q2_calls = 0
+
+    class Connection:
+        async def fetch(self, sql, *params):
+            nonlocal q2_calls
+            if "WITH visible_slots" in sql:
+                return [dict(
+                    slot_id="slot-trans", current_document_version_id=12, document_version_id=12,
+                    subject_org_id="unit", subject_org_name="单位", department_name="部门",
+                    fiscal_year=2026, report_kind="budget", original_filename="预算.pdf",
+                    id=2, job_uuid="job-trans",
+                    status="done" if q1_done else "processing",
+                    analysis_revision=2,
+                    analysis_result_fingerprint="fp-trans" if q1_done else None,
+                    started_at=now, completed_at=now if q1_done else None,
+                    created_at=now, updated_at=now,
+                    result_id=10 if q1_done else None,
+                    history=[{
+                        "id": "sess-old", "slot_id": "slot-trans", "document_version_id": 12,
+                        "analysis_job_uuid": "job-trans", "analysis_basis_token": "job-trans:1",
+                        "status": "invalidated", "started_by": "r", "started_at": now.isoformat(),
+                    }],
+                )]
+            if "FROM review_obligation_decisions" in sql:
+                return [{"review_session_id": "sess-old", "obligation_id": "OBL-1", "decision": "verified_ok"}]
+            if "WHERE j.id = ANY" in sql:
+                q2_calls += 1
+                return [dict(
+                    id=2, status="done", analysis_revision=2,
+                    analysis_result_fingerprint="fp-trans",
+                    metadata={}, result_id=10, ai_findings=[], rule_findings=[], merged_result={},
+                )]
+            raise AssertionError(f"Unexpected query: {sql}")
+
+    conn = Connection()
+    first = await load_review_worklist(conn, jobs=[], visible_org_ids=None, job_accessible=lambda _: True, viewer="r")
+    assert first.items[0].review_status == "invalidated" and q2_calls == 1
+
+    # 下一轮 Q1 也已变成终态，必须直接命中上一步以合并后行写入的缓存（不重查 Q2）。
+    q1_done = True
+    second = await load_review_worklist(conn, jobs=[], visible_org_ids=None, job_accessible=lambda _: True, viewer="r")
+    assert second.items[0].review_status == "invalidated" and q2_calls == 1

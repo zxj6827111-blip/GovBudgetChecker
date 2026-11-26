@@ -147,7 +147,12 @@ export async function fetchReviewWorklistPage(
     d &&
     Array.isArray(d.items) &&
     typeof d.pending_total === "number" &&
+    typeof d.total === "number" &&
+    typeof d.all_total === "number" &&
+    typeof d.page === "number" &&
     typeof d.page_count === "number" &&
+    d.counts !== null &&
+    typeof d.counts === "object" &&
     Array.isArray(d.years) &&
     Array.isArray(d.organizations)
   ) {

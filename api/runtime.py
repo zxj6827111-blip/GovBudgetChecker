@@ -114,6 +114,7 @@ _JOB_SUMMARY_CACHE_MAX_SIZE = max(
     2048,
     int(os.getenv("JOB_SUMMARY_CACHE_MAX_SIZE", "16384") or 16384),
 )
+_JOB_CACHE_LOCK = threading.RLock()
 # 复核判定只影响对应任务的摘要（apply_job_issue_filters 只读本任务的判定）。以全局
 # .issue_workflow.json 的签名做缓存键会让任何一次判定使全部摘要失效，277 个任务冷重建实测约 8 秒。
 _WORKFLOW_JOB_SIGNATURES: Dict[str, Any] = {"file": None, "by_job": {}}
@@ -762,7 +763,8 @@ def update_job_meta(job_dir: Path, patch: Dict[str, Any]) -> None:
 
 def invalidate_job_summary_cache(job_id: str) -> None:
     """Drop cached list summary for a job when sidecar/status changes."""
-    _JOB_SUMMARY_CACHE.pop(job_id, None)
+    with _JOB_CACHE_LOCK:
+        _JOB_SUMMARY_CACHE.pop(job_id, None)
 
 
 def get_structured_ingest_path(job_dir: Path) -> Path:
@@ -2179,18 +2181,20 @@ def _remember_job_access_fields(job_id: str, signature: Any, payload: Dict[str, 
         "signature": signature,
         "fields": {key: payload[key] for key in _JOB_ACCESS_FIELD_KEYS if key in payload},
     }
-    _JOB_ACCESS_FIELDS_CACHE.pop(job_id, None)
-    _JOB_ACCESS_FIELDS_CACHE[job_id] = entry
-    while len(_JOB_ACCESS_FIELDS_CACHE) > _JOB_SUMMARY_CACHE_MAX_SIZE:
-        _JOB_ACCESS_FIELDS_CACHE.pop(next(iter(_JOB_ACCESS_FIELDS_CACHE)))
+    with _JOB_CACHE_LOCK:
+        _JOB_ACCESS_FIELDS_CACHE.pop(job_id, None)
+        _JOB_ACCESS_FIELDS_CACHE[job_id] = entry
+        while len(_JOB_ACCESS_FIELDS_CACHE) > _JOB_SUMMARY_CACHE_MAX_SIZE:
+            _JOB_ACCESS_FIELDS_CACHE.pop(next(iter(_JOB_ACCESS_FIELDS_CACHE)))
     return entry
 
 
 def _remember_job_summary(job_id: str, entry: Dict[str, Any]) -> None:
-    _JOB_SUMMARY_CACHE.pop(job_id, None)
-    _JOB_SUMMARY_CACHE[job_id] = entry
-    while len(_JOB_SUMMARY_CACHE) > _JOB_SUMMARY_CACHE_MAX_SIZE:
-        _JOB_SUMMARY_CACHE.pop(next(iter(_JOB_SUMMARY_CACHE)))
+    with _JOB_CACHE_LOCK:
+        _JOB_SUMMARY_CACHE.pop(job_id, None)
+        _JOB_SUMMARY_CACHE[job_id] = entry
+        while len(_JOB_SUMMARY_CACHE) > _JOB_SUMMARY_CACHE_MAX_SIZE:
+            _JOB_SUMMARY_CACHE.pop(next(iter(_JOB_SUMMARY_CACHE)))
 
 
 def collect_job_summary(job_dir: Path) -> Dict[str, Any]:
@@ -2221,7 +2225,9 @@ def collect_job_summary(job_dir: Path) -> Dict[str, Any]:
     except OSError:
         pass
 
-    existing_cache_entry = _JOB_SUMMARY_CACHE.get(job_dir.name)
+    with _JOB_CACHE_LOCK:
+        raw_cache_entry = _JOB_SUMMARY_CACHE.get(job_dir.name)
+        existing_cache_entry = dict(raw_cache_entry) if raw_cache_entry is not None else None
     pdf_path: Optional[Path] = None
     used_pdf_fast_path = False
     if (
@@ -2303,19 +2309,23 @@ def collect_job_summary(job_dir: Path) -> Dict[str, Any]:
         persistence_mtime_ns,
         persistence_size,
     )
-    cache_entry = _JOB_SUMMARY_CACHE.get(job_dir.name)
-    if cache_entry and cache_entry.get("key") == cache_key:
-        cached_summary = cache_entry.get("summary")
-        if isinstance(cached_summary, dict):
-            if cache_entry.get("dir_mtime_ns") != dir_mtime_ns:
-                cache_entry["dir_mtime_ns"] = dir_mtime_ns
-            _remember_job_summary(job_dir.name, cache_entry)
-            if status_mtime_ns >= 0:
-                access_sig = (status_mtime_ns, status_size)
-                existing_access = _JOB_ACCESS_FIELDS_CACHE.get(job_dir.name)
-                if existing_access is None or existing_access.get("signature") != access_sig:
-                    _remember_job_access_fields(job_dir.name, access_sig, cached_summary)
-            return dict(cached_summary)
+    hit_summary: Optional[Dict[str, Any]] = None
+    with _JOB_CACHE_LOCK:
+        cache_entry = _JOB_SUMMARY_CACHE.get(job_dir.name)
+        if cache_entry and cache_entry.get("key") == cache_key:
+            cached_summary = cache_entry.get("summary")
+            if isinstance(cached_summary, dict):
+                if cache_entry.get("dir_mtime_ns") != dir_mtime_ns:
+                    cache_entry["dir_mtime_ns"] = dir_mtime_ns
+                _remember_job_summary(job_dir.name, cache_entry)
+                if status_mtime_ns >= 0:
+                    access_sig = (status_mtime_ns, status_size)
+                    existing_access = _JOB_ACCESS_FIELDS_CACHE.get(job_dir.name)
+                    if existing_access is None or existing_access.get("signature") != access_sig:
+                        _remember_job_access_fields(job_dir.name, access_sig, cached_summary)
+                hit_summary = dict(cached_summary)
+    if hit_summary is not None:
+        return hit_summary
 
     # 进程重启后内存缓存为空；先试持久化快照。键由文件签名组成，任何来源
     # （status/进度/工作流/结构化入库/持久化状态）变化都会失配，不会读到旧摘要。
@@ -3415,11 +3425,16 @@ def get_job_access_context(job_id: str) -> Dict[str, Any]:
     except OSError as error:
         raise HTTPException(status_code=500, detail="Failed to read job access context") from error
     signature = (stat.st_mtime_ns, stat.st_size)
-    cached = _JOB_ACCESS_FIELDS_CACHE.get(job_id)
-    if cached is not None and cached.get("signature") == signature:
-        _JOB_ACCESS_FIELDS_CACHE.pop(job_id, None)
-        _JOB_ACCESS_FIELDS_CACHE[job_id] = cached
-        return _enrich_job_organization_context(job_id, dict(cached["fields"]))
+    with _JOB_CACHE_LOCK:
+        cached = _JOB_ACCESS_FIELDS_CACHE.get(job_id)
+        if cached is not None and cached.get("signature") == signature:
+            _JOB_ACCESS_FIELDS_CACHE.pop(job_id, None)
+            _JOB_ACCESS_FIELDS_CACHE[job_id] = cached
+            cached_fields = dict(cached["fields"])
+        else:
+            cached_fields = None
+    if cached_fields is not None:
+        return _enrich_job_organization_context(job_id, cached_fields)
 
     if cached is None:
         summary_path = get_job_summary_path(job_dir)
@@ -3603,7 +3618,9 @@ def delete_job(job_id: str) -> Dict[str, Any]:
 
     try:
         _remove_job_dir(job_dir)
-        _JOB_SUMMARY_CACHE.pop(str(job_id), None)
+        with _JOB_CACHE_LOCK:
+            _JOB_SUMMARY_CACHE.pop(str(job_id), None)
+            _JOB_ACCESS_FIELDS_CACHE.pop(str(job_id), None)
         if ORG_AVAILABLE:
             try:
                 require_org_storage().unlink_job(job_id)

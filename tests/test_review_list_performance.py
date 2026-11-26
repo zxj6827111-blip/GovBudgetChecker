@@ -145,3 +145,31 @@ def test_batch_workflow_snapshots_read_state_once(monkeypatch):
     assert snapshots["job-1"]["decisions"] == {"i1": "confirmed"}
     assert snapshots["job-2"]["decisions"] == {}
     assert snapshots["job-3"]["decisions"] == {}
+
+
+def test_job_cache_thread_safety_under_concurrent_reads(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    monkeypatch.setattr(runtime, "UPLOAD_ROOT", tmp_path)
+    monkeypatch.setattr(runtime, "ORG_AVAILABLE", False)
+    runtime._JOB_SUMMARY_CACHE.clear()
+    runtime._JOB_ACCESS_FIELDS_CACHE.clear()
+
+    job_ids = []
+    for i in range(40):
+        jid = f"job-{i:02d}"
+        job_ids.append(jid)
+        d = tmp_path / jid
+        d.mkdir()
+        (d / "status.json").write_text(json.dumps({"job_id": jid, "status": "done", "created_by": f"u{i}"}))
+
+    def worker(iteration: int) -> None:
+        jid = job_ids[iteration % len(job_ids)]
+        if iteration % 3 == 0:
+            runtime.collect_job_summary(tmp_path / jid)
+        else:
+            ctx = runtime.get_job_access_context(jid)
+            assert ctx["job_id"] == jid
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(worker, range(400)))
