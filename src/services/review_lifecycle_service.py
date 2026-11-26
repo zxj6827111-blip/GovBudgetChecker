@@ -407,7 +407,31 @@ def _issue_decision_snapshot(job_uuid: str) -> Dict[str, Any]:
         return {"decisions": {}, "ignored_issue_ids": [], "token": ""}
 
 
-def _load_problem_set(state: ReviewState) -> None:
+_DEFAULT_ISSUE_DECISION_SNAPSHOT = _issue_decision_snapshot
+
+
+def load_worklist_problem_snapshots(job_ids: Sequence[str]) -> Dict[str, Dict[str, Any]]:
+    """批量读取多份材料的复核问题快照，避免清单接口逐条加锁与重读状态文件。"""
+    unique_ids = list(dict.fromkeys(str(job_id or "").strip() for job_id in job_ids if str(job_id or "").strip()))
+    if not unique_ids:
+        return {}
+    if _issue_decision_snapshot is not _DEFAULT_ISSUE_DECISION_SNAPSHOT:
+        return {job_id: _issue_decision_snapshot(job_id) for job_id in unique_ids}
+    from src.services import issue_workflow_store
+
+    try:
+        return issue_workflow_store.get_jobs_problem_snapshots(unique_ids)
+    except Exception:  # noqa: BLE001 - 读不到就按空快照 + 空 token 处理（fail-closed）
+        logger.warning("Failed to batch read problem snapshots", exc_info=True)
+        return {
+            job_id: {"decisions": {}, "ignored_issue_ids": [], "token": ""}
+            for job_id in unique_ids
+        }
+
+
+def _load_problem_set(
+    state: ReviewState, *, decision_snapshot: Optional[Dict[str, Any]] = None
+) -> None:
     """装载复核问题集合与工作流决定。
 
     问题集合的计算放在服务端**唯一**一处（``review_problem_set``），
@@ -418,7 +442,7 @@ def _load_problem_set(state: ReviewState) -> None:
     if not job_uuid:
         return
     result_row = state.analysis.result_row or {}
-    snapshot = _issue_decision_snapshot(job_uuid)
+    snapshot = decision_snapshot if decision_snapshot is not None else _issue_decision_snapshot(job_uuid)
     ignored = list(snapshot.get("ignored_issue_ids") or [])
     problems = collect_review_problems(
         job_uuid=job_uuid,
@@ -1058,31 +1082,88 @@ def review_session_matches(session: Dict[str, Any], *, slot_id: Any,
     )
 
 
+def resolve_worklist_session_state(
+    slot_row: Dict[str, Any],
+    *,
+    document_version_id: Any,
+    job_uuid: Any,
+    analysis_revision: Any,
+    completed: bool,
+    history: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """只读清单会话状态归并（不加载大结果，与详情页共用版本/代际判据）。"""
+    matching = [
+        session for session in history
+        if review_session_matches(
+            session,
+            slot_id=slot_row.get("slot_id"),
+            document_version_id=document_version_id,
+            job_uuid=job_uuid,
+            analysis_revision=analysis_revision,
+        )
+    ]
+    active = next((s for s in matching if s.get("status") == "in_progress"), None)
+    completed_session = next((s for s in matching if s.get("status") == "completed"), None)
+    effective = active or completed_session
+    status = (
+        "waiting_analysis" if not completed else
+        "in_progress" if active else
+        "completed" if completed_session else
+        "invalidated" if history else "pending"
+    )
+    return {
+        "review_status": status,
+        "reviewer": _opt_text((effective or {}).get("completed_by") or (effective or {}).get("started_by")),
+        "reviewed_at": _opt_iso((effective or {}).get("completed_at") or (effective or {}).get("started_at")),
+        "effective_session_id": (
+            str(effective.get("review_session_id") or "")
+            if effective is not None else None
+        ),
+        "active": active,
+        "completed_session": completed_session,
+        "effective": effective,
+    }
+
+
+def compute_worklist_signoff_only(
+    *,
+    completed: bool,
+    review_status: str,
+    analysis_status: Optional[str],
+    pending_findings: Optional[int],
+) -> bool:
+    return bool(
+        completed
+        and review_status in ("pending", "invalidated")
+        and str(analysis_status or "").strip().lower() == "done"
+        and pending_findings == 0
+    )
+
+
 def build_worklist_review_summary(
     slot_row: Dict[str, Any],
     analysis: review_context_query.ReviewAnalysis,
     history: List[Dict[str, Any]],
     decisions: List[Dict[str, Any]],
+    *,
+    problem_snapshot: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """只读清单复用问题/补核判据；历史会话必须同时匹配版本和分析代际。"""
     basis = review_session_store.build_analysis_basis_token(
         analysis.job_uuid or "", analysis.analysis_revision
     )
-    matching = [
-        session for session in history
-        if review_session_matches(session, slot_id=slot_row.get("slot_id"),
-            document_version_id=analysis.document_version_id, job_uuid=analysis.job_uuid,
-            analysis_revision=analysis.analysis_revision)
-    ]
-    active = next((s for s in matching if s.get("status") == "in_progress"), None)
-    completed = next((s for s in matching if s.get("status") == "completed"), None)
-    effective = active or completed
-    status = (
-        "waiting_analysis" if not analysis.completed else
-        "in_progress" if active else
-        "completed" if completed else
-        "invalidated" if history else "pending"
+    session_state = resolve_worklist_session_state(
+        slot_row,
+        document_version_id=analysis.document_version_id,
+        job_uuid=analysis.job_uuid,
+        analysis_revision=analysis.analysis_revision,
+        completed=analysis.completed,
+        history=history,
     )
+    active = session_state["active"]
+    completed = session_state["completed_session"]
+    effective = session_state["effective"]
+    status = session_state["review_status"]
     state = ReviewState(
         slot_row=slot_row, slot_id=str(slot_row["slot_id"]), analysis=analysis,
         basis_token=basis, active_session=active, completed_session=completed,
@@ -1093,7 +1174,7 @@ def build_worklist_review_summary(
         },
     )
     if analysis.completed:
-        _load_problem_set(state)
+        _load_problem_set(state, decision_snapshot=problem_snapshot)
         _load_coverage(state)
     pending_findings = (
         sum(b.count or 0 for b in _problem_blockers(state.problems, state.decisions))
@@ -1103,19 +1184,19 @@ def build_worklist_review_summary(
     # 技术覆盖缺口不能把内部未完成关系变成用户必须逐项处理的补核任务，
     # 但也不得在检查未完整时显示“只剩签字/检查通过”：只有 done 才可能
     # 进入 signoff_only；完成门禁另行允许复核已展示问题。
-    signoff_only = bool(
-        analysis.completed
-        and status in ("pending", "invalidated")
-        and str(analysis.status or "").strip().lower() == "done"
-        and pending_findings == 0
+    signoff_only = compute_worklist_signoff_only(
+        completed=analysis.completed,
+        review_status=status,
+        analysis_status=analysis.status,
+        pending_findings=pending_findings,
     )
     return {
         "review_status": status,
         "signoff_only": signoff_only,
         "pending_findings": pending_findings,
         "pending_checks": pending_checks,
-        "reviewer": _opt_text((effective or {}).get("completed_by") or (effective or {}).get("started_by")),
-        "reviewed_at": _opt_iso((effective or {}).get("completed_at") or (effective or {}).get("started_at")),
+        "reviewer": session_state["reviewer"],
+        "reviewed_at": session_state["reviewed_at"],
     }
 
 

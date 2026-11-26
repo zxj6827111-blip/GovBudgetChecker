@@ -6,7 +6,7 @@ import { usePathname, useSearchParams } from "next/navigation";
 import { useEffect, useState } from "react";
 import { ArrowLeft, LayoutDashboard } from "lucide-react";
 
-import { jobCountsRequest, reviewWorklistRequest } from "@/lib/listRequests";
+import { jobCountsRequest, reviewWorklistCountsRequest } from "@/lib/listRequests";
 import { subscribeJobCounts } from "@/lib/jobListEvents";
 import type { JobCountsView } from "@/lib/jobListViews";
 import { REVIEW_WORKLIST_INVALIDATED, REVIEW_WORKLIST_UPDATED } from "@/lib/reviewWorklistEvents";
@@ -53,7 +53,7 @@ export function WorkspaceSidebar({ isAdmin, collapsed = false, isReadOnly = fals
     async function loadReviewCount() {
       const requestVersion = ++reviewVersion;
       try {
-        const data = await reviewWorklistRequest.load();
+        const data = await reviewWorklistCountsRequest.load();
         if (!cancelled && requestVersion === reviewVersion) setBadgeCounts(previous => ({ ...previous, review_required: data.pending_total }));
       } catch {
         if (!cancelled && requestVersion === reviewVersion) setBadgeCounts(previous => ({ ...previous, review_required: undefined }));

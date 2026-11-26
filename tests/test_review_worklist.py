@@ -11,7 +11,12 @@ from src.services.material_detail_query_service import (
     _NUMERIC_GUARD, _RUN_SUMMARY_METADATA_PROJECTION, _STRUCTURED_VERSION_JSON_PATH,
 )
 from src.services.review_context_query import ReviewAnalysis
-from src.services.review_worklist_service import load_review_worklist
+from src.services.review_worklist_query import ReviewWorklistFilters
+from src.services.review_worklist_service import (
+    clear_worklist_summary_cache,
+    load_review_worklist,
+    load_review_worklist_page,
+)
 
 
 def analysis(**updates):
@@ -141,3 +146,175 @@ def test_lookup_columns_match_the_expressions_they_replace():
     assert "'obligation_coverage', j.result_obligation_coverage" in projection
     assert "'review_items', j.structured_review_items" in projection
     assert not re.search(r"j\.metadata\b", projection), "复核摘要不得再解开整列 metadata"
+
+
+@pytest.mark.asyncio
+async def test_worklist_summary_cache_hits_and_invalidates_on_fingerprint_or_session_change():
+    clear_worklist_summary_cache()
+    now = datetime(2026, 10, 12, tzinfo=timezone.utc)
+    fingerprint = "fp-1"
+    history = []
+    decisions = []
+    q2_calls = 0
+
+    class Connection:
+        async def fetch(self, sql, *params):
+            nonlocal q2_calls
+            if "WITH visible_slots" in sql:
+                return [dict(
+                    slot_id="slot-1", current_document_version_id=12, document_version_id=12,
+                    subject_org_id="unit", subject_org_name="单位", department_name="部门",
+                    fiscal_year=2026, report_kind="budget", original_filename="预算.pdf",
+                    id=2, job_uuid="current", status="done", analysis_revision=2,
+                    analysis_result_fingerprint=fingerprint,
+                    started_at=now, completed_at=now, created_at=now, updated_at=now,
+                    result_id=10, history=list(history),
+                )]
+            if "FROM review_obligation_decisions" in sql:
+                return list(decisions)
+            if "WHERE j.id = ANY" in sql:
+                q2_calls += 1
+                return [dict(
+                    id=2, status="done", analysis_revision=2,
+                    analysis_result_fingerprint=fingerprint,
+                    metadata={}, result_id=10, ai_findings=[], rule_findings=[], merged_result={},
+                )]
+            raise AssertionError(f"Unexpected query: {sql}")
+
+    conn = Connection()
+    first = await load_review_worklist(conn, jobs=[], visible_org_ids=None, job_accessible=lambda _: True, viewer="r")
+    assert len(first.items) == 1 and q2_calls == 1
+
+    # 同一连接第二次读取命中摘要缓存，不再查 Q2 大结果列。
+    second = await load_review_worklist(conn, jobs=[], visible_org_ids=None, job_accessible=lambda _: True, viewer="r")
+    assert len(second.items) == 1 and q2_calls == 1
+
+    # 仅会话状态变化（如从 pending 进入 in_progress）不触发 Q2，review_status 立即刷新。
+    history.append({
+        "id": "sess-1", "slot_id": "slot-1", "document_version_id": 12,
+        "analysis_job_uuid": "current", "analysis_basis_token": "current:2",
+        "status": "in_progress", "started_by": "r", "started_at": now.isoformat(),
+    })
+    third = await load_review_worklist(conn, jobs=[], visible_org_ids=None, job_accessible=lambda _: True, viewer="r")
+    assert third.items[0].review_status == "in_progress" and q2_calls == 1
+
+    # 义务决定变化或结果指纹变化，均立即失效并重查 Q2。
+    decisions.append({"review_session_id": "sess-1", "obligation_id": "OBL-1", "decision": "verified_ok"})
+    await load_review_worklist(conn, jobs=[], visible_org_ids=None, job_accessible=lambda _: True, viewer="r")
+    assert q2_calls == 2
+
+    fingerprint = "fp-2"
+    await load_review_worklist(conn, jobs=[], visible_org_ids=None, job_accessible=lambda _: True, viewer="r")
+    assert q2_calls == 3
+
+
+@pytest.mark.asyncio
+async def test_worklist_counts_mode_skips_detail_and_decisions_queries():
+    now = datetime(2026, 10, 12, tzinfo=timezone.utc)
+    queries = []
+
+    class Connection:
+        async def fetch(self, sql, *params):
+            queries.append(sql)
+            if "WITH visible_slots" in sql:
+                return [
+                    dict(
+                        slot_id="s1", current_document_version_id=1, document_version_id=1,
+                        subject_org_id="u1", subject_org_name="单位1", department_name="部门1",
+                        fiscal_year=2026, report_kind="budget", original_filename="a.pdf",
+                        id=1, job_uuid="j1", status="done", analysis_revision=1,
+                        analysis_result_fingerprint="fp", started_at=now, completed_at=now,
+                        created_at=now, updated_at=now, result_id=1, history=[],
+                    ),
+                    dict(
+                        slot_id="s2", current_document_version_id=2, document_version_id=2,
+                        subject_org_id="u2", subject_org_name="单位2", department_name="部门2",
+                        fiscal_year=2025, report_kind="final", original_filename="b.pdf",
+                        id=2, job_uuid="j2", status="processing", analysis_revision=1,
+                        analysis_result_fingerprint=None, started_at=now, completed_at=None,
+                        created_at=now, updated_at=now, result_id=None, history=[],
+                    ),
+                ]
+            raise AssertionError(f"Unexpected query in counts mode: {sql}")
+
+    data = await load_review_worklist(
+        Connection(), jobs=[], visible_org_ids=None, job_accessible=lambda _: True,
+        viewer="r", include_summary_counts=False,
+    )
+    assert len(queries) == 1
+    assert data.pending_total == 1
+    assert data.counts["pending"] == 1
+    assert data.counts["waiting_analysis"] == 1
+
+
+@pytest.mark.asyncio
+async def test_worklist_page_hydrates_only_visible_page_rows():
+    clear_worklist_summary_cache()
+    now = datetime(2026, 10, 12, tzinfo=timezone.utc)
+    q2_requested_ids = []
+    q1_rows = []
+    for idx in range(30):
+        q1_rows.append(dict(
+            slot_id=f"slot-{idx:02d}",
+            current_document_version_id=100 + idx,
+            document_version_id=100 + idx,
+            subject_org_id=f"org-{idx % 3}",
+            subject_org_name=f"单位{idx % 3}",
+            department_name="部门",
+            fiscal_year=2026 if idx % 2 == 0 else 2025,
+            report_kind="budget",
+            original_filename=f"报告-{idx:02d}.pdf",
+            id=1000 + idx,
+            job_uuid=f"job-{idx:02d}",
+            status="done",
+            analysis_revision=1,
+            analysis_result_fingerprint=f"fp-{idx}",
+            started_at=now,
+            completed_at=now,
+            created_at=now,
+            updated_at=now,
+            result_id=2000 + idx,
+            history=[{
+                "id": f"sess-{idx:02d}", "slot_id": f"slot-{idx:02d}",
+                "document_version_id": 100 + idx, "analysis_job_uuid": f"job-{idx:02d}",
+                "analysis_basis_token": f"job-{idx:02d}:1",
+                "status": "completed" if idx >= 20 else "in_progress" if idx == 0 else "pending",
+                "started_by": "r", "started_at": now.isoformat(),
+                "completed_by": "r" if idx >= 20 else None,
+                "completed_at": now.isoformat() if idx >= 20 else None,
+            }] if idx == 0 or idx >= 20 else [],
+        ))
+
+    class Connection:
+        async def fetch(self, sql, *params):
+            if "WITH visible_slots" in sql:
+                return q1_rows
+            if "FROM review_obligation_decisions" in sql:
+                return []
+            if "WHERE j.id = ANY" in sql:
+                q2_requested_ids.extend(params[0])
+                return [
+                    dict(
+                        id=jid, status="done", analysis_revision=1,
+                        analysis_result_fingerprint=f"fp-{jid - 1000}",
+                        metadata={}, result_id=jid + 1000,
+                        ai_findings=[], rule_findings=[], merged_result={},
+                    )
+                    for jid in params[0]
+                ]
+            raise AssertionError(f"Unexpected query: {sql}")
+
+    page_view = await load_review_worklist_page(
+        Connection(), jobs=[], visible_org_ids=None, job_accessible=lambda _: True,
+        viewer="r", filters=ReviewWorklistFilters(status="todo", year="2026"),
+        page=1, page_size=5,
+    )
+    assert page_view["all_total"] == 30
+    assert page_view["pending_total"] == 20
+    assert page_view["total"] == 10  # 2026 年的待办条目共 10 条（idx 0,2,4,...,18）
+    assert page_view["page_count"] == 2
+    assert len(page_view["items"]) == 5
+    assert len(q2_requested_ids) == 5, "只应为当前页 5 条回源 Q2 大字段"
+    assert page_view["years"] == [2026, 2025]
+    assert len(page_view["organizations"]) == 3
+    assert page_view["last_review"]["job_id"] == "job-00"

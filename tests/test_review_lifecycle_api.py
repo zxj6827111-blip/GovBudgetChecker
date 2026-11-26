@@ -352,6 +352,53 @@ def test_worklist_passes_material_scope_and_job_authorization(client, org_tree, 
     assert response.json()["data"]["pending_total"] == 0
 
 
+def test_worklist_views_strip_view_from_jobs_request_and_dispatch(client, org_tree, monkeypatch):
+    from api.routes import jobs as job_routes
+    from src.services import review_worklist_service as worklist_svc
+
+    token = _unit_user(client, [org_tree["sub_unit"]])
+    observed_jobs_queries = []
+
+    async def _jobs(request, limit=None, offset=0):
+        observed_jobs_queries.append(request.query_params.get("view"))
+        return []
+
+    async def _worklist(conn, **kwargs):
+        return ReviewWorklistData(
+            counts={"pending": 2}, pending_total=2, viewer=kwargs["viewer"],
+        )
+
+    async def _worklist_page(conn, **kwargs):
+        assert kwargs["filters"].status == "todo"
+        assert kwargs["page"] == 2
+        assert kwargs["page_size"] == 10
+        return {
+            "items": [], "total": 0, "all_total": 2, "page": 1, "page_size": 10,
+            "page_count": 1, "counts": {"pending": 2}, "pending_total": 2,
+            "years": [], "organizations": [], "last_review": None,
+            "viewer": kwargs["viewer"],
+        }
+
+    monkeypatch.setattr(job_routes, "list_jobs", _jobs)
+    monkeypatch.setattr(reviews_routes, "load_review_worklist", _worklist)
+    monkeypatch.setattr(reviews_routes, "load_review_worklist_page", _worklist_page)
+    monkeypatch.setattr(worklist_svc, "load_review_worklist", _worklist)
+
+    r_counts = client.get("/api/reviews/worklist?view=counts", headers=_headers(token))
+    assert r_counts.status_code == 200
+    assert r_counts.json()["data"]["pending_total"] == 2
+    assert "items" not in r_counts.json()["data"]
+
+    r_nav = client.get("/api/reviews/worklist?view=nav", headers=_headers(token))
+    assert r_nav.status_code == 200
+    assert r_nav.json()["data"]["items"] == []
+
+    r_page = client.get("/api/reviews/worklist?view=page&status=todo&page=2&page_size=10", headers=_headers(token))
+    assert r_page.status_code == 200
+    assert r_page.json()["data"]["page_count"] == 1
+    assert observed_jobs_queries == [None, None, None]
+
+
 def test_worklist_database_failure_is_503_not_empty_list(client, monkeypatch):
     from api.routes import jobs as job_routes
 

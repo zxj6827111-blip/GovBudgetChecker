@@ -1,4 +1,9 @@
 import { fetchJobCounts, type JobCountsView } from "./jobListViews";
+import {
+  fetchReviewWorklistCounts,
+  fetchReviewWorklistNav,
+  type ReviewWorklistCountsView,
+} from "./reviewWorklistViews";
 import type { ReviewListData } from "../app/components/review-workbench/reviewListAdapters";
 
 /** 同时挂载的侧栏/清单共用正在进行的请求；不保存已完成响应，避免跨会话复用。 */
@@ -33,3 +38,13 @@ export const reviewWorklistRequest = createSharedListRequest<ReviewListData>(asy
   if (!Array.isArray(payload.data?.items) || typeof payload.data.pending_total !== "number") throw new Error("复核清单数据不完整，请重试。");
   return payload.data;
 });
+
+/** 侧栏角标只取待办计数，不回源大结果列。 */
+export const reviewWorklistCountsRequest = createSharedListRequest<ReviewWorklistCountsView>(
+  signal => fetchReviewWorklistCounts(signal),
+);
+
+/** 详情页「下一份」导航只需轻量清单骨架，不拉取大结果统计。 */
+export const reviewWorklistNavRequest = createSharedListRequest<ReviewListData>(
+  signal => fetchReviewWorklistNav(signal),
+);

@@ -80,3 +80,68 @@ async def test_job_list_file_work_does_not_block_other_requests(tmp_path, monkey
     released.set()
     result = await task
     assert result[0]["released_while_reading"], "同步文件处理堵住了事件循环"
+
+
+def test_cold_access_context_reuses_job_summary_without_reading_large_status(tmp_path, monkeypatch):
+    monkeypatch.setattr(runtime, "UPLOAD_ROOT", tmp_path)
+    monkeypatch.setattr(runtime, "ORG_AVAILABLE", False)
+    runtime._JOB_SUMMARY_CACHE.clear()
+    runtime._JOB_ACCESS_FIELDS_CACHE.clear()
+
+    job_dir = tmp_path / "job-cold"
+    job_dir.mkdir()
+    status_file = job_dir / "status.json"
+    status_file.write_text(json.dumps({
+        "job_id": "job-cold", "status": "done", "created_by": "owner-a",
+        "organization_id": "org-1",
+    }))
+    runtime.collect_job_summary(job_dir)
+    # 模拟进程刚重启：内存缓存已清空，但磁盘 job_summary.json 仍在。
+    runtime._JOB_SUMMARY_CACHE.clear()
+    runtime._JOB_ACCESS_FIELDS_CACHE.clear()
+
+    reads = []
+    original_read_text = type(tmp_path).read_text
+    monkeypatch.setattr(
+        type(tmp_path), "read_text",
+        lambda self, *a, **k: reads.append(self.name) or original_read_text(self, *a, **k),
+    )
+
+    context = runtime.get_job_access_context("job-cold")
+    assert context["created_by"] == "owner-a"
+    assert context["organization_id"] == "org-1"
+    assert "status.json" not in reads
+    assert reads == [runtime.JOB_SUMMARY_FILENAME]
+
+    # 一旦 status.json 变化，即使存在旧 summary 也必须重读 status.json 并在损坏时 fail-closed。
+    status_file.write_text(json.dumps({"job_id": "job-cold", "created_by": "owner-b"}))
+    assert runtime.get_job_access_context("job-cold")["created_by"] == "owner-b"
+    assert "status.json" in reads
+
+    status_file.write_text("not json")
+    with pytest.raises(runtime.HTTPException):
+        runtime.get_job_access_context("job-cold")
+
+
+def test_job_cache_limit_prevents_thrashing_above_2048():
+    assert runtime._JOB_SUMMARY_CACHE_MAX_SIZE >= 16384
+
+
+def test_batch_workflow_snapshots_read_state_once(monkeypatch):
+    read_calls = []
+    state = {
+        "decision_events": [
+            {"job_id": "job-1", "issue_id": "i1", "status": "confirmed", "analysis_revision": "1"},
+        ]
+    }
+    monkeypatch.setattr(workflow, "_read_state", lambda: read_calls.append(1) or state)
+    monkeypatch.setattr(workflow, "_migrate_legacy_ignored_locked", lambda *_: False)
+    monkeypatch.setattr(runtime, "get_job_status_payload", lambda *_a, **_k: {"job_id": "job-1", "analysis_revision": "1", "result": {"ai_findings": [{"id": "i1", "title": "t", "severity": "high"}], "rule_findings": []}})
+    from contextlib import nullcontext
+    monkeypatch.setattr(workflow, "_state_lock", nullcontext)
+
+    snapshots = workflow.get_jobs_problem_snapshots(["job-1", "job-2", "job-3"])
+    assert len(read_calls) == 1
+    assert snapshots["job-1"]["decisions"] == {"i1": "confirmed"}
+    assert snapshots["job-2"]["decisions"] == {}
+    assert snapshots["job-3"]["decisions"] == {}

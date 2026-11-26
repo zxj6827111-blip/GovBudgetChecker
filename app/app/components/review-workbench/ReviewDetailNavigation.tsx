@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import type { Route } from "next";
 import { REVIEW_WORKLIST_INVALIDATED } from "@/lib/reviewWorklistEvents";
-import { reviewWorklistRequest } from "@/lib/listRequests";
+import { reviewWorklistNavRequest } from "@/lib/listRequests";
 import { nextReviewItem, reviewDetailPath, type ReviewListItem } from "./reviewListAdapters";
 
 export function ReviewDetailNavigation({ jobId, returnTo }: { jobId: string; returnTo: string }) {
@@ -15,7 +15,7 @@ export function ReviewDetailNavigation({ jobId, returnTo }: { jobId: string; ret
     async function load() {
       const requestVersion = ++version;
       try {
-        const data = await reviewWorklistRequest.load();
+        const data = await reviewWorklistNavRequest.load();
         if (!cancelled && requestVersion === version) setNext(nextReviewItem(data.items, jobId, returnTo));
       } catch { if (!cancelled && requestVersion === version) setNext(null); }
     }

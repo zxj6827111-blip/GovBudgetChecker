@@ -208,6 +208,28 @@ class OrganizationStorage:
         """获取所有组织"""
         return self._organizations.copy()
 
+    @contextmanager
+    def batch_read(self):
+        """在只读批处理期间保持一次目录一致性，避免逐条查询重复加文件锁。"""
+        with self._catalog_thread_lock:
+            if self._catalog_operation_depth:
+                yield
+                return
+            with _catalog_lock():
+                signature = self._disk_signature()
+                if signature != self._catalog_signature:
+                    self._organizations = []
+                    self._links = []
+                    self._load()
+                    self._rebuild_indexes()
+                    self._catalog_signature = signature
+                self._catalog_operation_depth += 1
+                try:
+                    yield
+                finally:
+                    self._catalog_operation_depth -= 1
+                    self._catalog_signature = self._disk_signature()
+
     @_consistent_catalog
     def get_by_id(self, org_id: str) -> Optional[Organization]:
         """根据ID获取组织"""

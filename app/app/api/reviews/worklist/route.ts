@@ -6,11 +6,15 @@ import { requireBackendAuthHeaders } from "@/lib/routeAuth";
 export const dynamic = "force-dynamic";
 
 /** 清单失败必须显示不可用，不能把数据库异常伪装成零待办。 */
-export async function GET(_request: NextRequest): Promise<NextResponse> {
+export async function GET(request: NextRequest): Promise<NextResponse> {
   const auth = await requireBackendAuthHeaders();
   if (!auth.ok) return auth.response;
+  const upstreamUrl = new URL(`${apiBase}/api/reviews/worklist`);
+  request.nextUrl.searchParams.forEach((value, key) => {
+    upstreamUrl.searchParams.set(key, value);
+  });
   try {
-    const response = await fetchWithTimeout(`${apiBase}/api/reviews/worklist`, {
+    const response = await fetchWithTimeout(upstreamUrl.toString(), {
       cache: "no-store", headers: auth.headers,
     });
     return new NextResponse(await response.text(), {

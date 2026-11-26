@@ -9,7 +9,13 @@ export function publishReviewPendingCount(count: number | null) {
 export function invalidateReviewWorklist() {
   // 写入后的刷新不能复用写入前仍未结束的读取。
   reviewWorklistRequest.reset();
+  reviewWorklistCountsRequest.reset();
+  reviewWorklistNavRequest.reset();
   window.dispatchEvent(new Event(REVIEW_WORKLIST_INVALIDATED));
 }
-import { reviewWorklistRequest } from "./listRequests";
+import {
+  reviewWorklistCountsRequest,
+  reviewWorklistNavRequest,
+  reviewWorklistRequest,
+} from "./listRequests";
 

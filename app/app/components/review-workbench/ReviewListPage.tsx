@@ -6,14 +6,15 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Badge, Button, SectionTitle } from "@/components/ui";
 import { publishReviewPendingCount, REVIEW_WORKLIST_INVALIDATED } from "@/lib/reviewWorklistEvents";
-import { reviewWorklistRequest } from "@/lib/listRequests";
+import { fetchReviewWorklistPage, type ReviewWorklistPageView } from "@/lib/reviewWorklistViews";
 import { formatReviewMoment } from "./reviewLifecycleAdapters";
 import {
-  filterReviewList, reviewDetailPath, reviewListFilters, reviewListPath, REVIEW_LIST_LABELS,
-  type ReviewListData, type ReviewListFilters, type ReviewListItem, type ReviewListFilter,
+  reviewDetailPath, reviewListFilters, reviewListPath, REVIEW_LIST_LABELS,
+  type ReviewListFilters, type ReviewListItem, type ReviewListFilter,
 } from "./reviewListAdapters";
 
 const PAGE_SIZE = 20;
+const WORKLIST_TIMEOUT_MS = 15_000;
 
 export function ReviewListPage() {
   const params = useSearchParams();
@@ -29,34 +30,70 @@ export function ReviewListPage() {
     // 连续操作立即更新本地筛选；较早的路由响应不能覆盖用户刚输入的条件。
     if (requestedPath.current && path !== requestedPath.current && requestedPaths.current.has(path)) return;
     requestedPath.current = null; requestedPaths.current.clear();
+    const prev = filtersRef.current;
+    if (
+      next.status === prev.status &&
+      next.keyword === prev.keyword &&
+      next.year === prev.year &&
+      next.organization === prev.organization &&
+      next.kind === prev.kind &&
+      next.page === prev.page
+    ) return;
     filtersRef.current = next; setFilters(next);
   }, [paramsKey]);
   const listPath = reviewListPath(filters);
-  const [data, setData] = useState<ReviewListData | null>(null);
+  const [data, setData] = useState<ReviewWorklistPageView | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const root = useRef<HTMLDivElement>(null);
   const restoredPath = useRef<string | null>(null);
   const requestSeq = useRef(0);
-  const load = useCallback(async () => {
+  const activeController = useRef<AbortController | null>(null);
+  const load = useCallback(async (targetFilters: ReviewListFilters = filtersRef.current) => {
     const seq = ++requestSeq.current;
+    activeController.current?.abort();
+    const controller = new AbortController();
+    activeController.current = controller;
+    let timedOut = false;
+    const timeoutId = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, WORKLIST_TIMEOUT_MS);
     setLoading(true);
     try {
-      const nextData = await reviewWorklistRequest.load();
+      const nextData = await fetchReviewWorklistPage(targetFilters, PAGE_SIZE, controller.signal);
       if (seq !== requestSeq.current) return;
       setData(nextData); setError(null); publishReviewPendingCount(nextData.pending_total);
     } catch (reason) {
       if (seq !== requestSeq.current) return;
-      setError(reason instanceof Error && reason.name === "AbortError" ? "复核清单读取超时，请点击刷新重试。" : reason instanceof Error ? reason.message : "复核清单读取失败。"); publishReviewPendingCount(null);
-    } finally { if (seq === requestSeq.current) setLoading(false); }
+      if (reason instanceof Error && reason.name === "AbortError" && !timedOut) return;
+      setError(
+        reason instanceof Error && reason.name === "AbortError"
+          ? "复核清单读取超时，请点击刷新重试。"
+          : reason instanceof Error ? reason.message : "复核清单读取失败。",
+      );
+      publishReviewPendingCount(null);
+    } finally {
+      window.clearTimeout(timeoutId);
+      if (activeController.current === controller) activeController.current = null;
+      if (seq === requestSeq.current) setLoading(false);
+    }
   }, []);
   useEffect(() => {
-    void load();
-    const refresh = () => void load();
+    void load(filters);
+  }, [filters, load]);
+  useEffect(() => {
+    const refresh = () => void load(filtersRef.current);
     window.addEventListener(REVIEW_WORKLIST_INVALIDATED, refresh);
     window.addEventListener("focus", refresh);
     const timer = window.setInterval(refresh, 30_000);
-    return () => { requestSeq.current += 1; window.clearInterval(timer); window.removeEventListener("focus", refresh); window.removeEventListener(REVIEW_WORKLIST_INVALIDATED, refresh); };
+    return () => {
+      requestSeq.current += 1;
+      activeController.current?.abort();
+      window.clearInterval(timer);
+      window.removeEventListener("focus", refresh);
+      window.removeEventListener(REVIEW_WORKLIST_INVALIDATED, refresh);
+    };
   }, [load]);
   useEffect(() => {
     if (!data || restoredPath.current === listPath) return;
@@ -74,15 +111,12 @@ export function ReviewListPage() {
   const rememberScroll = () => {
     try { sessionStorage.setItem(`gbc:review-scroll:${listPath}`, String(root.current?.closest("main")?.scrollTop ?? 0)); } catch { /* URL 已保留筛选，滚动恢复只是辅助。 */ }
   };
-  const items = data?.items ?? [];
-  const filtered = filterReviewList(items, filters);
-  const pageCount = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
-  const page = Math.min(filters.page, pageCount);
-  const visible = filtered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
-  const years = Array.from(new Set(items.map(item => item.fiscal_year).filter((year): year is number => year !== null))).sort((a, b) => b - a);
-  const organizations = new Map(items.filter(item => item.organization_id).map(item => [item.organization_id!, item.organization_name || "名称未识别到"]));
-  const lastReview = items.filter(item => item.review_status === "in_progress" && item.reviewer === data?.viewer)
-    .sort((a, b) => (Date.parse(b.reviewed_at ?? "") || 0) - (Date.parse(a.reviewed_at ?? "") || 0))[0];
+  const visible = data?.items ?? [];
+  const pageCount = data?.page_count ?? 1;
+  const page = data?.page ?? filters.page;
+  const years = data?.years ?? [];
+  const organizations = data?.organizations ?? [];
+  const lastReview = data?.last_review ?? null;
   const openLink = (item: ReviewListItem, label?: string) => item.job_id ? (
     <Link href={reviewDetailPath(item.job_id, listPath) as Route} onClick={rememberScroll}
       data-testid={`gbc-review-list-open-${item.job_id}`}
@@ -94,7 +128,7 @@ export function ReviewListPage() {
   return <div ref={root} className="p-4 md:p-8" data-testid="gbc-review-list-page">
     <div className="flex flex-wrap items-start justify-between gap-3">
       <div className="min-w-0 flex-1"><SectionTitle title="人工复核" desc="先选择材料，再核对原文与问题。查看材料不会自动开始复核。" /></div>
-      <Button size="sm" variant="secondary" onClick={() => void load()} disabled={loading}>{loading ? "正在刷新…" : "刷新清单"}</Button>
+      <Button size="sm" variant="secondary" onClick={() => void load(filtersRef.current)} disabled={loading}>{loading ? "正在刷新…" : "刷新清单"}</Button>
     </div>
     {/* 无数据时重新读取期间只显示"正在读取"，不让上一次的失败提示与读取中同时出现。 */}
     {error && !(loading && !data) ? <div role="alert" className="mt-4 rounded-md border border-warning-200 bg-warning-50 p-3 text-sm text-warning-800" data-testid="gbc-review-list-error">{error}{data ? " 当前展示的是上次成功读取的数据。" : ""}</div> : null}
@@ -106,13 +140,13 @@ export function ReviewListPage() {
       {(Object.keys(REVIEW_LIST_LABELS) as ReviewListFilter[]).map(status => <button key={status} type="button"
         onClick={() => update({ status })} aria-pressed={filters.status === status} data-testid={`gbc-review-list-status-${status}`}
         className={`rounded-md border px-3 py-2 text-sm ${filters.status === status ? "border-primary-700 bg-primary-700 text-white" : "border-border bg-white text-slate-600 hover:bg-surface-100"}`}>
-        {REVIEW_LIST_LABELS[status]} {data ? status === "todo" ? data.pending_total : status === "all" ? items.length : data.counts[status] ?? "—" : "—"}
+        {REVIEW_LIST_LABELS[status]} {data ? status === "todo" ? data.pending_total : status === "all" ? data.all_total : data.counts[status] ?? "—" : "—"}
       </button>)}
     </div>
     <div className="mt-4 flex flex-wrap gap-2">
       <input value={filters.keyword} onChange={event => update({ keyword: event.target.value })} placeholder="搜索文件名、部门或单位" aria-label="搜索复核材料" data-testid="gbc-review-list-search" className="min-w-[180px] flex-1 rounded-md border border-border bg-white px-3 py-2 text-sm" />
       <select value={filters.year} onChange={event => update({ year: event.target.value })} aria-label="按财政年度筛选" data-testid="gbc-review-list-year" className="rounded-md border border-border bg-white px-3 py-2 text-sm"><option value="">全部年度</option>{years.map(year => <option key={year} value={year}>{year} 年</option>)}<option value="unknown">年度未识别到</option></select>
-      <select value={filters.organization} onChange={event => update({ organization: event.target.value })} aria-label="按部门或单位筛选" className="max-w-full rounded-md border border-border bg-white px-3 py-2 text-sm"><option value="">全部部门 / 单位</option>{Array.from(organizations).map(([id, name]) => <option key={id} value={id}>{name}</option>)}</select>
+      <select value={filters.organization} onChange={event => update({ organization: event.target.value })} aria-label="按部门或单位筛选" className="max-w-full rounded-md border border-border bg-white px-3 py-2 text-sm"><option value="">全部部门 / 单位</option>{organizations.map(org => <option key={org.id} value={org.id}>{org.name}</option>)}</select>
       <select value={filters.kind} onChange={event => update({ kind: event.target.value })} aria-label="按文种筛选" className="rounded-md border border-border bg-white px-3 py-2 text-sm"><option value="all">全部文种</option><option value="budget">预算</option><option value="final">决算</option><option value="unknown">文种未识别到</option></select>
     </div>
     {loading && !data ? <div className="py-16 text-center text-sm text-slate-500">正在读取复核清单…</div> : data ? <>
@@ -128,7 +162,7 @@ export function ReviewListPage() {
           {visible.length === 0 ? <tr><td colSpan={5} className="py-14 text-center text-sm text-slate-500">{filters.status === "todo" && !filters.keyword && !filters.year && !filters.organization && filters.kind === "all" ? "当前没有待办材料，可切换到已完成或历史结果查看。" : "没有符合当前筛选条件的材料。"}</td></tr> : null}
         </tbody></table>
       </div>
-      <div className="mt-4 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-500"><span>共 {filtered.length} 份材料 · 当前材料按版本归并，分析历史不重复计入待办</span><div className="flex items-center gap-3"><Button size="sm" variant="secondary" disabled={page <= 1} onClick={() => update({ page: page - 1 })}>上一页</Button><span>{page} / {pageCount}</span><Button size="sm" variant="secondary" disabled={page >= pageCount} onClick={() => update({ page: page + 1 })}>下一页</Button></div></div>
+      <div className="mt-4 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-500"><span>共 {data.total} 份材料 · 当前材料按版本归并，分析历史不重复计入待办</span><div className="flex items-center gap-3"><Button size="sm" variant="secondary" disabled={page <= 1} onClick={() => update({ page: page - 1 })}>上一页</Button><span>{page} / {pageCount}</span><Button size="sm" variant="secondary" disabled={page >= pageCount} onClick={() => update({ page: page + 1 })}>下一页</Button></div></div>
     </> : null}
   </div>;
 }

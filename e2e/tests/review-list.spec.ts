@@ -92,12 +92,13 @@ test("刷新失败保留上次清单并提示重试，恢复后重新确认待�
   await mocks(page);
   await page.goto("/review");
   await expect(page.getByTestId("gbc-review-list-table")).toBeVisible();
-  await page.route("**/api/reviews/worklist", route => route.fulfill({ status: 503, contentType: "application/json", body: '{}' }));
+  const worklistUrl = (url: URL) => url.pathname === "/api/reviews/worklist";
+  await page.route(worklistUrl, route => route.fulfill({ status: 503, contentType: "application/json", body: '{}' }));
   await page.getByRole("button", { name: "刷新清单", exact: true }).click();
   await expect(page.getByTestId("gbc-review-list-error")).toContainText("上次成功读取");
   await expect(page.getByTestId("gbc-review-list-table")).toBeVisible();
   await expect(page.getByTestId("gbc-workspace-nav-badge-review")).toHaveCount(0);
-  await page.unroute("**/api/reviews/worklist");
+  await page.unroute(worklistUrl);
   await page.getByRole("button", { name: "刷新清单", exact: true }).click();
   await expect(page.getByTestId("gbc-review-list-error")).toHaveCount(0);
   await expect(page.getByTestId("gbc-workspace-nav-badge-review")).toHaveText("4");
@@ -155,7 +156,7 @@ test("历史结果保留只读查看，不伪装成可完成的复核", async ({
 
 test("清单读取失败必须显示异常，不能显示零待办", async ({ page }) => {
   await mocks(page);
-  await page.route("**/api/reviews/worklist", route => route.fulfill({ status: 503, contentType: "application/json", body: '{"detail":"database unavailable"}' }));
+  await page.route((url) => url.pathname === "/api/reviews/worklist", route => route.fulfill({ status: 503, contentType: "application/json", body: '{"detail":"database unavailable"}' }));
   await page.goto("/review");
   await expect(page.getByTestId("gbc-review-list-error")).toContainText("暂时不可用");
   await expect(page.getByTestId("gbc-review-list-table")).toHaveCount(0);

@@ -216,12 +216,13 @@ async def list_jobs(
             return 0.0
 
     def _collect_summaries():
-        summaries = [
-            summary
-            for job_dir in sorted(job_dirs, key=_quick_ts, reverse=True)
-            for summary in [runtime.collect_job_summary(job_dir)]
-            if user_can_access_job(user, summary)
-        ]
+        with runtime.org_batch_read():
+            summaries = [
+                summary
+                for job_dir in sorted(job_dirs, key=_quick_ts, reverse=True)
+                for summary in [runtime.collect_job_summary(job_dir)]
+                if user_can_access_job(user, summary)
+            ]
         summaries.sort(key=lambda item: item.get("ts", 0), reverse=True)
         return summaries
 

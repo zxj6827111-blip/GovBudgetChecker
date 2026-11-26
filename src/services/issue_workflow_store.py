@@ -1240,6 +1240,10 @@ def _snapshot_token_from_components(components: Dict[str, Any]) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+_EMPTY_PROBLEM_SNAPSHOT_COMPONENTS = {"decisions": [], "ignored_issue_ids": []}
+_EMPTY_PROBLEM_SNAPSHOT_TOKEN = _snapshot_token_from_components(_EMPTY_PROBLEM_SNAPSHOT_COMPONENTS)
+
+
 def _problem_snapshot_token(state: Dict[str, Any], job_id: str) -> str:
     """问题集合快照的指纹：**必须在 ``_state_lock()`` 之内调用。**
 
@@ -1272,6 +1276,45 @@ def get_job_problem_snapshot(job_id: str) -> Dict[str, Any]:
             "ignored_issue_ids": components["ignored_issue_ids"],
             "token": _snapshot_token_from_components(components),
         }
+
+
+def get_jobs_problem_snapshots(job_ids: Sequence[str]) -> Dict[str, Dict[str, Any]]:
+    """批量读取多个任务的问题集合快照，同一把文件锁内只读取一次状态文件。"""
+    unique_ids: List[str] = []
+    seen: Set[str] = set()
+    for raw in job_ids:
+        normalized = str(raw or "").strip()
+        if normalized and normalized not in seen:
+            seen.add(normalized)
+            unique_ids.append(normalized)
+    if not unique_ids:
+        return {}
+    with _state_lock():
+        state = _read_state()
+        jobs_with_events = {
+            str(event.get("job_id") or "")
+            for event in state.get("decision_events", [])
+            if isinstance(event, dict) and event.get("job_id")
+        }
+        snapshots: Dict[str, Dict[str, Any]] = {}
+        for normalized in unique_ids:
+            ignored_path = runtime.get_ignored_issues_path(runtime.UPLOAD_ROOT / normalized)
+            if ignored_path.is_file() and _migrate_legacy_ignored_locked(state, normalized):
+                jobs_with_events.add(normalized)
+            if normalized not in jobs_with_events:
+                snapshots[normalized] = {
+                    "decisions": {},
+                    "ignored_issue_ids": [],
+                    "token": _EMPTY_PROBLEM_SNAPSHOT_TOKEN,
+                }
+                continue
+            components = _problem_snapshot_components(state, normalized)
+            snapshots[normalized] = {
+                "decisions": dict(components["decisions"]),
+                "ignored_issue_ids": components["ignored_issue_ids"],
+                "token": _snapshot_token_from_components(components),
+            }
+        return snapshots
 
 
 def set_review_lock_if_problem_snapshot_matches(

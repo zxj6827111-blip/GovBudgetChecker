@@ -52,7 +52,8 @@ from src.services import review_context_query, review_lifecycle_service
 from src.services.audit_log import append_audit_event
 from src.services.material_detail_query_service import MaterialDetailQueryService
 from src.schemas.review_worklist import ReviewWorklistResponse
-from src.services.review_worklist_service import load_review_worklist
+from src.services.review_worklist_query import build_worklist_counts_view, parse_worklist_filters
+from src.services.review_worklist_service import load_review_worklist, load_review_worklist_page
 
 logger = logging.getLogger(__name__)
 
@@ -200,17 +201,54 @@ async def _require_slot_readable(user: Any, slot_id: str) -> None:
     await _with_connection(_load)
 
 
-@router.get("/api/reviews/worklist", response_model=ReviewWorklistResponse)
-async def get_review_worklist(request: Request) -> ReviewWorklistResponse:
+@router.get("/api/reviews/worklist")
+async def get_review_worklist(request: Request) -> Any:
     """一级人工复核入口：同时按材料范围与当前分析任务授权，浏览无写入。"""
     from api.routes.jobs import list_jobs
 
     _, _, user = require_login(request)
     scope = material_access.build_access_scope(user)
-    jobs = await list_jobs(request, limit=None, offset=0)
+    view = request.query_params.get("view")
+    # list_jobs 会消费 request.query_params["view"]（如 view=counts/page）；
+    # 复核清单传入自己的 view 参数时必须剥离查询串，避免被当成 /api/jobs?view=...。
+    jobs_request = (
+        Request({**request.scope, "query_string": b""})
+        if view is not None
+        else request
+    )
+    jobs = await list_jobs(jobs_request, limit=None, offset=0)
+
+    def _accessible(job_id: str) -> bool:
+        return _job_access_ok(user, job_id)
+
+    viewer = _actor(user)
+
+    if view == "counts":
+        data = await _with_connection(lambda conn: load_review_worklist(
+            conn, jobs=jobs, visible_org_ids=scope.visible_org_ids,
+            job_accessible=_accessible, viewer=viewer, include_summary_counts=False,
+        ))
+        return {"ok": True, "data": build_worklist_counts_view(data)}
+
+    if view == "nav":
+        data = await _with_connection(lambda conn: load_review_worklist(
+            conn, jobs=jobs, visible_org_ids=scope.visible_org_ids,
+            job_accessible=_accessible, viewer=viewer, include_summary_counts=False,
+        ))
+        return ReviewWorklistResponse(data=data)
+
+    if view == "page":
+        filters, page, page_size = parse_worklist_filters(request.query_params)
+        page_view = await _with_connection(lambda conn: load_review_worklist_page(
+            conn, jobs=jobs, visible_org_ids=scope.visible_org_ids,
+            job_accessible=_accessible, viewer=viewer,
+            filters=filters, page=page, page_size=page_size,
+        ))
+        return {"ok": True, "data": page_view}
+
     data = await _with_connection(lambda conn: load_review_worklist(
         conn, jobs=jobs, visible_org_ids=scope.visible_org_ids,
-        job_accessible=lambda job_id: _job_access_ok(user, job_id), viewer=_actor(user),
+        job_accessible=_accessible, viewer=viewer,
     ))
     return ReviewWorklistResponse(data=data)
 
