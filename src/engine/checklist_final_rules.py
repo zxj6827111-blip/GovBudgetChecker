@@ -1940,6 +1940,30 @@ def _unit_basis_full_evidence(fact: "FiscalFact") -> Dict[str, Any]:
     return evidence
 
 
+def _short_subject_head(raw_head: str) -> str:
+    """提炼项级条目的简明科目名称，便于复核逐项加总明细时一眼辨认。"""
+    text = re.sub(r"\s+", "", str(raw_head or "")).strip()
+    if not text:
+        return ""
+    text = re.split(
+        r"主要用于|。|年初(?:支出)?预算|支出决算|决算(?:支出)?",
+        text,
+        maxsplit=1,
+    )[0].strip()
+    m = re.match(
+        r"^(\d{1,2}[、.．]).*?[（(]\s*款\s*[)）]\s*([^（(）)。；;]{1,36}[（(]\s*项\s*[)）])",
+        text,
+    )
+    if m:
+        return f"{m.group(1)}{m.group(2)}"
+    num_m = re.match(r"^(\d{1,2}[、.．])", text)
+    item_m = re.search(r"([^，,。；;：:]{1,36}[（(]\s*项\s*[)）])", text)
+    if item_m:
+        prefix = num_m.group(1) if num_m and not item_m.group(1).startswith(num_m.group(1)) else ""
+        return f"{prefix}{item_m.group(1)}"
+    return text[:48]
+
+
 def _calc_item_evidence(record: Dict[str, Any], locate) -> Dict[str, Any]:
     """单条分项的原文数字、原文单位、核算依据与依据页。"""
     pos = record.get("pos")
@@ -1961,6 +1985,9 @@ def _calc_item_evidence(record: Dict[str, Any], locate) -> Dict[str, Any]:
         "unit_source": record.get("unit_source"),
         "kind": record.get("kind"),
     }
+    item_head = str(record.get("item_head") or "").strip()
+    if item_head:
+        evidence["item_head"] = item_head
     value = record.get("value_wan")
     if value is not None:
         evidence["value_wan"] = _wan_trim(value) if isinstance(value, Decimal) else str(value)
@@ -2251,6 +2278,25 @@ class R33251_FunctionalDetailCompleteness(Rule):
                 if any(ch in " \t\u3000" for ch in gap_slice):
                     space_before.add(joined_base + offset - begin)
 
+        def _block_index_of(pos: int) -> int:
+            for start, index, begin in reversed(spans):
+                block_end = blocks[index][5]
+                if block_end > begin and pos >= start:
+                    return index
+            return 0
+
+        def _locate_span(start_pos: int, end_pos: int) -> Tuple[int, str, int, int]:
+            index = _block_index_of(start_pos)
+            start = spans[index][0]
+            begin = spans[index][2]
+            page, text, _flat, positions, _blk_begin, block_end = blocks[index]
+            local_start = begin + start_pos - start
+            local_end = min(block_end, begin + max(end_pos, start_pos + 1) - start)
+            if local_end <= local_start:
+                local_end = min(len(positions), local_start + 1)
+            s, e = flat_span(positions, local_start, local_end)
+            return page, text, s, e
+
         def _locate(pos: int) -> Tuple[int, str, int, int]:
             for start, index, begin in reversed(spans):
                 if pos >= start:
@@ -2260,6 +2306,36 @@ class R33251_FunctionalDetailCompleteness(Rule):
             page, text, flat, positions, begin, _ = blocks[0]
             s, e = flat_span(positions, begin, begin + 16)
             return page, text, s, e
+
+        def _locate_total_stage(
+            total_match: Optional[re.Match[str]], kind: str
+        ) -> Tuple[int, str, int, int]:
+            """按年初预算/支出决算分阶段锚定，避免决算差额框选到年初预算。"""
+            if total_match is None:
+                return _locate_header()
+            if kind == "budget":
+                phrase_start = total_match.start()
+                val_start = total_match.start(1)
+                wan_match = re.match(r"\s*万元", joined[total_match.end(1):])
+                phrase_end = (
+                    total_match.end(1) + wan_match.end()
+                    if wan_match
+                    else total_match.end(1)
+                )
+            else:
+                val_start = total_match.start(2)
+                phrase_end = total_match.end()
+                between = joined[total_match.end(1):total_match.start(2)]
+                label_matches = list(
+                    re.finditer(r"(?:支出决算(?:数)?|(?:年终)?决算执行数)", between)
+                )
+                if label_matches:
+                    phrase_start = total_match.end(1) + label_matches[-1].start()
+                else:
+                    phrase_start = val_start
+            if _block_index_of(phrase_start) != _block_index_of(val_start):
+                return _locate_span(val_start, phrase_end)
+            return _locate_span(phrase_start, phrase_end)
 
         def _locate_header() -> Tuple[int, str, int, int]:
             page, text, flat, positions, *_ = blocks[0]
@@ -2412,6 +2488,20 @@ class R33251_FunctionalDetailCompleteness(Rule):
         # 应披露集合来自识别到的项级条目：每条科目都要有年初预算与支出决算
         # 两个槽位。没有数字不是“没有检查义务”，缺失槽位同样进入未纳入清单。
         clauses = _subject_clauses(joined, items)
+        item_heads_by_start = {int(item["pos"]): str(item.get("head") or "") for item in items}
+        for clause in clauses:
+            begin, end = int(clause["start"]), int(clause["end"])
+            raw_head = (
+                item_heads_by_start.get(int(clause.get("item_start", -1)), "")
+                if begin == int(clause.get("item_start", -1))
+                else ""
+            ) or str(clause.get("label") or "")
+            head_label = _short_subject_head(raw_head)
+            if not head_label:
+                continue
+            for record in records:
+                if begin <= record["pos"] < end and not record.get("item_head"):
+                    record["item_head"] = head_label
         # D0 RC-3b：同条目同槽位的缺单位金额，有唯一带单位的同槽位声明时
         # 按该单位归一后参与合计；漏单位缺陷由 CMM-011 独立交付，
         # 不再让整个构成检查被阻断（宜川部门决算 P29 实证）。
@@ -2868,9 +2958,12 @@ class R33251_FunctionalDetailCompleteness(Rule):
             )
             difference = subtotal - stated
             known_exceeds = difference > envelope
-            anchor_page, anchor_text, anchor_s, anchor_e = (
+            # 共享整节锚点保留给 detail_section_anchor（同节 budget/final 归并键），
+            # 展示用 anchor_* 按阶段分别定位到年初预算或支出决算对应短语。
+            section_anchor_page, section_anchor_text, section_anchor_s, section_anchor_e = (
                 _locate(total.start()) if total is not None else _locate_header()
             )
+            anchor_page, anchor_text, anchor_s, anchor_e = _locate_total_stage(total, kind)
             calc_evidence.update({
                 "subtotal_wan": _wan_display(subtotal),
                 "stated_total_wan": _wan_display(stated),
@@ -3476,8 +3569,8 @@ class R33251_FunctionalDetailCompleteness(Rule):
                 calculation_evidence=calc_evidence,
                 # 两种口径属于同一原文节的整改事项，但各自算式和失败回执独立保留。
                 detail_section_anchor={
-                    "page": anchor_page,
-                    "span": unique_quote(anchor_text, anchor_s, anchor_e),
+                    "page": section_anchor_page,
+                    "span": unique_quote(section_anchor_text, section_anchor_s, section_anchor_e),
                 },
                 check_relation_id=f"{self.code}:V33-251:{kind}:item_sum",
                 **({"conditional_assumed_wan": format(conditional_assumed, "f"),

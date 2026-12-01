@@ -5,6 +5,7 @@ import {
   displayReviewReasonTitle,
   displayTableName,
   extractReviewDiagnostics,
+  extractUnfinishedCheckGroups,
   getDisplayIssueTotal,
   toUiProblems,
 } from "../lib/uiAdapters";
@@ -159,6 +160,8 @@ assert.equal(
   "manual_review",
   "AI-only findings must be rendered in the manual-review bucket, not as formal issues",
 );
+assert.equal(relationV2Candidates[0].manualReviewType, "ai_candidate");
+assert.equal(relationV2Candidates[0].originalSeverity, "critical");
 assert.equal(relationV2Candidates[0].snippet, "候选引用原文");
 
 const mergeConflict = toUiProblems({
@@ -228,7 +231,7 @@ const nameAlignmentProblems = toUiProblems({
 assert.equal(nameAlignmentProblems.length, 1, "name alignment issue should be projected");
 assert.equal(
   nameAlignmentProblems[0].title,
-  "预算编制说明功能分类类款项名称与T5不一致",
+  "预算编制说明功能分类类款项名称与《一般公共预算支出功能分类预算表》不一致",
   "display.summary should override generic message in problem title",
 );
 assert.equal(
@@ -395,6 +398,7 @@ for (const [evidenceStatus, sourceComplete, expected] of [
   assert.equal(displayReviewReasonTitle("rules_not_executed"), "部分规则未执行");
   assert.ok(displayRecommendedAction("inspect_table_column_mapping").includes("列头"));
   assert.equal(displayTableName("UNKNOWN_P7_T0"), "第 7 页未识别表格");
+  assert.equal(displayTableName("UNKNOWN_P14_FOOTER"), "第 14 页跨页续表");
 
   const diagnostics = extractReviewDiagnostics({
     job_id: "job-diag-cn",
@@ -445,7 +449,7 @@ for (const [evidenceStatus, sourceComplete, expected] of [
             obligation_id: "OBL-STRUCT-NUMBER-VALIDITY",
             title: "数值单元格可解析性",
             detail:
-              "来源表映射/读取未完成：第18页FIN_07_three_public {'amount_column_unmapped': 2}；单元格 63d1b6a524010b50:r4c4 没有唯一当前事实；结构：阻断 第18页FIN_07_three_public",
+              "来源表映射/读取未完成：第18页FIN_07_three_public {'amount_column_unmapped': 2}；合计行的overseas/决算操作数缺少可唯一核对的事实；合计行的reception/决算操作数缺少可唯一核对的事实；单元格 63d1b6a524010b50:r4c4 没有唯一当前事实；结构：阻断 第18页FIN_07_three_public",
           },
         ],
       },
@@ -456,6 +460,8 @@ for (const [evidenceStatus, sourceComplete, expected] of [
   assert.equal(cleanedUnfinished[0].page, 18);
   assert.ok(!cleanedUnfinished[0].message.includes("FIN_07_three_public"));
   assert.ok(!cleanedUnfinished[0].message.includes("amount_column_unmapped"));
+  assert.ok(!cleanedUnfinished[0].message.includes("overseas"));
+  assert.ok(!cleanedUnfinished[0].message.includes("reception"));
   assert.ok(cleanedUnfinished[0].message.includes("《财政拨款“三公”经费支出决算表》"));
   assert.ok(cleanedUnfinished[0].message.includes("第4行第4列单元格"));
 
@@ -609,4 +615,143 @@ assert.equal(
   isProblemSubjectBound(cultureGroup, compositeSentenceIssue), false,
   "related_issue_ids 为空（未核证到唯一对应）时同页复合句问题仍不绑定",
 );
+
+// ---- [P2-D] 预算检查组与未完成诊断项不得按决算表展开 T1..T9 ----
+{
+  const budgetChecks = extractReviewDiagnostics(
+    {
+      job_id: "job-bud-diag-p2d",
+      report_kind: "budget",
+      review_report: {
+        schema_version: 3,
+        unfinished_checks: [
+          {
+            id: "OBL-BUD-CROSS-T3-T5",
+            record_type: "unfinished_check",
+            obligation_id: "OBL-BUD-CROSS-T3-T5",
+            title: "T3↔T5跨表勾稽",
+            detail: "BUD_T3或BUD_T5表格缺失，无法核验T3↔T5勾稽",
+          },
+        ],
+      },
+    } as any,
+    "unfinished_checks",
+  );
+  assert.equal(budgetChecks.length, 1);
+  assert.equal(budgetChecks[0].title, "《支出预算总表》↔《一般公共预算支出功能分类预算表》跨表勾稽");
+  assert.equal(
+    budgetChecks[0].message,
+    "《支出预算总表》或《一般公共预算支出功能分类预算表》表格缺失，无法核验《支出预算总表》↔《一般公共预算支出功能分类预算表》勾稽",
+  );
+  assert.ok(!budgetChecks[0].message.includes("决算"), "预算诊断不得出现决算表名");
+
+  const inferredBudgetChecks = extractReviewDiagnostics(
+    {
+      job_id: "job-bud-infer-p2d",
+      review_report: {
+        schema_version: 3,
+        unfinished_checks: [
+          {
+            id: "OBL-CROSS-T3-T5",
+            record_type: "unfinished_check",
+            obligation_id: "OBL-CROSS-T3-T5",
+            title: "跨表勾稽未核验",
+            detail: "BUD_T3或BUD_T5表格缺失，无法核验T3↔T5勾稽",
+          },
+        ],
+      },
+    } as any,
+    "unfinished_checks",
+  );
+  assert.equal(
+    inferredBudgetChecks[0].message,
+    "《支出预算总表》或《一般公共预算支出功能分类预算表》表格缺失，无法核验《支出预算总表》↔《一般公共预算支出功能分类预算表》勾稽",
+  );
+
+  const budgetGroups = extractUnfinishedCheckGroups(
+    {
+      job_id: "job-bud-diag-p2d",
+      report_kind: "budget",
+      review_report: {
+        schema_version: 3,
+        unfinished_check_groups: [
+          {
+            id: "grp-bud-t3-t5",
+            title: "T3↔T5跨表勾稽待核",
+            check_ids: [budgetChecks[0].id],
+            plain_reason: "无法核验T3↔T5勾稽",
+            action_hint: "请先核对T3与T5缺表情况",
+          },
+        ],
+      },
+    } as any,
+    budgetChecks,
+  );
+  assert.equal(budgetGroups.length, 1);
+  assert.equal(budgetGroups[0].title, "《支出预算总表》↔《一般公共预算支出功能分类预算表》跨表勾稽待核");
+  assert.equal(budgetGroups[0].plainReason, "无法核验《支出预算总表》↔《一般公共预算支出功能分类预算表》勾稽");
+  assert.equal(budgetGroups[0].actionHint, "请先核对《支出预算总表》与《一般公共预算支出功能分类预算表》缺表情况");
+  assert.ok(!`${budgetGroups[0].title}${budgetGroups[0].plainReason}${budgetGroups[0].actionHint}`.includes("决算"));
+
+  const inferredGroups = extractUnfinishedCheckGroups(
+    {
+      job_id: "job-bud-infer-p2d",
+      review_report: {
+        schema_version: 3,
+        unfinished_check_groups: [
+          {
+            id: "grp-infer-t3-t5",
+            title: "跨表勾稽待核",
+            check_ids: [inferredBudgetChecks[0].id],
+            plain_reason: "BUD_T3或BUD_T5表格缺失，无法核验T3↔T5勾稽",
+          },
+        ],
+      },
+    } as any,
+    inferredBudgetChecks,
+  );
+  assert.equal(
+    inferredGroups[0].plainReason,
+    "《支出预算总表》或《一般公共预算支出功能分类预算表》表格缺失，无法核验《支出预算总表》↔《一般公共预算支出功能分类预算表》勾稽",
+  );
+
+  const fundGroups = extractUnfinishedCheckGroups(
+    {
+      job_id: "job-fund-related-locs",
+      review_report: {
+        schema_version: 3,
+        unfinished_check_groups: [
+          {
+            id: "grp-fund-detail",
+            title: "政府性基金表内科目待核对",
+            check_ids: [inferredBudgetChecks[0].id],
+            page: 20,
+            table_name: "政府性基金预算财政拨款收入支出决算表",
+            location_level: "exact",
+            evidence: [{ page: 20, bbox: [95, 313, 262, 345] }],
+            related_locations: [
+              {
+                page: 28,
+                label: "说明原文",
+                evidence: [
+                  { page: 28, bbox: [100, 233, 524, 253] },
+                  { page: 99, bbox: [10, 10, 20, 20] },
+                  { page: 28, bbox: [50, 50, 40, 60] },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    } as any,
+    inferredBudgetChecks,
+  );
+  assert.equal(fundGroups[0].relatedLocations?.length, 1);
+  assert.equal(fundGroups[0].relatedLocations?.[0].page, 28);
+  assert.equal(fundGroups[0].relatedLocations?.[0].label, "说明原文");
+  assert.deepEqual(fundGroups[0].relatedLocations?.[0].evidence, [
+    { page: 28, bbox: [100, 233, 524, 253] },
+  ]);
+}
+
 console.log("P24 subject-binding tests passed");

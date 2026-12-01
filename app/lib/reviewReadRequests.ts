@@ -10,7 +10,7 @@ export function readReviewJson<T>(url: string): Promise<T> {
     const response = await fetch(url, { cache: "no-store", signal });
     if (!response.ok) throw new Error(`复核数据读取失败（HTTP ${response.status}）`);
     return response.json();
-  });
+  }, 60_000);
   const entry = { promise: request.load().finally(() => {
     if (pendingReads.get(url) === entry) pendingReads.delete(url);
   }), reset: request.reset };

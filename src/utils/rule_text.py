@@ -21,6 +21,32 @@ def strip_list_prefix(message: str) -> str:
     return _LIST_PREFIX_RE.sub("", message or "").strip()
 
 
+def _split_top_level(text: str, delimiters: tuple[str, ...]) -> Optional[str]:
+    """Split on the first delimiter outside nested quotes/brackets so titles never truncate mid-quote."""
+    stack: list[str] = []
+    symmetric = {'"': '"', "'": "'"}
+    pairs = {"“": "”", "「": "」", "《": "》", "【": "】", "（": "）", "(": ")"}
+    closers = set(pairs.values())
+    for idx, ch in enumerate(text):
+        if stack and ch == stack[-1]:
+            stack.pop()
+            continue
+        if not stack and ch in delimiters and idx > 0:
+            head = text[:idx].strip()
+            if head:
+                return head[:80]
+        if ch in pairs:
+            stack.append(pairs[ch])
+        elif ch in symmetric:
+            if stack and stack[-1] == symmetric[ch]:
+                stack.pop()
+            else:
+                stack.append(symmetric[ch])
+        elif stack and ch in closers and stack[-1] == ch:
+            stack.pop()
+    return None
+
+
 def infer_rule_title(rule_code: str, message: str) -> str:
     normalized_rule = str(rule_code or "").strip().upper()
     override = _RULE_TITLE_OVERRIDES.get(normalized_rule)
@@ -30,12 +56,23 @@ def infer_rule_title(rule_code: str, message: str) -> str:
     clean = strip_list_prefix(message)
     if not clean:
         return rule_code or "规则命中"
-    if "（" in clean:
-        return clean.split("（", 1)[0].strip()[:80] or clean[:80]
-    if ":" in clean:
-        return clean.split(":", 1)[0].strip()[:80] or clean[:80]
+    clean = clean.split("\n", 1)[0].strip()
+    clean = re.sub(r"[；;]?\s*差异位置[：:].*$", "", clean).strip()
+    clean = re.sub(r"[；;]?\s*以下原件空白格按0参与计算.*$", "", clean).strip()
+    clean = re.sub(r"[；;]?\s*依据[：:]\s*确认单.*$", "", clean).strip()
+    # 先按顶层冒号切出短标题，防止引号内部冒号（如“单位：万元”）或后文科目名括号抢先切分导致半句截断。
     if "：" in clean:
-        return clean.split("：", 1)[0].strip()[:80] or clean[:80]
+        split = _split_top_level(clean, ("：",))
+        if split:
+            return split
+    if ":" in clean:
+        split = _split_top_level(clean, (":",))
+        if split:
+            return split
+    if "（" in clean and len(clean) > 40:
+        split = _split_top_level(clean, ("（",))
+        if split:
+            return split
     return clean[:80]
 
 

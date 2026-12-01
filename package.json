@@ -7,9 +7,11 @@
     "dev:frontend": "npm --prefix app run dev",
     "dev:backend": "node scripts/dev-backend.cjs",
     "dev:backend:noauth": "node scripts/dev-backend.cjs --noauth",
-    "test:dev-scripts": "node --test scripts/dev-services.test.cjs scripts/dev-backend-supervisor.test.cjs",
+    "test:dev-scripts": "node --test scripts/dev-services.test.cjs scripts/dev-backend-supervisor.test.cjs scripts/next-output.test.cjs",
     "setup:python": "python scripts/setup_python_env.py",
-    "install:all": "npm install && npm --prefix app install && npm run setup:python"
+    "install:all": "npm install && npm --prefix app install && npm run setup:python",
+    "web:prod": "node scripts/web-prod.cjs",
+    "web:compress": "node scripts/web-compress.cjs"
   },
   "devDependencies": {
     "@types/node": "^24.5.2",

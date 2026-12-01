@@ -253,7 +253,7 @@ const SOURCE_OFFICIAL = {
   source_url: "https://www.shpt.gov.cn/xxgk/2024-final.html",
   source_page_title: "规划和自然资源局（本部）财政信息页",
   source_site: "普陀区政府门户网站",
-  published_at: "2025-08-20T00:00:00Z",
+  published_at: "2025-08-19T16:00:00Z", // 上海当地 8 月 20 日零点。
   discovered_at: "2026-09-20T15:38:00Z",
   last_checked_at: null,
   source_page_hash: null,

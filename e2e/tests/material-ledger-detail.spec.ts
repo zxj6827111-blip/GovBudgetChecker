@@ -359,6 +359,8 @@ test.describe("检查覆盖：不可用时不冒充 100%", () => {
 });
 
 test.describe("材料来源：人工上传无 URL 是正常形态", () => {
+  test.use({ timezoneId: "America/Los_Angeles" });
+
   test("人工上传显示「人工上传」，不显示「来源缺失」", async ({ page }) => {
     await installDetailMocks(page);
     await page.goto(`/materials/slots/${SLOT_MAIN}?tab=versions`);
@@ -369,7 +371,7 @@ test.describe("材料来源：人工上传无 URL 是正常形态", () => {
     await expect(page.getByTestId("gbc-material-source-1-url")).toContainText("人工上传来源本就没有 URL");
 
     // 官网来源单独显示发布日期
-    await expect(page.getByTestId("gbc-material-source-0-published")).toContainText("2025-08-20");
+    await expect(page.getByTestId("gbc-material-source-0-published")).toHaveText("2025-08-20");
     const text = await page.getByTestId("gbc-material-detail-panel-versions").innerText();
     expect(text).not.toContain("来源缺失");
   });

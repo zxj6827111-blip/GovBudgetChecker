@@ -24,8 +24,8 @@ export async function GET(
       cache: "no-store",
       headers: auth.headers,
     });
-    const text = await res.text();
-    return new NextResponse(text, {
+    const body = await res.arrayBuffer();
+    return new NextResponse(body, {
       status: res.status,
       headers: {
         "Content-Type": res.headers.get("content-type") ?? "application/json",

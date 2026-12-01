@@ -386,7 +386,7 @@ assert.equal(presentCell.slot?.slot_id, "slot-1");
 assert.equal(buildMaterialQuery(DEFAULT_MATERIAL_FILTERS), "", "默认筛选不产生查询串");
 assert.equal(
   buildMaterialQuery({ fiscalYear: "2025", reportKind: "budget", status: "missing" }),
-  "?fiscal_year=2025&report_kind=budget&status=missing",
+  "?reporting_year=2025&report_kind=budget&status=missing",
 );
 assert.equal(
   buildMaterialQuery(DEFAULT_MATERIAL_FILTERS, { q: "民政", page: "1" }),
@@ -398,7 +398,8 @@ assert.deepEqual(normalizeFiscalYearInput("2025"), { raw: "2025", value: "2025",
 assert.equal(normalizeFiscalYearInput("25").valid, false, "两位年份不得被猜成 2025");
 assert.equal(normalizeFiscalYearInput("25").value, "", "非法输入不参与查询");
 assert.equal(normalizeFiscalYearInput("1999").valid, false);
-assert.equal(normalizeFiscalYearInput("2100").valid, false);
+assert.equal(normalizeFiscalYearInput("2100").valid, true);
+assert.equal(normalizeFiscalYearInput("2101").valid, false);
 assert.equal(normalizeFiscalYearInput("abcd").valid, false);
 assert.deepEqual(normalizeFiscalYearInput(" 2026 ").value, "2026");
 

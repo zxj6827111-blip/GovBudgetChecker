@@ -1,0 +1,1581 @@
+[
+  {
+    "type": "Excel",
+    "family": "reception",
+    "case": "complete-note",
+    "note": "公务接待2批、6人。",
+    "source": "第8页三公经费说明。",
+    "expected": [
+      "是"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "reception",
+    "case": "complete-citation",
+    "note": "已核实。",
+    "source": "公务接待2批、6人。",
+    "expected": [
+      "是"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "reception",
+    "case": "partial-note",
+    "note": "公务接待2批。",
+    "source": "第8页三公经费说明。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "reception",
+    "case": "partial-citation",
+    "note": "已核实。",
+    "source": "公务接待2批。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "reception",
+    "case": "only-ref-note",
+    "note": "公务接待批次及人数见附表。",
+    "source": "第8页三公经费说明。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "reception",
+    "case": "only-ref-citation",
+    "note": "已核实。",
+    "source": "公务接待批次及人数见附表。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "reception",
+    "case": "amount-note",
+    "note": "核实本年公务接待费支出0.80万元。",
+    "source": "第8页三公经费说明。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "reception",
+    "case": "amount-citation",
+    "note": "已核实。",
+    "source": "核实本年公务接待费支出0.80万元。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "reception",
+    "case": "unverified-note",
+    "note": "公务接待2批，人数仍需核实。",
+    "source": "第8页三公经费说明。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "reception",
+    "case": "unverified-citation",
+    "note": "已核实。",
+    "source": "公务接待2批，人数仍需核实。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "reception",
+    "case": "only-one-and-ref-note",
+    "note": "公务接待2批，人数见附表。",
+    "source": "第8页三公经费说明。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "reception",
+    "case": "only-one-and-ref-citation",
+    "note": "已核实。",
+    "source": "公务接待2批，人数见附表。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "reception",
+    "case": "explicit-note",
+    "note": "公务接待批次已核实，人数已核实。",
+    "source": "第8页三公经费说明。",
+    "expected": [
+      "是"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "reception",
+    "case": "explicit-citation",
+    "note": "已核实。",
+    "source": "公务接待批次已核实，人数已核实。",
+    "expected": [
+      "是"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "reception",
+    "case": "zeros-note",
+    "note": "本年公务接待费决算支出为0.00万元。",
+    "source": "第8页三公经费说明。",
+    "expected": [
+      "是",
+      "不适用"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "reception",
+    "case": "zeros-citation",
+    "note": "已核实。",
+    "source": "本年公务接待费决算支出为0.00万元。",
+    "expected": [
+      "是",
+      "不适用"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "reception",
+    "case": "named-only-note",
+    "note": "公务接待批次已核实。",
+    "source": "第8页三公经费说明。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "reception",
+    "case": "named-only-citation",
+    "note": "已核实。",
+    "source": "公务接待批次已核实。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "reception",
+    "case": "later-correction",
+    "note": "补件后已确认公务接待3批8人。",
+    "source": "公务接待2批、6人。",
+    "expected": [
+      "是",
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "reception",
+    "case": "same",
+    "note": "经核实，公务接待2批、6人。",
+    "source": "公务接待2批、6人。",
+    "expected": [
+      "是"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "reception",
+    "case": "explicit-pending-citation",
+    "note": "公务接待2批、6人。",
+    "source": "公务接待人数无法核实。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "reception",
+    "case": "explicit-pending-note",
+    "note": "公务接待人数无法核实。",
+    "source": "公务接待2批、6人。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "reception",
+    "case": "other-family",
+    "note": "因公出国1团3人。",
+    "source": "第8页三公经费说明。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "overseas",
+    "case": "complete-note",
+    "note": "因公出国1团、5人。",
+    "source": "第8页三公经费说明。",
+    "expected": [
+      "是"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "overseas",
+    "case": "complete-citation",
+    "note": "已核实。",
+    "source": "因公出国1团、5人。",
+    "expected": [
+      "是"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "overseas",
+    "case": "partial-note",
+    "note": "因公出国1团。",
+    "source": "第8页三公经费说明。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "overseas",
+    "case": "partial-citation",
+    "note": "已核实。",
+    "source": "因公出国1团。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "overseas",
+    "case": "only-ref-note",
+    "note": "因公出国团组数及人数见附表。",
+    "source": "第8页三公经费说明。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "overseas",
+    "case": "only-ref-citation",
+    "note": "已核实。",
+    "source": "因公出国团组数及人数见附表。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "overseas",
+    "case": "amount-note",
+    "note": "核实本年因公出国（境）费支出0.80万元。",
+    "source": "第8页三公经费说明。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "overseas",
+    "case": "amount-citation",
+    "note": "已核实。",
+    "source": "核实本年因公出国（境）费支出0.80万元。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "overseas",
+    "case": "unverified-note",
+    "note": "因公出国1团，人数仍需核实。",
+    "source": "第8页三公经费说明。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "overseas",
+    "case": "unverified-citation",
+    "note": "已核实。",
+    "source": "因公出国1团，人数仍需核实。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "overseas",
+    "case": "only-one-and-ref-note",
+    "note": "因公出国1团，人数见附表。",
+    "source": "第8页三公经费说明。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "overseas",
+    "case": "only-one-and-ref-citation",
+    "note": "已核实。",
+    "source": "因公出国1团，人数见附表。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "overseas",
+    "case": "explicit-note",
+    "note": "因公出国团组数已核实，人数已核实。",
+    "source": "第8页三公经费说明。",
+    "expected": [
+      "是"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "overseas",
+    "case": "explicit-citation",
+    "note": "已核实。",
+    "source": "因公出国团组数已核实，人数已核实。",
+    "expected": [
+      "是"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "overseas",
+    "case": "zeros-note",
+    "note": "本年因公出国（境）费决算支出为0.00万元。",
+    "source": "第8页三公经费说明。",
+    "expected": [
+      "是",
+      "不适用"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "overseas",
+    "case": "zeros-citation",
+    "note": "已核实。",
+    "source": "本年因公出国（境）费决算支出为0.00万元。",
+    "expected": [
+      "是",
+      "不适用"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "overseas",
+    "case": "named-only-note",
+    "note": "因公出国团组数已核实。",
+    "source": "第8页三公经费说明。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "overseas",
+    "case": "named-only-citation",
+    "note": "已核实。",
+    "source": "因公出国团组数已核实。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "overseas",
+    "case": "later-correction",
+    "note": "补件后已确认因公出国2团7人。",
+    "source": "因公出国1团、5人。",
+    "expected": [
+      "是",
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "overseas",
+    "case": "same",
+    "note": "经核实，因公出国1团、5人。",
+    "source": "因公出国1团、5人。",
+    "expected": [
+      "是"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "overseas",
+    "case": "explicit-pending-citation",
+    "note": "因公出国1团、5人。",
+    "source": "因公出国人数无法核实。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "overseas",
+    "case": "explicit-pending-note",
+    "note": "因公出国人数无法核实。",
+    "source": "因公出国1团、5人。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "overseas",
+    "case": "other-family",
+    "note": "公务接待2批6人。",
+    "source": "第8页三公经费说明。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "vehicle_purchase",
+    "case": "complete-note",
+    "note": "公务用车购置2辆、保有量6辆。",
+    "source": "第8页三公经费说明。",
+    "expected": [
+      "是"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "vehicle_purchase",
+    "case": "complete-citation",
+    "note": "已核实。",
+    "source": "公务用车购置2辆、保有量6辆。",
+    "expected": [
+      "是"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "vehicle_purchase",
+    "case": "partial-note",
+    "note": "公务用车购置2辆。",
+    "source": "第8页三公经费说明。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "vehicle_purchase",
+    "case": "partial-citation",
+    "note": "已核实。",
+    "source": "公务用车购置2辆。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "vehicle_purchase",
+    "case": "only-ref-note",
+    "note": "公务用车购置数量及保有量见附表。",
+    "source": "第8页三公经费说明。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "vehicle_purchase",
+    "case": "only-ref-citation",
+    "note": "已核实。",
+    "source": "公务用车购置数量及保有量见附表。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "vehicle_purchase",
+    "case": "amount-note",
+    "note": "核实本年公务用车购置费支出0.80万元。",
+    "source": "第8页三公经费说明。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "vehicle_purchase",
+    "case": "amount-citation",
+    "note": "已核实。",
+    "source": "核实本年公务用车购置费支出0.80万元。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "vehicle_purchase",
+    "case": "unverified-note",
+    "note": "公务用车购置2辆，保有量仍需核实。",
+    "source": "第8页三公经费说明。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "vehicle_purchase",
+    "case": "unverified-citation",
+    "note": "已核实。",
+    "source": "公务用车购置2辆，保有量仍需核实。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "vehicle_purchase",
+    "case": "only-one-and-ref-note",
+    "note": "公务用车购置2辆，保有量见附表。",
+    "source": "第8页三公经费说明。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "vehicle_purchase",
+    "case": "only-one-and-ref-citation",
+    "note": "已核实。",
+    "source": "公务用车购置2辆，保有量见附表。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "vehicle_purchase",
+    "case": "explicit-note",
+    "note": "公务用车购置数量已核实，保有量已核实。",
+    "source": "第8页三公经费说明。",
+    "expected": [
+      "是"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "vehicle_purchase",
+    "case": "explicit-citation",
+    "note": "已核实。",
+    "source": "公务用车购置数量已核实，保有量已核实。",
+    "expected": [
+      "是"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "vehicle_purchase",
+    "case": "zeros-note",
+    "note": "本年公务用车购置费决算支出为0.00万元。",
+    "source": "第8页三公经费说明。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "vehicle_purchase",
+    "case": "zeros-citation",
+    "note": "已核实。",
+    "source": "本年公务用车购置费决算支出为0.00万元。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "vehicle_purchase",
+    "case": "named-only-note",
+    "note": "公务用车购置数量已核实。",
+    "source": "第8页三公经费说明。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "vehicle_purchase",
+    "case": "named-only-citation",
+    "note": "已核实。",
+    "source": "公务用车购置数量已核实。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "vehicle_purchase",
+    "case": "later-correction",
+    "note": "补件后已确认公务用车购置3辆、保有量8辆。",
+    "source": "公务用车购置2辆、保有量6辆。",
+    "expected": [
+      "是",
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "vehicle_purchase",
+    "case": "same",
+    "note": "经核实，公务用车购置2辆、保有量6辆。",
+    "source": "公务用车购置2辆、保有量6辆。",
+    "expected": [
+      "是"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "vehicle_purchase",
+    "case": "explicit-pending-citation",
+    "note": "公务用车购置2辆、保有量6辆。",
+    "source": "公务用车保有量无法核实。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "vehicle_purchase",
+    "case": "explicit-pending-note",
+    "note": "公务用车保有量无法核实。",
+    "source": "公务用车购置2辆、保有量6辆。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "Excel",
+    "family": "vehicle_purchase",
+    "case": "other-family",
+    "note": "公务接待2批6人。",
+    "source": "第8页三公经费说明。",
+    "expected": [
+      "待复核"
+    ]
+  },
+  {
+    "type": "PDF",
+    "family": "CMM024-income",
+    "case": "single-150",
+    "pages": [
+      [
+        "本年收入合计150.00万元，其中：",
+        "事业收入60.00万元，",
+        "财政拨款收入50.00万元，",
+        "其他收入40.00万元。"
+      ]
+    ],
+    "expected": []
+  },
+  {
+    "type": "PDF",
+    "family": "CMM024-income",
+    "case": "separate-component-150",
+    "pages": [
+      [
+        "本年收入合计150.00万元，其中：",
+        "事业收入60.00万元，"
+      ],
+      [
+        "财政拨款收入50.00万元，",
+        "其他收入40.00万元。"
+      ]
+    ],
+    "expected": []
+  },
+  {
+    "type": "PDF",
+    "family": "CMM024-income",
+    "case": "split-label-150",
+    "pages": [
+      [
+        "本年收入合计150.00万元，其中：",
+        "事业收入60.00万元，",
+        "财政"
+      ],
+      [
+        "拨款收入50.00万元，",
+        "其他收入40.00万元。"
+      ]
+    ],
+    "expected": []
+  },
+  {
+    "type": "PDF",
+    "family": "CMM024-income",
+    "case": "split-decimal-150",
+    "pages": [
+      [
+        "本年收入合计150.00万元，其中：",
+        "事业收入60.00万元，",
+        "财政拨款收入50."
+      ],
+      [
+        "00万元，",
+        "其他收入40.00万元。"
+      ]
+    ],
+    "expected": []
+  },
+  {
+    "type": "PDF",
+    "family": "CMM024-income",
+    "case": "split-unit-150",
+    "pages": [
+      [
+        "本年收入合计150.00万元，其中：",
+        "事业收入60.00万元，",
+        "财政拨款收入50.00"
+      ],
+      [
+        "万元，",
+        "其他收入40.00万元。"
+      ]
+    ],
+    "expected": []
+  },
+  {
+    "type": "PDF",
+    "family": "CMM024-income",
+    "case": "standalone-amount-150",
+    "pages": [
+      [
+        "本年收入合计150.00万元，其中：",
+        "事业收入60.00万元，"
+      ],
+      [
+        "财政拨款收入",
+        "50.00",
+        "万元，",
+        "其他收入40.00万元。"
+      ]
+    ],
+    "expected": []
+  },
+  {
+    "type": "PDF",
+    "family": "CMM024-income",
+    "case": "standalone-amount-samepage-150",
+    "pages": [
+      [
+        "本年收入合计150.00万元，其中：",
+        "事业收入60.00万元，",
+        "财政拨款收入",
+        "50.00",
+        "万元，",
+        "其他收入40.00万元。"
+      ]
+    ],
+    "expected": []
+  },
+  {
+    "type": "PDF",
+    "family": "CMM024-income",
+    "case": "split-head-150",
+    "pages": [
+      [
+        "本年收入合计150."
+      ],
+      [
+        "00万元，其中：",
+        "事业收入60.00万元，",
+        "财政拨款收入50.00万元，",
+        "其他收入40.00万元。"
+      ]
+    ],
+    "expected": []
+  },
+  {
+    "type": "PDF",
+    "family": "CMM024-income",
+    "case": "independent-150",
+    "pages": [
+      [
+        "本年收入合计150.00万元，其中：",
+        "事业收入60.00万元，",
+        "财政拨款收入50.00万元，",
+        "其他收入40.00万元"
+      ],
+      [
+        "本年收入合计80.00万元，其中：事业收入50.00万元，财政拨款收入30.00万元。"
+      ]
+    ],
+    "expected": []
+  },
+  {
+    "type": "PDF",
+    "family": "CMM024-income",
+    "case": "independent-split-150",
+    "pages": [
+      [
+        "本年收入合计150.00万元，其中：",
+        "事业收入60.00万元，",
+        "财政拨款收入50.00万元，",
+        "其他收入40.00万元",
+        "本年收入合计"
+      ],
+      [
+        "80.00万元，其中：",
+        "事业收入50.00万元，",
+        "财政拨款收入30.00万元。"
+      ]
+    ],
+    "expected": []
+  },
+  {
+    "type": "PDF",
+    "family": "CMM024-income",
+    "case": "single-160",
+    "pages": [
+      [
+        "本年收入合计160.00万元，其中：",
+        "事业收入60.00万元，",
+        "财政拨款收入50.00万元，",
+        "其他收入40.00万元。"
+      ]
+    ],
+    "expected": [
+      150
+    ]
+  },
+  {
+    "type": "PDF",
+    "family": "CMM024-income",
+    "case": "separate-component-160",
+    "pages": [
+      [
+        "本年收入合计160.00万元，其中：",
+        "事业收入60.00万元，"
+      ],
+      [
+        "财政拨款收入50.00万元，",
+        "其他收入40.00万元。"
+      ]
+    ],
+    "expected": [
+      150
+    ]
+  },
+  {
+    "type": "PDF",
+    "family": "CMM024-income",
+    "case": "split-label-160",
+    "pages": [
+      [
+        "本年收入合计160.00万元，其中：",
+        "事业收入60.00万元，",
+        "财政"
+      ],
+      [
+        "拨款收入50.00万元，",
+        "其他收入40.00万元。"
+      ]
+    ],
+    "expected": [
+      150
+    ]
+  },
+  {
+    "type": "PDF",
+    "family": "CMM024-income",
+    "case": "split-decimal-160",
+    "pages": [
+      [
+        "本年收入合计160.00万元，其中：",
+        "事业收入60.00万元，",
+        "财政拨款收入50."
+      ],
+      [
+        "00万元，",
+        "其他收入40.00万元。"
+      ]
+    ],
+    "expected": [
+      150
+    ]
+  },
+  {
+    "type": "PDF",
+    "family": "CMM024-income",
+    "case": "split-unit-160",
+    "pages": [
+      [
+        "本年收入合计160.00万元，其中：",
+        "事业收入60.00万元，",
+        "财政拨款收入50.00"
+      ],
+      [
+        "万元，",
+        "其他收入40.00万元。"
+      ]
+    ],
+    "expected": [
+      150
+    ]
+  },
+  {
+    "type": "PDF",
+    "family": "CMM024-income",
+    "case": "standalone-amount-160",
+    "pages": [
+      [
+        "本年收入合计160.00万元，其中：",
+        "事业收入60.00万元，"
+      ],
+      [
+        "财政拨款收入",
+        "50.00",
+        "万元，",
+        "其他收入40.00万元。"
+      ]
+    ],
+    "expected": [
+      150
+    ]
+  },
+  {
+    "type": "PDF",
+    "family": "CMM024-income",
+    "case": "standalone-amount-samepage-160",
+    "pages": [
+      [
+        "本年收入合计160.00万元，其中：",
+        "事业收入60.00万元，",
+        "财政拨款收入",
+        "50.00",
+        "万元，",
+        "其他收入40.00万元。"
+      ]
+    ],
+    "expected": [
+      150
+    ]
+  },
+  {
+    "type": "PDF",
+    "family": "CMM024-income",
+    "case": "split-head-160",
+    "pages": [
+      [
+        "本年收入合计160."
+      ],
+      [
+        "00万元，其中：",
+        "事业收入60.00万元，",
+        "财政拨款收入50.00万元，",
+        "其他收入40.00万元。"
+      ]
+    ],
+    "expected": [
+      150
+    ]
+  },
+  {
+    "type": "PDF",
+    "family": "CMM024-income",
+    "case": "independent-160",
+    "pages": [
+      [
+        "本年收入合计160.00万元，其中：",
+        "事业收入60.00万元，",
+        "财政拨款收入50.00万元，",
+        "其他收入40.00万元"
+      ],
+      [
+        "本年收入合计80.00万元，其中：事业收入50.00万元，财政拨款收入30.00万元。"
+      ]
+    ],
+    "expected": [
+      150
+    ]
+  },
+  {
+    "type": "PDF",
+    "family": "CMM024-income",
+    "case": "independent-split-160",
+    "pages": [
+      [
+        "本年收入合计160.00万元，其中：",
+        "事业收入60.00万元，",
+        "财政拨款收入50.00万元，",
+        "其他收入40.00万元",
+        "本年收入合计"
+      ],
+      [
+        "80.00万元，其中：",
+        "事业收入50.00万元，",
+        "财政拨款收入30.00万元。"
+      ]
+    ],
+    "expected": [
+      150
+    ]
+  },
+  {
+    "type": "PDF",
+    "family": "CMM024-expense",
+    "case": "single-150",
+    "pages": [
+      [
+        "本年支出合计150.00万元，其中：",
+        "基本支出60.00万元，",
+        "项目支出50.00万元，",
+        "经营支出40.00万元。"
+      ]
+    ],
+    "expected": []
+  },
+  {
+    "type": "PDF",
+    "family": "CMM024-expense",
+    "case": "separate-component-150",
+    "pages": [
+      [
+        "本年支出合计150.00万元，其中：",
+        "基本支出60.00万元，"
+      ],
+      [
+        "项目支出50.00万元，",
+        "经营支出40.00万元。"
+      ]
+    ],
+    "expected": []
+  },
+  {
+    "type": "PDF",
+    "family": "CMM024-expense",
+    "case": "split-label-150",
+    "pages": [
+      [
+        "本年支出合计150.00万元，其中：",
+        "基本支出60.00万元，",
+        "项目"
+      ],
+      [
+        "支出50.00万元，",
+        "经营支出40.00万元。"
+      ]
+    ],
+    "expected": []
+  },
+  {
+    "type": "PDF",
+    "family": "CMM024-expense",
+    "case": "split-decimal-150",
+    "pages": [
+      [
+        "本年支出合计150.00万元，其中：",
+        "基本支出60.00万元，",
+        "项目支出50."
+      ],
+      [
+        "00万元，",
+        "经营支出40.00万元。"
+      ]
+    ],
+    "expected": []
+  },
+  {
+    "type": "PDF",
+    "family": "CMM024-expense",
+    "case": "split-unit-150",
+    "pages": [
+      [
+        "本年支出合计150.00万元，其中：",
+        "基本支出60.00万元，",
+        "项目支出50.00"
+      ],
+      [
+        "万元，",
+        "经营支出40.00万元。"
+      ]
+    ],
+    "expected": []
+  },
+  {
+    "type": "PDF",
+    "family": "CMM024-expense",
+    "case": "standalone-amount-150",
+    "pages": [
+      [
+        "本年支出合计150.00万元，其中：",
+        "基本支出60.00万元，"
+      ],
+      [
+        "项目支出",
+        "50.00",
+        "万元，",
+        "经营支出40.00万元。"
+      ]
+    ],
+    "expected": []
+  },
+  {
+    "type": "PDF",
+    "family": "CMM024-expense",
+    "case": "standalone-amount-samepage-150",
+    "pages": [
+      [
+        "本年支出合计150.00万元，其中：",
+        "基本支出60.00万元，",
+        "项目支出",
+        "50.00",
+        "万元，",
+        "经营支出40.00万元。"
+      ]
+    ],
+    "expected": []
+  },
+  {
+    "type": "PDF",
+    "family": "CMM024-expense",
+    "case": "split-head-150",
+    "pages": [
+      [
+        "本年支出合计150."
+      ],
+      [
+        "00万元，其中：",
+        "基本支出60.00万元，",
+        "项目支出50.00万元，",
+        "经营支出40.00万元。"
+      ]
+    ],
+    "expected": []
+  },
+  {
+    "type": "PDF",
+    "family": "CMM024-expense",
+    "case": "independent-150",
+    "pages": [
+      [
+        "本年支出合计150.00万元，其中：",
+        "基本支出60.00万元，",
+        "项目支出50.00万元，",
+        "经营支出40.00万元"
+      ],
+      [
+        "本年支出合计80.00万元，其中：基本支出50.00万元，项目支出30.00万元。"
+      ]
+    ],
+    "expected": []
+  },
+  {
+    "type": "PDF",
+    "family": "CMM024-expense",
+    "case": "independent-split-150",
+    "pages": [
+      [
+        "本年支出合计150.00万元，其中：",
+        "基本支出60.00万元，",
+        "项目支出50.00万元，",
+        "经营支出40.00万元",
+        "本年支出合计"
+      ],
+      [
+        "80.00万元，其中：",
+        "基本支出50.00万元，",
+        "项目支出30.00万元。"
+      ]
+    ],
+    "expected": []
+  },
+  {
+    "type": "PDF",
+    "family": "CMM024-expense",
+    "case": "single-160",
+    "pages": [
+      [
+        "本年支出合计160.00万元，其中：",
+        "基本支出60.00万元，",
+        "项目支出50.00万元，",
+        "经营支出40.00万元。"
+      ]
+    ],
+    "expected": [
+      150
+    ]
+  },
+  {
+    "type": "PDF",
+    "family": "CMM024-expense",
+    "case": "separate-component-160",
+    "pages": [
+      [
+        "本年支出合计160.00万元，其中：",
+        "基本支出60.00万元，"
+      ],
+      [
+        "项目支出50.00万元，",
+        "经营支出40.00万元。"
+      ]
+    ],
+    "expected": [
+      150
+    ]
+  },
+  {
+    "type": "PDF",
+    "family": "CMM024-expense",
+    "case": "split-label-160",
+    "pages": [
+      [
+        "本年支出合计160.00万元，其中：",
+        "基本支出60.00万元，",
+        "项目"
+      ],
+      [
+        "支出50.00万元，",
+        "经营支出40.00万元。"
+      ]
+    ],
+    "expected": [
+      150
+    ]
+  },
+  {
+    "type": "PDF",
+    "family": "CMM024-expense",
+    "case": "split-decimal-160",
+    "pages": [
+      [
+        "本年支出合计160.00万元，其中：",
+        "基本支出60.00万元，",
+        "项目支出50."
+      ],
+      [
+        "00万元，",
+        "经营支出40.00万元。"
+      ]
+    ],
+    "expected": [
+      150
+    ]
+  },
+  {
+    "type": "PDF",
+    "family": "CMM024-expense",
+    "case": "split-unit-160",
+    "pages": [
+      [
+        "本年支出合计160.00万元，其中：",
+        "基本支出60.00万元，",
+        "项目支出50.00"
+      ],
+      [
+        "万元，",
+        "经营支出40.00万元。"
+      ]
+    ],
+    "expected": [
+      150
+    ]
+  },
+  {
+    "type": "PDF",
+    "family": "CMM024-expense",
+    "case": "standalone-amount-160",
+    "pages": [
+      [
+        "本年支出合计160.00万元，其中：",
+        "基本支出60.00万元，"
+      ],
+      [
+        "项目支出",
+        "50.00",
+        "万元，",
+        "经营支出40.00万元。"
+      ]
+    ],
+    "expected": [
+      150
+    ]
+  },
+  {
+    "type": "PDF",
+    "family": "CMM024-expense",
+    "case": "standalone-amount-samepage-160",
+    "pages": [
+      [
+        "本年支出合计160.00万元，其中：",
+        "基本支出60.00万元，",
+        "项目支出",
+        "50.00",
+        "万元，",
+        "经营支出40.00万元。"
+      ]
+    ],
+    "expected": [
+      150
+    ]
+  },
+  {
+    "type": "PDF",
+    "family": "CMM024-expense",
+    "case": "split-head-160",
+    "pages": [
+      [
+        "本年支出合计160."
+      ],
+      [
+        "00万元，其中：",
+        "基本支出60.00万元，",
+        "项目支出50.00万元，",
+        "经营支出40.00万元。"
+      ]
+    ],
+    "expected": [
+      150
+    ]
+  },
+  {
+    "type": "PDF",
+    "family": "CMM024-expense",
+    "case": "independent-160",
+    "pages": [
+      [
+        "本年支出合计160.00万元，其中：",
+        "基本支出60.00万元，",
+        "项目支出50.00万元，",
+        "经营支出40.00万元"
+      ],
+      [
+        "本年支出合计80.00万元，其中：基本支出50.00万元，项目支出30.00万元。"
+      ]
+    ],
+    "expected": [
+      150
+    ]
+  },
+  {
+    "type": "PDF",
+    "family": "CMM024-expense",
+    "case": "independent-split-160",
+    "pages": [
+      [
+        "本年支出合计160.00万元，其中：",
+        "基本支出60.00万元，",
+        "项目支出50.00万元，",
+        "经营支出40.00万元",
+        "本年支出合计"
+      ],
+      [
+        "80.00万元，其中：",
+        "基本支出50.00万元，",
+        "项目支出30.00万元。"
+      ]
+    ],
+    "expected": [
+      150
+    ]
+  },
+  {
+    "type": "PDF",
+    "family": "CMM020-share",
+    "case": "single-40",
+    "pages": [
+      [
+        "支出主要用于以下方面：",
+        "基本支出占60.00%；",
+        "项目支出占40.00%。"
+      ]
+    ],
+    "expected": []
+  },
+  {
+    "type": "PDF",
+    "family": "CMM020-share",
+    "case": "continuation-40",
+    "pages": [
+      [
+        "支出主要用于以下方面：",
+        "基本支出占60.00%；"
+      ],
+      [
+        "项目支出占40.00%。"
+      ]
+    ],
+    "expected": []
+  },
+  {
+    "type": "PDF",
+    "family": "CMM020-share",
+    "case": "split-number-40",
+    "pages": [
+      [
+        "支出主要用于以下方面：",
+        "基本支出占60.00%；",
+        "项目支出占"
+      ],
+      [
+        "40.00%。"
+      ]
+    ],
+    "expected": []
+  },
+  {
+    "type": "PDF",
+    "family": "CMM020-share",
+    "case": "standalone-number-40",
+    "pages": [
+      [
+        "支出主要用于以下方面：",
+        "基本支出占60.00%；"
+      ],
+      [
+        "项目支出占",
+        "40.00",
+        "%。"
+      ]
+    ],
+    "expected": []
+  },
+  {
+    "type": "PDF",
+    "family": "CMM020-share",
+    "case": "secondary-group-40",
+    "pages": [
+      [
+        "支出主要用于以下方面：",
+        "基本支出占60.00%；",
+        "项目支出占40.00%"
+      ],
+      [
+        "支出主要用于以下方面：",
+        "基本支出占50.00%；项目支出占50.00%。"
+      ]
+    ],
+    "expected": []
+  },
+  {
+    "type": "PDF",
+    "family": "CMM020-share",
+    "case": "single-30",
+    "pages": [
+      [
+        "支出主要用于以下方面：",
+        "基本支出占60.00%；",
+        "项目支出占30.00%。"
+      ]
+    ],
+    "expected": [
+      90
+    ]
+  },
+  {
+    "type": "PDF",
+    "family": "CMM020-share",
+    "case": "continuation-30",
+    "pages": [
+      [
+        "支出主要用于以下方面：",
+        "基本支出占60.00%；"
+      ],
+      [
+        "项目支出占30.00%。"
+      ]
+    ],
+    "expected": [
+      90
+    ]
+  },
+  {
+    "type": "PDF",
+    "family": "CMM020-share",
+    "case": "split-number-30",
+    "pages": [
+      [
+        "支出主要用于以下方面：",
+        "基本支出占60.00%；",
+        "项目支出占"
+      ],
+      [
+        "30.00%。"
+      ]
+    ],
+    "expected": [
+      90
+    ]
+  },
+  {
+    "type": "PDF",
+    "family": "CMM020-share",
+    "case": "standalone-number-30",
+    "pages": [
+      [
+        "支出主要用于以下方面：",
+        "基本支出占60.00%；"
+      ],
+      [
+        "项目支出占",
+        "30.00",
+        "%。"
+      ]
+    ],
+    "expected": [
+      90
+    ]
+  },
+  {
+    "type": "PDF",
+    "family": "CMM020-share",
+    "case": "secondary-group-30",
+    "pages": [
+      [
+        "支出主要用于以下方面：",
+        "基本支出占60.00%；",
+        "项目支出占30.00%"
+      ],
+      [
+        "支出主要用于以下方面：",
+        "基本支出占50.00%；项目支出占50.00%。"
+      ]
+    ],
+    "expected": [
+      90
+    ]
+  }
+]

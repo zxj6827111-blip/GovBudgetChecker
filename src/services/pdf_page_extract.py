@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import math
 import re
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 
@@ -241,8 +242,9 @@ def _rejoin_wrapped_decimals(text: str) -> str:
     """将因窄栏换行或基线偏移被拆断的数字小数片段（如 '4,235.8\\n2'）重新拼接为完整数字。"""
     if not text:
         return ""
-    text = re.sub(r"(?<=\d\.)\s*\n\s*(?=\d{1,2}(?!\d|\.))", "", text)
-    text = re.sub(r"(?<=\d\.\d)\s*\n\s*(?=\d(?!\d|\.))", "", text)
+    # 页末独立的短整数可能是印刷页码，保留行界给正文规则结合原页位置判断。
+    text = re.sub(r"(?<=\d\.)\s*\n\s*(?!\d{1,2}\s*\Z)(?=\d{1,2}(?!\d|\.))", "", text)
+    text = re.sub(r"(?<=\d\.\d)\s*\n\s*(?!\d\s*\Z)(?=\d(?!\d|\.))", "", text)
     return text
 
 
@@ -277,3 +279,103 @@ def extract_visible_text_from_page(page: Any) -> str:
         pass
     raw_text, _ = extract_aligned_page_text_and_chars(page)
     return raw_text
+
+
+@dataclass
+class TablePageBody:
+    """保留原页字符偏移的表外正文及其阅读边界。"""
+
+    text: str
+    boundaries: List[int]
+
+
+def _is_white_paragraph_box(
+    table: Sequence[Sequence[str]], box: Tuple[float, float, float, float], edges: Sequence[Dict[str, Any]],
+) -> bool:
+    """排除仅由无描边白色背景拼成的单列伪表，保留有实际网格的单列表。"""
+    if any(len(row) > 1 for row in table):
+        return False
+    left, top, right, bottom = box
+    nearby = [edge for edge in edges if edge["x0"] <= right and edge["x1"] >= left
+              and edge["top"] <= bottom and edge["bottom"] >= top]
+    return bool(nearby) and all(
+        edge.get("object_type") == "rect_edge" and edge.get("stroke") is False and edge.get("fill") is True
+        and edge.get("non_stroking_color") in (1, (1,), (1, 1, 1), (0, 0, 0, 0))
+        for edge in nearby
+    )
+
+
+def extract_table_page_body(page: Any, text: str, tables: Sequence[Any]) -> Optional[TablePageBody]:
+    boxes = [_table_bbox(table) for table in tables]
+    if any(box is None for box in boxes):
+        # 历史 JSON 只保留单元格。只在原件重新抽取的表与快照逐格对应时恢复几何。
+        detected = extract_tables_from_page(page)
+        if detected != list(tables):
+            return None
+        boxes = [_table_bbox(table) for table in detected]
+        tables = detected
+    if not boxes or any(box is None for box in boxes):
+        return None
+    table_boxes = [box for table, box in zip(tables, boxes, strict=True)
+                   if box is not None and not _is_white_paragraph_box(table, box, page.edges)]
+
+    visible = page.filter(lambda obj: is_visible_char(obj, page.height))
+    textmap = visible.get_textmap(y_tolerance=page_text_y_tolerance(visible))
+    offsets = [i for i, ch in enumerate(text) if not ch.isspace()]
+    chars = [(ch, raw) for ch, raw in textmap.tuples if ch != "\x00" and not ch.isspace()]
+    if "".join(text[i] for i in offsets) != "".join(ch for ch, _ in chars):
+        return None
+
+    masked = list(text)
+    rows = []
+    boundaries = []
+    # 坐标与非空白字符逐字对应。换行及小数拼接只改变空白，不改变输入偏移。
+    source_chars = iter(zip(offsets, chars, strict=True))
+    for line in textmap.as_string.split("\n"):
+        row_boxes = []
+        first_offset = None
+        last_offset = None
+        inside_table = False
+        for ch in line:
+            if ch == "\x00" or ch.isspace():
+                continue
+            pos, (_, raw) = next(source_chars)
+            if raw is None:
+                return None
+            box = _normalize_bbox((raw["x0"], raw["top"], raw["x1"], raw["bottom"]))
+            if box is None:
+                return None
+            x0, top, x1, bottom = box
+            if any(x0 < box_r and x1 > box_l and top < box_b and bottom > box_t
+                   for box_l, box_t, box_r, box_b in table_boxes):
+                masked[pos] = " "
+                inside_table = True
+                continue
+            if first_offset is None:
+                first_offset = pos
+            elif inside_table or any(row_boxes[-1][2] <= box_l and box_r <= x0
+                                     and top < box_b and bottom > box_t
+                                     for box_l, box_t, box_r, box_b in table_boxes):
+                boundaries.append(pos)
+            inside_table = False
+            last_offset = pos
+            row_boxes.append(box)
+        if first_offset is not None:
+            rows.append((first_offset, last_offset, (
+                min(box[0] for box in row_boxes), min(box[1] for box in row_boxes),
+                max(box[2] for box in row_boxes), max(box[3] for box in row_boxes),
+            )))
+
+    # 同页上方或侧边的表可以排除，位于连续正文之间的表则不能跨过去拼金额。
+    for (_, _, before), (start, _, after) in zip(rows, rows[1:], strict=False):
+        left, right = min(before[0], after[0]), max(before[2], after[2])
+        if any(left < box_r and right > box_l and before[3] <= (box_t + box_b) / 2 <= after[1]
+               for box_l, box_t, box_r, box_b in table_boxes):
+            boundaries.append(start)
+    if rows:
+        _, last, body = rows[-1]
+        if any(body[0] < box_r and body[2] > box_l and body[3] <= box_t
+               for box_l, box_t, box_r, _ in table_boxes):
+            boundaries.append(last + 1)
+
+    return TablePageBody("".join(masked), boundaries)

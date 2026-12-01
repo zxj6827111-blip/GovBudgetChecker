@@ -30,6 +30,9 @@ export interface ObligationCardProps {
   item: ObligationReviewItemRecord;
   allItems: ObligationReviewItemRecord[];
   workflowStatus: string | null;
+  reportKind?: string | null;
+  positionLabel?: string;
+  onCollapse?: () => void;
   selectedEvidenceRefKey?: string | null;
   onSelectEvidenceRef?: (refKey: string) => void;
   onOpenScope?: () => void;
@@ -40,6 +43,9 @@ export function ObligationCard({
   item,
   allItems,
   workflowStatus,
+  reportKind,
+  positionLabel,
+  onCollapse,
   selectedEvidenceRefKey,
   onSelectEvidenceRef,
   onOpenScope,
@@ -47,7 +53,11 @@ export function ObligationCard({
   const guidance = obligationGuidance(item, allItems);
   const checkName = item.title?.trim() || item.obligation_id;
   const reasonLabel = item.reason_label || item.reason || "";
-  const reasonDetail = readableObligationReason(item.detail);
+  const effectiveKind =
+    reportKind && reportKind !== "unknown"
+      ? reportKind
+      : [item.obligation_id, item.title].filter(Boolean).join(" ");
+  const reasonDetail = readableObligationReason(item.detail, effectiveKind);
   const decisionLabel = item.decision && item.decision in OBLIGATION_DECISION_LABELS
     ? OBLIGATION_DECISION_LABELS[item.decision as keyof typeof OBLIGATION_DECISION_LABELS]
     : null;
@@ -58,16 +68,26 @@ export function ObligationCard({
       data-testid="gbc-review-issue-detail"
       data-detail-problem-id={problem.id}
       data-workflow-status={workflowStatus ?? "pending"}
-      className="px-4 py-4 text-slate-800 sm:px-5"
+      className="border-l-4 border-l-info-600 pl-3 text-slate-800"
     >
-      <div className="mb-2.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[0.75em] text-slate-500">
-        <span className="rounded-full bg-warning-100 px-2 py-0.5 font-medium text-warning-700">未能自动核对</span>
-        <span className={`rounded-full px-2 py-0.5 font-medium ${CATEGORY_TONE_CLASSES[guidance.categoryTone]}`}>{guidance.categoryLabel}</span>
-        <span>{[item.group_title, item.obligation_id, problem.page ? `第 ${problem.page} 页` : ""].filter(Boolean).join(" · ")}</span>
+      <div className="gbc-d-meta mb-1.5 flex flex-wrap items-center gap-1.5 text-xs text-slate-500">
+        <span className="rounded-full border border-info-200 bg-info-100 px-2 py-0.5 text-xs font-semibold text-info-700">待核实</span>
+        <span className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${CATEGORY_TONE_CLASSES[guidance.categoryTone]}`}>{guidance.categoryLabel}</span>
+        <span>{[positionLabel, item.group_title, problem.page ? `第 ${problem.page} 页` : ""].filter(Boolean).join(" · ")}</span>
         <WorkflowStatusBadge workflowStatus={workflowStatus} />
+        {onCollapse ? (
+          <button
+            type="button"
+            onClick={onCollapse}
+            data-testid="gbc-review-collapse-card"
+            className="ml-auto inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-xs text-slate-500 hover:bg-surface-100 hover:text-slate-800"
+          >
+            收起 ▴
+          </button>
+        ) : null}
       </div>
 
-      <h2 className="mb-3 break-words text-[1.25em] font-semibold leading-snug text-slate-900">{checkName}</h2>
+      <h2 className="gbc-d-title mb-2 break-words text-[18px] font-bold leading-snug text-slate-900">{checkName}</h2>
 
       <section className="mb-4 rounded-md bg-warning-50 px-3.5 py-3" data-testid={`gbc-review-obligation-reason-${item.obligation_id}`}>
         <h3 className="mb-1 text-[0.8em] font-semibold text-warning-700">为什么没能自动核对</h3>

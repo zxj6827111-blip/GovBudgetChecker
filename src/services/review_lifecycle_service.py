@@ -56,6 +56,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 from fastapi import HTTPException
+from starlette.concurrency import run_in_threadpool
 from src.db.transaction import in_transaction
 
 from src.engine.check_obligations import (
@@ -132,7 +133,7 @@ from src.schemas.review_lifecycle import (
 from src.services import review_context_query, review_obligation_store, review_session_store
 from src.services.review_session_store import BASIS_TOKEN_SEPARATOR
 from src.services.audit_log import append_audit_event
-from src.services.material_detail_query_service import build_coverage
+from src.services.material_detail_query_service import MaterialDetailQueryService, build_coverage
 from src.services.material_slot_service import MaterialSlotService
 from src.services.material_slot_status import (
     ANALYSIS_DONE,
@@ -268,8 +269,7 @@ async def _load_state(
         completed_session=completed,
         history=history,
     )
-    _load_problem_set(state)
-    _load_coverage(state)
+    await run_in_threadpool(_load_problem_set_and_coverage, state)
     await _load_obligation_decisions(conn, state)
     return state
 
@@ -339,9 +339,9 @@ async def _mutation_scope(conn: Any, effects: _CommitEffects):
         async with review_session_store.review_transaction(conn):
             yield effects
     except BaseException:
-        _compensate_lock_writes(effects)
+        await run_in_threadpool(_compensate_lock_writes, effects)
         raise
-    _run_post_commit_effects(effects)
+    await run_in_threadpool(_run_post_commit_effects, effects)
 
 
 def _run_post_commit_effects(effects: _CommitEffects) -> None:
@@ -407,7 +407,36 @@ def _issue_decision_snapshot(job_uuid: str) -> Dict[str, Any]:
         return {"decisions": {}, "ignored_issue_ids": [], "token": ""}
 
 
-def _load_problem_set(state: ReviewState) -> None:
+_DEFAULT_ISSUE_DECISION_SNAPSHOT = _issue_decision_snapshot
+
+
+def load_worklist_problem_snapshots(job_ids: Sequence[str]) -> Dict[str, Dict[str, Any]]:
+    """批量读取多份材料的复核问题快照，避免清单接口逐条加锁与重读状态文件。"""
+    unique_ids = list(dict.fromkeys(str(job_id or "").strip() for job_id in job_ids if str(job_id or "").strip()))
+    if not unique_ids:
+        return {}
+    if _issue_decision_snapshot is not _DEFAULT_ISSUE_DECISION_SNAPSHOT:
+        return {job_id: _issue_decision_snapshot(job_id) for job_id in unique_ids}
+    from src.services import issue_workflow_store
+
+    try:
+        return issue_workflow_store.get_jobs_problem_snapshots(unique_ids)
+    except Exception:  # noqa: BLE001 - 读不到就按空快照 + 空 token 处理（fail-closed）
+        logger.warning("Failed to batch read problem snapshots", exc_info=True)
+        return {
+            job_id: {"decisions": {}, "ignored_issue_ids": [], "token": ""}
+            for job_id in unique_ids
+        }
+
+
+def _load_problem_set_and_coverage(state: ReviewState) -> None:
+    _load_problem_set(state)
+    _load_coverage(state)
+
+
+def _load_problem_set(
+    state: ReviewState, *, decision_snapshot: Optional[Dict[str, Any]] = None
+) -> None:
     """装载复核问题集合与工作流决定。
 
     问题集合的计算放在服务端**唯一**一处（``review_problem_set``），
@@ -418,7 +447,7 @@ def _load_problem_set(state: ReviewState) -> None:
     if not job_uuid:
         return
     result_row = state.analysis.result_row or {}
-    snapshot = _issue_decision_snapshot(job_uuid)
+    snapshot = decision_snapshot if decision_snapshot is not None else _issue_decision_snapshot(job_uuid)
     ignored = list(snapshot.get("ignored_issue_ids") or [])
     problems = collect_review_problems(
         job_uuid=job_uuid,
@@ -1058,31 +1087,120 @@ def review_session_matches(session: Dict[str, Any], *, slot_id: Any,
     )
 
 
+def resolve_worklist_session_state(
+    slot_row: Dict[str, Any],
+    *,
+    document_version_id: Any,
+    job_uuid: Any,
+    analysis_revision: Any,
+    completed: bool,
+    history: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """只读清单会话状态归并（不加载大结果，与详情页共用版本/代际判据）。"""
+    matching = [
+        session for session in history
+        if review_session_matches(
+            session,
+            slot_id=slot_row.get("slot_id"),
+            document_version_id=document_version_id,
+            job_uuid=job_uuid,
+            analysis_revision=analysis_revision,
+        )
+    ]
+    active = next((s for s in matching if s.get("status") == "in_progress"), None)
+    completed_session = next((s for s in matching if s.get("status") == "completed"), None)
+    effective = active or completed_session
+    status = (
+        "waiting_analysis" if not completed else
+        "in_progress" if active else
+        "completed" if completed_session else
+        "invalidated" if history else "pending"
+    )
+    return {
+        "review_status": status,
+        "reviewer": _opt_text((effective or {}).get("completed_by") or (effective or {}).get("started_by")),
+        "reviewed_at": _opt_iso((effective or {}).get("completed_at") or (effective or {}).get("started_at")),
+        "effective_session_id": (
+            str(effective.get("review_session_id") or "")
+            if effective is not None else None
+        ),
+        "active": active,
+        "completed_session": completed_session,
+        "effective": effective,
+    }
+
+
+def compute_worklist_signoff_only(
+    *,
+    completed: bool,
+    review_status: str,
+    analysis_status: Optional[str],
+    pending_findings: Optional[int],
+) -> bool:
+    return bool(
+        completed
+        and review_status in ("pending", "invalidated")
+        and str(analysis_status or "").strip().lower() == "done"
+        and pending_findings == 0
+    )
+
+
+def _normalize_worklist_severity(raw_severity: Any, *, is_manual_review: bool = False) -> str:
+    value = str(raw_severity or "").strip().lower()
+    if value in {"critical", "fatal"}:
+        return "critical"
+    if value in {"high", "error"}:
+        return "high"
+    if value in {"medium", "warn", "warning"}:
+        return "medium"
+    if value == "manual_review" or is_manual_review:
+        return "manual_review"
+    if value == "low":
+        return "low"
+    return "low"
+
+
+def _extract_worklist_pages(slot_row: Dict[str, Any], result_row: Optional[Dict[str, Any]]) -> Optional[int]:
+    for source in (slot_row.get("metadata"), result_row.get("metadata") if isinstance(result_row, dict) else None, result_row):
+        if not isinstance(source, dict):
+            continue
+        meta = source.get("meta") if isinstance(source.get("meta"), dict) else source
+        raw_pages = meta.get("pages") if isinstance(meta, dict) else None
+        if raw_pages is None and isinstance(source, dict):
+            raw_pages = source.get("page_count")
+        if isinstance(raw_pages, int) and raw_pages > 0:
+            return raw_pages
+        if isinstance(raw_pages, float) and raw_pages > 0:
+            return int(raw_pages)
+    return None
+
+
 def build_worklist_review_summary(
     slot_row: Dict[str, Any],
     analysis: review_context_query.ReviewAnalysis,
     history: List[Dict[str, Any]],
     decisions: List[Dict[str, Any]],
+    *,
+    problem_snapshot: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """只读清单复用问题/补核判据；历史会话必须同时匹配版本和分析代际。"""
+    from src.services.review_problem_set import problem_status
+
     basis = review_session_store.build_analysis_basis_token(
         analysis.job_uuid or "", analysis.analysis_revision
     )
-    matching = [
-        session for session in history
-        if review_session_matches(session, slot_id=slot_row.get("slot_id"),
-            document_version_id=analysis.document_version_id, job_uuid=analysis.job_uuid,
-            analysis_revision=analysis.analysis_revision)
-    ]
-    active = next((s for s in matching if s.get("status") == "in_progress"), None)
-    completed = next((s for s in matching if s.get("status") == "completed"), None)
-    effective = active or completed
-    status = (
-        "waiting_analysis" if not analysis.completed else
-        "in_progress" if active else
-        "completed" if completed else
-        "invalidated" if history else "pending"
+    session_state = resolve_worklist_session_state(
+        slot_row,
+        document_version_id=analysis.document_version_id,
+        job_uuid=analysis.job_uuid,
+        analysis_revision=analysis.analysis_revision,
+        completed=analysis.completed,
+        history=history,
     )
+    active = session_state["active"]
+    completed = session_state["completed_session"]
+    effective = session_state["effective"]
+    status = session_state["review_status"]
     state = ReviewState(
         slot_row=slot_row, slot_id=str(slot_row["slot_id"]), analysis=analysis,
         basis_token=basis, active_session=active, completed_session=completed,
@@ -1093,29 +1211,54 @@ def build_worklist_review_summary(
         },
     )
     if analysis.completed:
-        _load_problem_set(state)
+        _load_problem_set(state, decision_snapshot=problem_snapshot)
         _load_coverage(state)
     pending_findings = (
         sum(b.count or 0 for b in _problem_blockers(state.problems, state.decisions))
         if analysis.completed else None
     )
     pending_checks = len(_unhandled_obligations(state)) if state.coverage_available else None
+    total_findings: Optional[int] = None
+    decided_findings: Optional[int] = None
+    pending_by_severity: Dict[str, int] = {}
+    if analysis.completed:
+        counts = build_issue_counts(state.problems, state.decisions)
+        total_findings = counts["total"]
+        decided_findings = counts["confirmed"] + counts["no_issue"] + counts["in_package"]
+        sev_counts = {"critical": 0, "high": 0, "medium": 0, "low": 0, "manual_review": 0}
+        for problem in state.problems:
+            if not problem.is_blocking_candidate:
+                continue
+            p_status = problem_status(problem, state.decisions)
+            if p_status in RESOLVED_ISSUE_STATUSES:
+                continue
+            bucket = _normalize_worklist_severity(
+                problem.severity,
+                is_manual_review=(getattr(problem, "review_kind", "") == "manual_review"),
+            )
+            sev_counts[bucket] = sev_counts.get(bucket, 0) + 1
+        pending_by_severity = {key: value for key, value in sev_counts.items() if value > 0}
+    pages = _extract_worklist_pages(slot_row, analysis.result_row)
     # 技术覆盖缺口不能把内部未完成关系变成用户必须逐项处理的补核任务，
     # 但也不得在检查未完整时显示“只剩签字/检查通过”：只有 done 才可能
     # 进入 signoff_only；完成门禁另行允许复核已展示问题。
-    signoff_only = bool(
-        analysis.completed
-        and status in ("pending", "invalidated")
-        and str(analysis.status or "").strip().lower() == "done"
-        and pending_findings == 0
+    signoff_only = compute_worklist_signoff_only(
+        completed=analysis.completed,
+        review_status=status,
+        analysis_status=analysis.status,
+        pending_findings=pending_findings,
     )
     return {
         "review_status": status,
         "signoff_only": signoff_only,
         "pending_findings": pending_findings,
         "pending_checks": pending_checks,
-        "reviewer": _opt_text((effective or {}).get("completed_by") or (effective or {}).get("started_by")),
-        "reviewed_at": _opt_iso((effective or {}).get("completed_at") or (effective or {}).get("started_at")),
+        "total_findings": total_findings,
+        "decided_findings": decided_findings,
+        "pending_by_severity": pending_by_severity,
+        "pages": pages,
+        "reviewer": session_state["reviewer"],
+        "reviewed_at": session_state["reviewed_at"],
     }
 
 
@@ -1132,7 +1275,7 @@ async def load_review_by_slot(
         raise HTTPException(status_code=404, detail="material slot not found")
     if expected_job_uuid:
         _require_job_belongs_to_state(state, expected_job_uuid)
-    return _lifecycle_data(state)
+    return await run_in_threadpool(_lifecycle_data, state)
 
 
 async def load_review_by_job(conn: Any, job_uuid: str) -> ReviewByJobData:
@@ -1156,7 +1299,7 @@ async def load_review_by_job(conn: Any, job_uuid: str) -> ReviewByJobData:
             review=None,
         )
     context = ReviewContextData(available=True, slot_id=state.slot_id, job_uuid=link.job_uuid)
-    return ReviewByJobData(review_context=context, review=_lifecycle_data(state))
+    return ReviewByJobData(review_context=context, review=await run_in_threadpool(_lifecycle_data, state))
 
 
 def _require_job_belongs_to_state(state: ReviewState, job_uuid: str) -> None:
@@ -1527,6 +1670,13 @@ async def complete_review(
             # 问题身份随本次人工复核结论冻结，不能从后来的重新分析倒推旧问题。
             from src.services.supervision_query import confirmed_snapshot
             review_result["confirmed_findings"] = confirmed_snapshot(state)
+
+            # 缺少槽位来源也要留在完成快照中，区分旧会话没有保存来源的情形。
+            review_result["material_source"] = await MaterialDetailQueryService(conn).load_current_publication_source(
+                state.analysis.job_uuid,
+                slot_id=state.slot_id,
+                document_version_id=state.analysis.document_version_id,
+            )
 
             completed = await review_session_store.complete_session(
                 conn,
@@ -2381,6 +2531,13 @@ def _set_workflow_lock_or_raise(
     job_uuid = str(state.analysis.job_uuid or "")
     review_session_id = str(session.get("review_session_id") or "")
     basis_token = str(session.get("analysis_basis_token") or "")
+    analysis_revision = str(
+        (state.analysis.result_meta or {}).get("analysis_revision") or ""
+    ).strip() or (
+        str(state.analysis.analysis_revision)
+        if state.analysis.analysis_revision is not None
+        else None
+    )
     try:
         outcome = issue_workflow_store.set_review_lock_if_problem_snapshot_matches(
             job_uuid,
@@ -2389,6 +2546,7 @@ def _set_workflow_lock_or_raise(
             review_session_id=review_session_id,
             analysis_basis_token=basis_token,
             completed_by=actor,
+            analysis_revision=analysis_revision,
         )
     except Exception as exc:  # noqa: BLE001 - 任何写入失败都必须阻止复核成功
         logger.error(

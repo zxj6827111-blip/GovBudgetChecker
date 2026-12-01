@@ -666,7 +666,7 @@ check(
 const breadcrumb = buildDetailBreadcrumb(slot() as never);
 check("面包屑含台账/区县/部门/单位四级 + 当前年度文种", breadcrumb.length === 5);
 check("面包屑第一级是材料台账", breadcrumb[0].href === "/materials");
-check("面包屑部门级带年度参数", String(breadcrumb[2].href).includes("?year=2024"));
+check("面包屑部门级带自然年度参数", String(breadcrumb[2].href).includes("?year=2025"));
 check(
   "面包屑单位级指向单位时间轴",
   breadcrumb[3].href === "/materials/unit/unit-ghzy-head",

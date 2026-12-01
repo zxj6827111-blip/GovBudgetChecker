@@ -4,8 +4,8 @@ const { spawn } = require("node:child_process");
 
 const appDir = process.cwd();
 const projectRoot = path.resolve(appDir, "..");
-const nextCacheDir = path.join(appDir, ".next");
-const skipClean = process.env.GBC_SKIP_NEXT_CACHE_CLEAR === "1";
+const { loadEnvConfig } = require(require.resolve("@next/env", { paths: [appDir] }));
+const { resolveNextDistDir } = require(path.join(appDir, "next-output.cjs"));
 
 const ENV_KEY_PREFIXES = ["GOVBUDGET_", "BACKEND_", "DATABASE_", "AI_EXTRACTOR_", "LOCAL_DATA_", "LOCAL_UPLOADS_", "USER_SESSION_", "READY_", "MAX_UPLOAD_", "GBC_", "GOVBUDGET_ORG_"];
 
@@ -63,10 +63,17 @@ if (!process.env.GOVBUDGET_API_KEY) {
 }
 process.env.GOVBUDGET_RATE_LIMIT = process.env.GOVBUDGET_RATE_LIMIT || "2000";
 
+// 读取 app 环境文件只用于选择清理目录。Next 自己接管子进程环境，以保留开发热重载。
+const childEnv = { ...process.env };
+loadEnvConfig(appDir, true);
+const distDir = resolveNextDistDir(appDir);
+const nextCacheDir = path.join(appDir, distDir);
+const skipClean = process.env.GBC_SKIP_NEXT_CACHE_CLEAR === "1";
+
 if (!skipClean) {
   try {
     fs.rmSync(nextCacheDir, { recursive: true, force: true });
-    process.stdout.write("[next-dev] cleared app/.next cache\n");
+    process.stdout.write(`[next-dev] cleared app/${distDir} cache\n`);
   } catch (error) {
     process.stderr.write(`[next-dev] failed to clear cache: ${error.message}\n`);
   }
@@ -75,7 +82,7 @@ if (!skipClean) {
 const nextBin = require.resolve("next/dist/bin/next", { paths: [appDir] });
 const child = spawn(process.execPath, [nextBin, "dev"], {
   cwd: appDir,
-  env: process.env,
+  env: childEnv,
   stdio: "inherit",
 });
 

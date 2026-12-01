@@ -484,14 +484,18 @@ def test_unit_timeline_groups_years_descending_with_all_three_kinds(client, org_
     assert body["meta"]["expected_materials_ready"] is False
 
     years = body["data"]["years"]
-    assert [row["fiscal_year"] for row in years] == [2026, 2025, 2024]
+    assert [row["fiscal_year"] for row in years] == [2026, 2025]
+    assert [row["reporting_year"] for row in years] == [2026, 2025]
     by_year = {row["fiscal_year"]: row for row in years}
-    assert [slot["slot_id"] for slot in by_year[2024]["final_slots"]] == [SLOT_MAIN]
     assert [slot["slot_id"] for slot in by_year[2026]["budget_slots"]] == [SLOT_NOT_DUE]
-    # 文种未识别的槽位既不是预算也不是决算，但必须能被看见
-    assert [slot["slot_id"] for slot in by_year[2025]["unclassified_slots"]] == [SLOT_NO_KIND]
-    # 年度未识别的槽位不塞进任何具体年份
-    assert [slot["slot_id"] for slot in body["data"]["unresolved_year_slots"]] == [SLOT_NO_YEAR]
+    assert [slot["slot_id"] for slot in by_year[2026]["final_slots"]] == [SLOT_MISSING]
+    assert [slot["slot_id"] for slot in by_year[2025]["final_slots"]] == [SLOT_MAIN]
+    assert by_year[2025]["final_slots"][0]["fiscal_year"] == 2024
+    # 年度或文种未识别的槽位不能落入任意具体自然年度，统一进待确认列表
+    assert {slot["slot_id"] for slot in body["data"]["unresolved_year_slots"]} == {
+        SLOT_NO_KIND,
+        SLOT_NO_YEAR,
+    }
     assert all(
         slot["slot_id"] != SLOT_NO_YEAR
         for row in years

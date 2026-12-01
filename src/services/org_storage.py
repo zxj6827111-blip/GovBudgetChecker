@@ -95,6 +95,39 @@ def _consistent_catalog(method):
                 finally:
                     self._catalog_operation_depth -= 1
                     self._catalog_signature = self._disk_signature()
+                    if getattr(self._batch_local, "depth", 0) > 0:
+                        self._batch_local.snapshot = self._snapshot_current_locked()
+
+    return call
+
+
+def _consistent_catalog_read(method):
+    @wraps(method)
+    def call(self, *args, **kwargs):
+        batch_local = getattr(self, "_batch_local", None)
+        if (
+            not self._catalog_operation_depth
+            and getattr(batch_local, "depth", 0) > 0
+            and getattr(batch_local, "snapshot", None) is not None
+        ):
+            return method(self, *args, **kwargs)
+        with self._catalog_thread_lock:
+            if self._catalog_operation_depth:
+                return method(self, *args, **kwargs)
+            with _catalog_lock():
+                signature = self._disk_signature()
+                if signature != self._catalog_signature:
+                    self._organizations = []
+                    self._links = []
+                    self._load()
+                    self._rebuild_indexes()
+                    self._catalog_signature = signature
+                self._catalog_operation_depth += 1
+                try:
+                    return method(self, *args, **kwargs)
+                finally:
+                    self._catalog_operation_depth -= 1
+                    self._catalog_signature = self._disk_signature()
 
     return call
 
@@ -119,6 +152,7 @@ class OrganizationStorage:
         self._ensure_data_dir()
         self._catalog_thread_lock = threading.RLock()
         self._catalog_operation_depth = 0
+        self._batch_local = threading.local()
         self._catalog_signature = None
         self._organizations: List[Organization] = []
         self._links: List[JobOrganizationLink] = []
@@ -130,6 +164,34 @@ class OrganizationStorage:
             self._load()
             self._rebuild_indexes()
             self._catalog_signature = self._disk_signature()
+
+    def _snapshot_current_locked(self) -> Dict[str, Any]:
+        return {
+            "organizations": list(self._organizations),
+            "links": list(self._links),
+            "org_by_id": self._org_by_id,
+            "children_by_parent": self._children_by_parent,
+            "link_by_job": self._link_by_job,
+            "jobs_by_org": self._jobs_by_org,
+        }
+
+    def _read_view(self) -> Dict[str, Any]:
+        batch_local = getattr(self, "_batch_local", None)
+        if (
+            not self._catalog_operation_depth
+            and getattr(batch_local, "depth", 0) > 0
+            and getattr(batch_local, "snapshot", None) is not None
+        ):
+            return batch_local.snapshot
+        # 非批处理读方法已处于 _catalog_thread_lock + _catalog_lock 保护下，直接读内存索引即可，避免每次查询复制全量列表
+        return {
+            "organizations": self._organizations,
+            "links": self._links,
+            "org_by_id": self._org_by_id,
+            "children_by_parent": self._children_by_parent,
+            "link_by_job": self._link_by_job,
+            "jobs_by_org": self._jobs_by_org,
+        }
 
     @staticmethod
     def _disk_signature():
@@ -203,35 +265,68 @@ class OrganizationStorage:
 
     # ==================== 组织 CRUD ====================
 
-    @_consistent_catalog
+    @_consistent_catalog_read
     def get_all(self) -> List[Organization]:
         """获取所有组织"""
-        return self._organizations.copy()
+        return list(self._read_view()["organizations"])
 
-    @_consistent_catalog
+    @contextmanager
+    def batch_read(self):
+        """在只读批处理期间捕获目录一致性快照并在锁外执行查询，避免跨锁死锁。"""
+        depth = int(getattr(self._batch_local, "depth", 0) or 0)
+        if depth > 0 and getattr(self._batch_local, "snapshot", None) is not None:
+            self._batch_local.depth = depth + 1
+            try:
+                yield
+            finally:
+                self._batch_local.depth = depth
+            return
+
+        with self._catalog_thread_lock:
+            if not self._catalog_operation_depth:
+                with _catalog_lock():
+                    signature = self._disk_signature()
+                    if signature != self._catalog_signature:
+                        self._organizations = []
+                        self._links = []
+                        self._load()
+                        self._rebuild_indexes()
+                        self._catalog_signature = signature
+            snapshot = self._snapshot_current_locked()
+
+        self._batch_local.snapshot = snapshot
+        self._batch_local.depth = depth + 1
+        try:
+            yield
+        finally:
+            self._batch_local.depth = depth
+            if depth == 0:
+                self._batch_local.snapshot = None
+
+    @_consistent_catalog_read
     def get_by_id(self, org_id: str) -> Optional[Organization]:
         """根据ID获取组织"""
-        return self._org_by_id.get(org_id)
+        return self._read_view()["org_by_id"].get(org_id)
 
-    @_consistent_catalog
+    @_consistent_catalog_read
     def get_by_level(self, level: str) -> List[Organization]:
         """根据层级获取组织"""
-        return [org for org in self._organizations if org.level == level]
+        return [org for org in self._read_view()["organizations"] if org.level == level]
 
-    @_consistent_catalog
+    @_consistent_catalog_read
     def get_children(self, parent_id: Optional[str]) -> List[Organization]:
         """获取子组织"""
-        return list(self._children_by_parent.get(parent_id, []))
+        return list(self._read_view()["children_by_parent"].get(parent_id, []))
 
-    @_consistent_catalog
+    @_consistent_catalog_read
     def get_departments(self) -> List[Organization]:
         """获取所有部门（按名称排序）"""
         departments = [
-            org for org in self._organizations if org.level == OrganizationLevel.DEPARTMENT
+            org for org in self._read_view()["organizations"] if org.level == OrganizationLevel.DEPARTMENT
         ]
         return departments
 
-    @_consistent_catalog
+    @_consistent_catalog_read
     def get_units_by_department(self, dept_id: str) -> List[Organization]:
         """获取指定部门下的直属单位（按名称排序）"""
         department = self.get_by_id(dept_id)
@@ -355,13 +450,14 @@ class OrganizationStorage:
 
     # ==================== 组织树 ====================
 
-    @_consistent_catalog
+    @_consistent_catalog_read
     def get_tree(self) -> List[OrganizationTree]:
         """获取组织树"""
+        view = self._read_view()
         # 统计每个组织的任务数和问题数
         job_counts = {}
         issue_counts = {}
-        for link in self._links:
+        for link in view["links"]:
             job_counts[link.org_id] = job_counts.get(link.org_id, 0) + 1
 
         def build_tree_node(org: Organization) -> OrganizationTree:
@@ -387,7 +483,7 @@ class OrganizationStorage:
             )
 
         # 找到根节点（没有父组织的）
-        roots = [org for org in self._organizations if org.parent_id is None]
+        roots = [org for org in view["organizations"] if org.parent_id is None]
         return [build_tree_node(root) for root in roots]
 
     # ==================== 任务关联 ====================
@@ -403,12 +499,19 @@ class OrganizationStorage:
         """关联任务到组织"""
         existing_link = self._link_by_job.get(job_id)
         if existing_link is not None:
-            existing_link.org_id = org_id
-            existing_link.match_type = match_type
-            existing_link.confidence = confidence
+            updated_link = existing_link.model_copy(
+                update={
+                    "org_id": org_id,
+                    "match_type": match_type,
+                    "confidence": confidence,
+                }
+            )
+            self._links = [
+                updated_link if link.job_id == job_id else link for link in self._links
+            ]
             self._rebuild_indexes()
             self._save_links()
-            return existing_link
+            return updated_link
 
         # 创建新关联
         link = JobOrganizationLink(
@@ -419,16 +522,17 @@ class OrganizationStorage:
         self._save_links()
         return link
 
-    @_consistent_catalog
+    @_consistent_catalog_read
     def get_job_org(self, job_id: str) -> Optional[JobOrganizationLink]:
         """获取任务的组织关联"""
-        return self._link_by_job.get(job_id)
+        return self._read_view()["link_by_job"].get(job_id)
 
-    @_consistent_catalog
+    @_consistent_catalog_read
     def get_org_jobs(self, org_id: str, include_children: bool = True) -> List[str]:
         """获取组织下的所有任务ID"""
+        view = self._read_view()
         if not include_children:
-            return list(self._jobs_by_org.get(org_id, []))
+            return list(view["jobs_by_org"].get(org_id, []))
 
         ordered_org_ids: List[str] = []
         seen_org_ids = set()
@@ -439,13 +543,13 @@ class OrganizationStorage:
                 continue
             seen_org_ids.add(current)
             ordered_org_ids.append(current)
-            for child in self._children_by_parent.get(current, []):
+            for child in view["children_by_parent"].get(current, []):
                 stack.append(child.id)
 
         result: List[str] = []
         seen_job_ids = set()
         for oid in ordered_org_ids:
-            for job_id in self._jobs_by_org.get(oid, []):
+            for job_id in view["jobs_by_org"].get(oid, []):
                 if job_id in seen_job_ids:
                     continue
                 seen_job_ids.add(job_id)
@@ -463,11 +567,11 @@ class OrganizationStorage:
             return True
         return False
 
-    @_consistent_catalog
+    @_consistent_catalog_read
     def validate_hierarchy(self) -> Dict[str, Any]:
         """校验组织层级关系。"""
 
-        result = validate_organization_hierarchy(self._organizations)
+        result = validate_organization_hierarchy(self._read_view()["organizations"])
         return result.to_dict()
 
     # ==================== 导入 ====================

@@ -54,9 +54,9 @@ def test_filters_follow_queue_and_report_semantics():
     assert ids(q.JobListFilters(keyword="B.PDF")) == ["b"]
     assert ids(q.JobListFilters(status="analyzing")) == ["b"]
     assert ids(q.JobListFilters(status="pending_analysis")) == ["c"]
-    assert ids(q.JobListFilters(year="2024")) == ["b"], "2024.0 按 JS 显示为 2024"
+    assert ids(q.JobListFilters(year="2025")) == ["a", "b"], "自然年度 2025 包含 2025 年预算和 2024 年决算"
     assert ids(q.JobListFilters(year="unresolved")) == ["c"], "队列：只有缺失年份算未识别"
-    assert ids(q.JobListFilters(year="unknown")) == ["c", "d"], "报告页：非正整数都归年度待确认"
+    assert ids(q.JobListFilters(year="unknown")) == ["c", "d"], "报告页：非有效年份都归年度待确认"
     assert ids(q.JobListFilters(kind="unknown")) == ["c", "d"]
     assert ids(q.JobListFilters(stage="pdf_parse")) == ["b"]
     assert ids(q.JobListFilters(stage="unknown")) == ["c", "d"]

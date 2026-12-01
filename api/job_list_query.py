@@ -24,6 +24,8 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, tzinfo
 from typing import Any, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+from src.utils.reporting_year import to_reporting_year
+
 UI_STATUSES = ("analyzing", "review_required", "pending_analysis", "failed", "completed")
 STATUS_FILTERS = frozenset(("all",) + UI_STATUSES)
 KIND_FILTERS = frozenset(("all", "budget", "final", "unknown"))
@@ -120,13 +122,13 @@ def _js_text(value: Any) -> str:
 
 
 def report_year_bucket(job: Mapping[str, Any]) -> str:
-    """报告页年度分桶：正整数年份，否则归入"年度待确认"。"""
-    year = job.get("report_year")
-    if isinstance(year, bool) or not isinstance(year, (int, float)):
-        return "unknown"
-    if not math.isfinite(float(year)) or not float(year).is_integer() or year <= 0:
-        return "unknown"
-    return str(int(year))
+    """自然年度分桶：当年预算与上年决算归入同一自然年度，未知文种保留财政年度兜底。"""
+    reporting_year = to_reporting_year(
+        job.get("report_year"),
+        job.get("report_kind"),
+        fallback_unknown_kind=True,
+    )
+    return str(reporting_year) if reporting_year is not None else "unknown"
 
 
 def report_kind_bucket(job: Mapping[str, Any]) -> str:
@@ -182,7 +184,7 @@ def matches_filters(job: Mapping[str, Any], filters: JobListFilters) -> bool:
         elif filters.year == "unknown":
             if report_year_bucket(job) != "unknown":
                 return False
-        elif _js_text(job.get("report_year")) != filters.year:
+        elif report_year_bucket(job) != filters.year:
             return False
     if filters.kind != "all" and report_kind_bucket(job) != filters.kind:
         return False

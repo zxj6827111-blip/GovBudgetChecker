@@ -15,7 +15,7 @@
 
 import type { Problem } from "../../../lib/mock";
 import type { JobDetailRecord, JobSummaryRecord } from "../../../lib/uiAdapters";
-import { isUiTaskFinished, normalizeUiTaskStatus } from "../../../lib/uiAdapters";
+import { isUiTaskFinished, normalizeUiTaskStatus, resolveReportLabel } from "../../../lib/uiAdapters";
 import { computeVerifiedOverlayBox } from "../task-review/problemPreview";
 import type { OverlayBox } from "../task-review/problemPreview";
 
@@ -200,6 +200,30 @@ export function resolveProblemTargetPage(problem: Problem): number | null {
   return null;
 }
 
+/**
+ * 计算同页非激活问题编号圆标的横向避让偏移（px）。
+ * 当多条问题锚点落在同一位置或左上角间距 < 2.2% 时，依次右移 22px 排开，避免圆点互相叠压无法点击。
+ */
+export function computeSiblingBadgeOffsets(
+  markers: Array<{ id: string; box: { leftPct: number; topPct: number } }>,
+): Map<string, number> {
+  const offsets = new Map<string, number>();
+  const placed: Array<{ leftPct: number; topPct: number; count: number }> = [];
+  for (const marker of markers) {
+    const cluster = placed.find(
+      (item) => Math.abs(item.leftPct - marker.box.leftPct) < 2.2 && Math.abs(item.topPct - marker.box.topPct) < 2.2,
+    );
+    if (cluster) {
+      offsets.set(marker.id, cluster.count * 22);
+      cluster.count += 1;
+    } else {
+      placed.push({ leftPct: marker.box.leftPct, topPct: marker.box.topPct, count: 1 });
+      offsets.set(marker.id, 0);
+    }
+  }
+  return offsets;
+}
+
 /** ZC-00（SYS-11）：高亮框只画在问题所属页上。
  *  bbox 是页面局部坐标，翻到其他页后继续绘制必然错位；问题没有有效页码时
  *  不绘制（不得猜页）。PdfViewerPane 与任务详情页共用这条判定。 */
@@ -352,6 +376,30 @@ export function countFormalProblems(problems: Problem[]): number {
 
 export function isProblemDegraded(problem: Problem): boolean {
   return problem.evidenceStatus === EVIDENCE_STATUS_DEGRADED;
+}
+
+/** 大模型独立语义发现：未进入正式必核门禁，但证据未被降级时应独立展示并允许确认入账。 */
+export function isAiCandidateProblem(problem: Problem): boolean {
+  if (isFormalProblem(problem)) return false;
+  if (problem.evidenceStatus === EVIDENCE_STATUS_DEGRADED) return false;
+  return problem.manualReviewType === "ai_candidate";
+}
+
+/** 审核工作台允许执行「确认 / 忽略 / 备注」判定的条目（正式问题 + 可复核 AI 候选）。 */
+export function canReviewProblem(problem: Problem): boolean {
+  return isFormalProblem(problem) || isAiCandidateProblem(problem);
+}
+
+/** 用于列表与详情卡片展示的有效严重度：AI 候选还原其原始严重度，其余保持原值。 */
+export function effectiveDisplaySeverity(problem: Problem): Problem["severity"] {
+  if (
+    isAiCandidateProblem(problem)
+    && problem.originalSeverity
+    && problem.originalSeverity !== "info"
+  ) {
+    return problem.originalSeverity;
+  }
+  return problem.severity;
 }
 
 /**
@@ -563,13 +611,16 @@ export function formatMetadataYear(reportYear: JobSummaryRecord["report_year"]):
   return "未识别到";
 }
 
-/** 文档类型展示：unknown/缺失必须显示"未识别到"，不得猜测成"部门预算"等具体类型。 */
-export function formatMetadataReportKind(reportKind: JobSummaryRecord["report_kind"]): string {
-  if (reportKind === "budget") {
-    return "部门预算";
-  }
-  if (reportKind === "final") {
-    return "部门决算";
+/**
+ * 文档类型展示：unknown/缺失必须显示"未识别到"，不得猜测成"部门预算"等具体类型。
+ * 主体层级已知时跟随层级：单位材料显示“单位预算/单位决算”，不能写成“部门”。
+ */
+export function formatMetadataReportKind(
+  reportKind: JobSummaryRecord["report_kind"],
+  subjectType: "department" | "unit" = "department",
+): string {
+  if (reportKind === "budget" || reportKind === "final") {
+    return resolveReportLabel(reportKind, subjectType);
   }
   return "未识别到";
 }
@@ -621,10 +672,28 @@ export interface WorkflowIssueRecord {
   issue_id: string;
   status: string;
   inherited?: boolean;
+  reason_code?: string | null;
+  batch_id?: string | null;
+  batch_size?: number | null;
+  decision_revision?: number | null;
+  decision_actor?: string | null;
+  updated_at?: string | null;
 }
 
 export interface WorkflowStateResponse {
-  issues?: Record<string, { issue_id: string; job_id: string; status: string; note?: string | null; inherited?: boolean }>;
+  issues?: Record<string, {
+    issue_id: string;
+    job_id: string;
+    status: string;
+    note?: string | null;
+    inherited?: boolean;
+    reason_code?: string | null;
+    batch_id?: string | null;
+    batch_size?: number | null;
+    decision_revision?: number | string | null;
+    decision_actor?: string | null;
+    updated_at?: string | null;
+  }>;
   prior_decisions?: Array<{ issue_id: string; job_id: string; title?: string; status: string; note?: string; page?: number }>;
 }
 
@@ -634,7 +703,24 @@ export function workflowViewForJob(payload: WorkflowStateResponse, jobId: string
   const notes: Record<string, string> = {};
   for (const record of Object.values(payload.issues ?? {})) {
     if (record.job_id !== jobId) continue;
-    issues[record.issue_id] = { issue_id: record.issue_id, status: record.status, inherited: record.inherited === true };
+    const rawRev = record.decision_revision;
+    const parsedRev =
+      typeof rawRev === "number" && Number.isFinite(rawRev)
+        ? rawRev
+        : typeof rawRev === "string" && /^\d+$/.test(rawRev.trim())
+          ? Number(rawRev.trim())
+          : null;
+    issues[record.issue_id] = {
+      issue_id: record.issue_id,
+      status: record.status,
+      inherited: record.inherited === true,
+      reason_code: record.reason_code ?? null,
+      batch_id: record.batch_id ?? null,
+      batch_size: typeof record.batch_size === "number" ? record.batch_size : null,
+      decision_revision: parsedRev,
+      decision_actor: record.decision_actor ?? null,
+      updated_at: record.updated_at ?? null,
+    };
     if (record.note) notes[record.issue_id] = record.note;
   }
   return { issues, notes, priorDecisions: (payload.prior_decisions ?? []).filter((record) => record.job_id === jobId) };
@@ -701,4 +787,111 @@ export function computeWorkflowStatusCounts(
     formalProblems.length - confirmed - ignored - inPackage - needsReview,
   );
   return { confirmed, ignored, inPackage, needsReview, pending };
+}
+
+const PREFETCH_PROCESSED_STATUSES = new Set([
+  "confirmed",
+  "no_issue",
+  "in_package",
+  "verified_ok",
+  "verified_issue",
+  "not_applicable",
+]);
+
+/**
+ * 计算原文预加载页码优先级：
+ * 1. 按当前选中问题在清单中的顺序，往后（并回绕）的待判定问题所在页（前 5 个不重复页）；
+ * 2. 当前问题的其他证据页；
+ * 3. 相邻物理页（currentPage + 1 / currentPage - 1）；
+ * 4. 其余待判定问题所在页。
+ */
+export function computePdfPrefetchPages({
+  currentPage,
+  totalPages,
+  pageMarkers,
+  highlightedProblemId = null,
+  extraEvidencePages = [],
+  limit = 12,
+}: {
+  currentPage: number;
+  totalPages: number | null;
+  pageMarkers: Array<{ problem: { id: string; page?: number }; status: string }>;
+  highlightedProblemId?: string | null;
+  extraEvidencePages?: number[];
+  limit?: number;
+}): number[] {
+  if (totalPages === null || totalPages <= 1 || limit <= 0) return [];
+  const result: number[] = [];
+  const seen = new Set<number>([currentPage]);
+
+  const pushPage = (rawPage: unknown): boolean => {
+    if (typeof rawPage !== "number" || !Number.isFinite(rawPage)) return false;
+    const page = Math.trunc(rawPage);
+    if (page < 1 || page > totalPages || seen.has(page)) return false;
+    seen.add(page);
+    result.push(page);
+    return result.length >= limit;
+  };
+
+  const startIdx = highlightedProblemId
+    ? pageMarkers.findIndex((marker) => marker.problem.id === highlightedProblemId)
+    : -1;
+  const orderedMarkers = startIdx >= 0
+    ? [...pageMarkers.slice(startIdx + 1), ...pageMarkers.slice(0, startIdx)]
+    : pageMarkers;
+  const pendingPages: number[] = [];
+  const pendingSeen = new Set<number>();
+  for (const marker of orderedMarkers) {
+    if (PREFETCH_PROCESSED_STATUSES.has(marker.status)) continue;
+    const rawPage = marker.problem.page;
+    if (typeof rawPage !== "number" || !Number.isFinite(rawPage)) continue;
+    const page = Math.trunc(rawPage);
+    if (page < 1 || page > totalPages || page === currentPage || pendingSeen.has(page)) continue;
+    pendingSeen.add(page);
+    pendingPages.push(page);
+  }
+
+  for (const page of pendingPages.slice(0, 5)) {
+    if (pushPage(page)) return result;
+  }
+  for (const page of extraEvidencePages) {
+    if (pushPage(page)) return result;
+  }
+  if (pushPage(currentPage + 1)) return result;
+  if (pushPage(currentPage - 1)) return result;
+  for (const page of pendingPages.slice(5)) {
+    if (pushPage(page)) return result;
+  }
+  return result;
+}
+
+/**
+ * 顶栏「完成本份」按钮文案：同时反映正式问题待判定数与需人工核对阻塞数，
+ * 避免“问题 14/14 已判完，却仍显示可直接完成”的误导。
+ */
+export function formatCompleteButtonLabel({
+  reviewBusy,
+  completed,
+  requiredPending,
+  manualCheckPending,
+}: {
+  reviewBusy: boolean;
+  completed: boolean;
+  requiredPending: number;
+  manualCheckPending: number;
+}): string {
+  if (reviewBusy) return "提交中…";
+  if (completed) return "重新复核";
+  const pendingIssues = Math.max(0, Math.trunc(requiredPending));
+  const pendingManual = Math.max(0, Math.trunc(manualCheckPending));
+  if (pendingIssues > 0 && pendingManual > 0) {
+    return `完成本份（剩 ${pendingIssues} 条 + ${pendingManual} 处核对）`;
+  }
+  if (pendingIssues > 0) {
+    return `完成本份（还剩 ${pendingIssues} 条）`;
+  }
+  if (pendingManual > 0) {
+    return `完成本份（还剩 ${pendingManual} 处待核对）`;
+  }
+  return "完成本份";
 }

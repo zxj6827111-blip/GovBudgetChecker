@@ -106,7 +106,7 @@ class TimelineUnitRef(BaseModel):
 
 
 class TimelineYearRow(BaseModel):
-    """一个财政年度的一行。
+    """一个工作年度的一行。
 
     三个位置都是**数组**（§十六）。一个单位 + 一年 + 一个文种，当前确实
     通常只有一条槽位，但可能出现"正式槽位 + ``mapping_required`` 占位槽位"
@@ -114,7 +114,8 @@ class TimelineYearRow(BaseModel):
     多出来的那条凭空消失，而它恰恰是最需要人工确认的一批。
     """
 
-    fiscal_year: int
+    fiscal_year: int  # 兼容旧客户端的行年度别名；材料自身年度保留在 slot.fiscal_year。
+    reporting_year: Optional[int] = None
     budget_slots: List[MaterialSlotSummary]
     final_slots: List[MaterialSlotSummary]
     #: 文种未识别或存在冲突的槽位。它们既不是预算也不是决算，
@@ -124,9 +125,8 @@ class TimelineYearRow(BaseModel):
 
 class UnitTimelineData(BaseModel):
     unit: TimelineUnitRef
-    #: 按 ``fiscal_year`` 降序。**只**按 ``material_slots.fiscal_year`` 排，
-    #: 绝不按 ``published_at`` / ``uploaded_at`` / ``created_at`` / job 年份
-    #: ——2024 年度决算在 2025 年 8 月发布是常态，按发布时间排会把它挪到 2025 行。
+    #: 按工作年度 reporting_year 降序：预算同年，决算财政年度 + 1。
+    #: 分组不依赖发布时间、上传时间或 job 年份；slot.fiscal_year 保留原材料年度。
     years: List[TimelineYearRow]
     #: ``fiscal_year IS NULL`` 的槽位。它们不进 ``years``，也不兜底成
     #: 2000 / 0 / 当前年份：年份未知是"身份待确认"，不是某个具体年度。

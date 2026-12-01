@@ -284,7 +284,7 @@ export function DistrictDepartmentMatrixPage({
                                 className="text-xs text-slate-400"
                                 data-testid={`${testId}-need-year`}
                               >
-                                {departmentId ? "请先选择财政年度" : "无主管部门，无法下钻"}
+                                {departmentId ? "请先选择自然年度" : "无主管部门，无法下钻"}
                               </span>
                             )}
                           </Td>

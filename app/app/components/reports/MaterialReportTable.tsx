@@ -2,8 +2,12 @@
 
 import Link from "next/link";
 import type { Route } from "next";
+import { useState } from "react";
 import { Badge, Td, Th } from "@/components/ui";
+import { REVIEWED_BUNDLE_COPY, executeZipDownload } from "@/lib/reportExport";
+import { reviewedBundleDownloadUrl } from "@/lib/reportVersion";
 import { reviewDetailPath } from "../review-workbench/reviewListAdapters";
+import { MaterialVersionExportMenu } from "./MaterialVersionExportMenu";
 import { materialHistoryHref, materialScopeLabel, reviewLabel, versionSource, type MaterialReport, type MaterialRun } from "./materialReportAdapters";
 
 export function materialTime(value?: string | null) {
@@ -45,6 +49,7 @@ function MaterialRow({
   selected = false,
   onToggleSelect,
   onDelete,
+  onExportError,
 }: {
   item: MaterialReport;
   returnTo: string;
@@ -52,12 +57,35 @@ function MaterialRow({
   selected?: boolean;
   onToggleSelect?: (item: MaterialReport) => void;
   onDelete?: (item: MaterialReport) => void;
+  onExportError?: (message: string) => void;
 }) {
   const version = item.current_version;
   const run = version?.current_run;
   const source = materialSource(item);
   const action = materialReviewAction(item);
   const deletable = canDeleteMaterial(item);
+  const canExportZip = item.review.status === "completed" && Boolean(action.jobId) && !version?.analysis_unavailable;
+  const [exportingZip, setExportingZip] = useState(false);
+  const [rowExportError, setRowExportError] = useState<string | null>(null);
+
+  const handleRowExportZip = async () => {
+    if (!action.jobId || exportingZip) return;
+    setExportingZip(true);
+    setRowExportError(null);
+    try {
+      const safeName = (item.organization_name || action.jobId).replace(/[\\/:*?"<>|\s]+/g, "_");
+      const result = await executeZipDownload({
+        url: reviewedBundleDownloadUrl(action.jobId),
+        fallbackFilename: `${safeName}.zip`,
+      });
+      if (!result.ok) {
+        if (onExportError) onExportError(result.message);
+        else setRowExportError(result.message);
+      }
+    } finally {
+      setExportingZip(false);
+    }
+  };
   return <tr data-testid={`material-report-${item.slot_id ?? item.job_id}`}>
     {isAdmin && onToggleSelect ? (
       <Td className="w-10">
@@ -80,7 +108,7 @@ function MaterialRow({
       <p className="mt-1 text-xs text-slate-500">{item.version_count === null ? "文件版本待确认" : `${item.version_count} 个文件版本`} · {item.analysis_task_count} 个分析任务</p>
     </Td>
     <Td><Badge tone={item.review.status === "completed" ? "done" : "review"}>{reviewLabel(item.review)}</Badge>{item.review.reviewer ? <p className="mt-1 text-xs text-slate-500">复核人：{item.review.reviewer}<br />{materialTime(item.review.reviewed_at)}</p> : null}{item.previous_review ? <p className="mt-2 text-xs text-slate-500">历史版本或分析已有复核结论，当前结论需另行确认</p> : null}</Td>
-    <Td><div className="flex flex-col items-start gap-2">{action.jobId ? <Link className="whitespace-nowrap text-sm text-primary-700 underline" href={reviewDetailPath(action.jobId, returnTo) as Route}>{action.label}</Link> : <span className="text-xs text-slate-500">暂不可复核</span>}{source ? <a className="text-xs text-slate-600 underline" href={source}>下载原件</a> : <span className="text-xs text-slate-500">原件不可用或无访问权限</span>}{isAdmin && onDelete && deletable ? <button type="button" onClick={() => onDelete(item)} className="text-xs text-danger-700 underline hover:text-danger-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400" data-testid={`material-report-row-delete-${item.item_id}`}>删除</button> : null}</div></Td>
+    <Td><div className="flex flex-col items-start gap-2">{action.jobId ? <Link className="whitespace-nowrap text-sm text-primary-700 underline" href={reviewDetailPath(action.jobId, returnTo) as Route}>{action.label}</Link> : <span className="text-xs text-slate-500">暂不可复核</span>}{canExportZip && action.jobId ? (<a className="whitespace-nowrap text-xs font-medium text-primary-700 underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400" href={reviewedBundleDownloadUrl(action.jobId)} download title={REVIEWED_BUNDLE_COPY.bundleContentsHint} onClick={(event) => { event.preventDefault(); void handleRowExportZip(); }} data-testid={`material-report-row-export-zip-${item.item_id}`}>{exportingZip ? "正在导出…" : "导出复核报告(.zip)"}</a>) : null}<MaterialVersionExportMenu slotId={item.slot_id} versionCount={item.version_count} hasPreviousReview={Boolean(item.previous_review)} organizationName={item.organization_name} testId={`material-report-row-version-exports-${item.item_id}`} compact onError={(message) => { if (onExportError) onExportError(message); else setRowExportError(message); }} />{rowExportError ? <span role="alert" className="text-xs text-danger-700">{rowExportError}</span> : null}{source ? <a className="text-xs text-slate-600 underline" href={source}>下载原件</a> : <span className="text-xs text-slate-500">原件不可用或无访问权限</span>}{isAdmin && onDelete && deletable ? <button type="button" onClick={() => onDelete(item)} className="text-xs text-danger-700 underline hover:text-danger-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400" data-testid={`material-report-row-delete-${item.item_id}`}>删除</button> : null}</div></Td>
   </tr>;
 }
 
@@ -95,6 +123,7 @@ export function MaterialReportTable({
   onDelete,
   onBatchDelete,
   onClearSelection,
+  onExportError,
 }: {
   items: MaterialReport[];
   returnTo?: string;
@@ -105,6 +134,7 @@ export function MaterialReportTable({
   onDelete?: (item: MaterialReport) => void;
   onBatchDelete?: (items: MaterialReport[]) => void;
   onClearSelection?: () => void;
+  onExportError?: (message: string) => void;
 }) {
   const showSelection = Boolean(isAdmin && onToggleSelect && onToggleSelectAll);
   const deletableItems = items.filter(canDeleteMaterial);
@@ -174,6 +204,7 @@ export function MaterialReportTable({
                 selected={Boolean(selectedIds?.has(item.item_id))}
                 onToggleSelect={onToggleSelect}
                 onDelete={onDelete}
+                onExportError={onExportError}
               />
             ))}
           </tbody>

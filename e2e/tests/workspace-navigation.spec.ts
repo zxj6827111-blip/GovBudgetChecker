@@ -155,14 +155,15 @@ test.describe("Workspace shell: 9-item primary navigation", () => {
     await installBaselineMocks(page, { isAdmin: true });
     await page.goto("/workbench");
 
-    const firstNavLink = page.getByTestId("gbc-workspace-nav-workbench");
-    await firstNavLink.focus();
-    await expect(firstNavLink).toBeFocused();
-
-    // Tab 到下一个导航项，确认焦点确实移动到了"上传中心"而不是卡住或跳出导航区域
-    await page.keyboard.press("Tab");
-    const uploadLink = page.getByTestId("gbc-workspace-nav-upload");
-    await expect(uploadLink).toBeFocused();
+    // 等会话渲染完成，再从侧栏入口沿真实键盘顺序检查导航。
+    await expect(page.getByTestId("gbc-workspace-user-card")).toContainText("e2e-user");
+    const home = page.getByTestId("gbc-workspace-logo-home");
+    await home.focus();
+    await expect(home).toBeFocused();
+    for (const id of ["gbc-supervisor-entry", "gbc-workspace-nav-workbench", "gbc-workspace-nav-upload"]) {
+      await page.keyboard.press("Tab");
+      await expect(page.getByTestId(id)).toBeFocused();
+    }
   });
 
   test("REGRESSION: service status must show unhealthy when /api/health reports down, never fake 服务正常", async ({

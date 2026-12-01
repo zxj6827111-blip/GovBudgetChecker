@@ -83,12 +83,7 @@ def test_timeline_groups_by_fiscal_year_descending():
 
 
 def test_published_at_of_source_never_shifts_fiscal_year():
-    """② 网页发布日期不参与年度归类。
-
-    形态取自真实场景：2024 年度决算在 2025-08 发布。时间轴必须把它放在 2024，
-    而 ``material_sources.published_at`` 只能是"来源信息"，不能改年度。
-    页面同时显示两者是**正确**的；用发布时间覆盖财政年度才是缺陷。
-    """
+    """② 网页发布日期不参与年度归类；2024 年度决算归入 2025 自然年度，自身 fiscal_year 保持 2024。"""
     slot_row = _slot(
         id="slot-final-2024",
         fiscal_year=2024,
@@ -108,33 +103,35 @@ def test_published_at_of_source_never_shifts_fiscal_year():
         )
     )
     data = _run(service.unit_timeline(unit_id=UNIT_ID))
-    assert [row.fiscal_year for row in data.years] == [2024]
+    assert [row.fiscal_year for row in data.years] == [2025]
+    assert [row.reporting_year for row in data.years] == [2025]
     assert data.years[0].final_slots[0].fiscal_year == 2024
 
     loaded = _run(service.load_slot_row("slot-final-2024"))
     detail = _run(service.slot_detail(loaded))
     assert detail.sources[0].published_at == datetime(2025, 8, 20, tzinfo=timezone.utc)
-    # 两条信息各自独立：财政年度仍是 2024，没有被发布时间"顶"成 2025。
+    # 两条信息各自独立：财政年度仍是 2024，没有被发布时间改写。
     assert detail.slot.fiscal_year == 2024
 
 
 def test_timeline_keeps_budget_final_and_unknown_kind_apart():
-    """③④ 预算/决算不串位；文种未识别的槽位不消失。"""
+    """③④ 自然年度下同年度由当年预算与上年决算组成；文种未知的槽位落入待确认列表而非丢失。"""
     data = MaterialDetailQueryService.aggregate_unit_timeline(
         [
-            _slot(id="s-budget", fiscal_year=2025, report_kind="budget"),
+            _slot(id="s-budget", fiscal_year=2026, report_kind="budget"),
             _slot(id="s-final", fiscal_year=2025, report_kind="final"),
-            _slot(id="s-unknown", fiscal_year=2025, report_kind="unknown"),
+            _slot(id="s-unknown", fiscal_year=2026, report_kind="unknown"),
         ],
         unit_id=UNIT_ID,
     )
+    assert [row.reporting_year for row in data.years] == [2026]
     row = data.years[0]
     assert [item.slot_id for item in row.budget_slots] == ["s-budget"]
     assert [item.slot_id for item in row.final_slots] == ["s-final"]
-    assert [item.slot_id for item in row.unclassified_slots] == ["s-unknown"]
+    assert [item.slot_id for item in data.unresolved_year_slots] == ["s-unknown"]
     # 三条槽位一条都没丢
     assert (
-        len(row.budget_slots) + len(row.final_slots) + len(row.unclassified_slots) == 3
+        len(row.budget_slots) + len(row.final_slots) + len(data.unresolved_year_slots) == 3
     )
 
 

@@ -11,7 +11,7 @@ from .native_empty_operands import NativeBlankTerm, blank_term, cell_id
 
 
 _TABLE = 'FIN_07_three_public'
-_NUMBER = r'(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?'
+_NUMBER = r'(?<![\d.])(?<!\d,)(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?![\d.]|,\d)'
 _MOVEMENT = re.compile(r'增加|增长|减少|下降')
 _DIRECTION_TOKEN = r'(?:增加|增长|减少|下降)(?:\((?:增加|增长|减少|下降)\))?'
 _ZERO_DELTA = re.compile(rf'{_DIRECTION_TOKEN}(?P<value>{_NUMBER})(?:亿元|万元|元|%)?(?![\d.])')

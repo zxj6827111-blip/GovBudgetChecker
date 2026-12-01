@@ -405,4 +405,22 @@ assert.deepEqual(resolveQueueCounts({ job_id: "z", queue_required_total: 0, queu
 // 旧摘要没有 queue_* 字段：返回 null，调用方退回旧写法。
 assert.equal(resolveQueueCounts({ job_id: "old", review_issue_total: 3 } as JobSummaryRecord), null);
 
+// --- collectAvailableYears / filterWorkbenchQueue: 自然年度口径 -------------
+const yearJobs: JobSummaryRecord[] = [
+  { job_id: "b26", status: "done", report_year: 2026, report_kind: "budget" },
+  { job_id: "f25", status: "done", report_year: 2025, report_kind: "final" },
+  { job_id: "f24", status: "done", report_year: 2024, report_kind: "final" },
+  { job_id: "u23", status: "processing", report_year: 2023, report_kind: "unknown" },
+  { job_id: "none", status: "uploaded", report_year: null, report_kind: "unknown" },
+];
+assert.deepEqual(collectAvailableYears(yearJobs), [2026, 2025, 2023]);
+assert.deepEqual(
+  filterWorkbenchQueue(yearJobs, { keyword: "", status: "all", year: "2026", organizationId: "" }).map((j) => j.job_id),
+  ["b26", "f25"],
+);
+assert.deepEqual(
+  filterWorkbenchQueue(yearJobs, { keyword: "", status: "all", year: "unresolved", organizationId: "" }).map((j) => j.job_id),
+  ["none"],
+);
+
 console.log("workbenchAdapters.test.ts passed");

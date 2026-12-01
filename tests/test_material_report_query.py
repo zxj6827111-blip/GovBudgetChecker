@@ -25,11 +25,12 @@ def session(**changes):
 
 
 def test_same_file_two_tasks_is_one_material_and_one_version():
-    material=project_material([row(),row(id=2,job_uuid="current",analysis_revision=2)])
+    material=project_material([row(),row(id=2,job_uuid="current",analysis_revision=2,current_fact_revision_id="fact-2")])
     assert material["version_count"]==1
     assert material["analysis_task_count"]==2
     assert material["current_version"]["version_number"]==1  # 不能把数据库132号显示成第132版。
     assert material["current_version"]["current_run"]["job_id"]=="current"
+    assert material["current_version"]["current_run"]["current_fact_revision_id"]=="fact-2"
 
 
 @pytest.mark.parametrize("change",[{"document_version_id":131},{"analysis_job_uuid":"old"},
@@ -114,17 +115,19 @@ def test_department_and_units_partition_explicit_material_scope_even_with_same_o
     units = report_page(items, **args, report_category="units")
     assert {i["slot_id"] for i in department["items"]} == {"summary", "unit-authored-summary"}
     assert {i["slot_id"] for i in units["items"]} == {"own-unit", "child-unit"}
-    assert department["years"] == [2026, 2023]
-    assert units["years"] == [2025, 2024]
+    assert department["years"] == [2027, 2024]
+    assert units["years"] == [2026, 2025]
     assert department["material_total"] == units["material_total"] == 2
     assert department["uncategorized_total"] == units["uncategorized_total"] == 1
     assert units["organization_unit_report_counts"] == {"org": 1, "child": 1, "other": 1}
     own = report_page(items, **{**args, "organization_ids": {"org"}}, report_category="units")
     assert [i["slot_id"] for i in own["items"]] == ["own-unit"]
     assert own["material_total"] == 1
-    filtered = report_page(items, **{**args, "year": "2024"}, report_category="units")
+    filtered = report_page(items, **{**args, "year": "2025"}, report_category="units")
     assert filtered["total"] == 1 and filtered["material_total"] == 2
-    assert filtered["years"] == [2025, 2024]
+    assert filtered["years"] == [2026, 2025]
+    assert filtered["items"][0]["fiscal_year"] == 2024
+    assert filtered["items"][0]["reporting_year"] == 2025
     assert report_page(items, **args)["total"] == 5  # 待确认口径仍保留在全部材料中。
 
 

@@ -51,8 +51,8 @@ export function MaterialFilterBar({
           inputMode="numeric"
           value={filters.fiscalYear}
           onChange={(event) => onChange({ fiscalYear: event.target.value })}
-          placeholder="财政年度（如 2025）"
-          aria-label="按财政年度筛选"
+          placeholder="自然年度（如 2026）"
+          aria-label="按自然年度筛选"
           data-testid={`${testIdPrefix}-year-filter`}
           className={`${SELECT_CLASSES} w-[190px]`}
         />

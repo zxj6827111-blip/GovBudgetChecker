@@ -41,8 +41,12 @@ _DECISION_PAYLOAD_PROJECTION = _decision_payload_projection("r.raw_response")
 
 def confirmed_snapshot(state: Any) -> list[dict]:
     """在完成复核的事务中保存问题身份；新文件上传后仍可追溯旧结论。"""
-    findings = [normalize_finding(asdict(problem)) for problem in state.problems
-                if problem.is_formal and state.decisions.get(problem.issue_id) in CONFIRMED]
+    findings = [
+        normalize_finding(asdict(problem))
+        for problem in state.problems
+        if (problem.is_formal or getattr(problem, "is_ai_candidate", False))
+        and state.decisions.get(problem.issue_id) in CONFIRMED
+    ]
     for key, decision in state.obligation_decisions.items():
         if decision.get("decision") == "verified_issue":
             findings.append({"issue_id": "obligation:" + key, "title": decision.get("note") or "人工补核确认问题",
@@ -171,7 +175,12 @@ async def build_items(conn: Any, rows: list[dict]) -> list[dict]:
             decisions = {d["issue_id"]: d["status"] for d in projected}
             problems = collect_review_problems(job_uuid=analysis.job_uuid, ai_findings=run.get("ai_findings"),
                 rule_findings=run.get("rule_findings"), merged_result=run.get("merged_result"), structured_ingest=analysis.structured_ingest)
-            findings = [normalize_finding(asdict(p)) for p in problems if p.is_formal and decisions.get(p.issue_id) in CONFIRMED]
+            findings = [
+                normalize_finding(asdict(p))
+                for p in problems
+                if (p.is_formal or getattr(p, "is_ai_candidate", False))
+                and decisions.get(p.issue_id) in CONFIRMED
+            ]
             pending_count = sum(p.severity != "info" and decisions.get(p.issue_id) not in CONFIRMED | {"no_issue"} for p in problems)
             for decision in obligations:
                 if session and decision["session_id"] == session["session_id"] and decision["decision"] == "verified_issue":

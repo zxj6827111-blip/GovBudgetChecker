@@ -216,12 +216,13 @@ async def list_jobs(
             return 0.0
 
     def _collect_summaries():
-        summaries = [
-            summary
-            for job_dir in sorted(job_dirs, key=_quick_ts, reverse=True)
-            for summary in [runtime.collect_job_summary(job_dir)]
-            if user_can_access_job(user, summary)
-        ]
+        with runtime.org_batch_read():
+            summaries = [
+                summary
+                for job_dir in sorted(job_dirs, key=_quick_ts, reverse=True)
+                for summary in [runtime.collect_job_summary(job_dir)]
+                if user_can_access_job(user, summary)
+            ]
         summaries.sort(key=lambda item: item.get("ts", 0), reverse=True)
         return summaries
 
@@ -458,9 +459,22 @@ async def cancel_job(job_id: str, request: Request):
     return {"job_id": job_id, "status": "cancel_requested", "resume": "POST /api/jobs/{job_id}/reanalyze reuses compatible completed OCR pages"}
 
 
+def _load_light_job_payload(job_id: str) -> Dict[str, Any]:
+    try:
+        return runtime.get_job_status_payload(
+            job_id,
+            apply_issue_filters=False,
+            include_review_report=False,
+            enrich_pdf=False,
+            copy_result=False,
+        )
+    except TypeError:
+        return runtime.get_job_status_payload(job_id)
+
+
 @router.get("/api/jobs/{job_id}")
 async def get_job_detail(job_id: str, request: Request, analysis_revision: Optional[str] = None):
-    _, _, user, payload = await run_in_threadpool(require_job_access, request, job_id)
+    _, _, user, _ = await run_in_threadpool(require_job_access, request, job_id, include_detail=False)
     if analysis_revision:
         if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}',analysis_revision):
             raise HTTPException(422,'invalid analysis revision')
@@ -468,7 +482,7 @@ async def get_job_detail(job_id: str, request: Request, analysis_revision: Optio
         from api.routes.reports import _load_revision_payload
         try:
             archived=await read_database_result(job_id,analysis_revision)if os.getenv('DATABASE_URL')else None
-            payload=archived or await run_in_threadpool(_load_revision_payload,job_id,analysis_revision)
+            payload: Dict[str, Any] = archived or await run_in_threadpool(_load_revision_payload,job_id,analysis_revision)
         except RuntimeError as error:raise HTTPException(503,'historical analysis database unavailable')from error
         except ValueError as error:raise HTTPException(409,'historical analysis integrity failed')from error
         if not user_can_access_job(user,payload):raise HTTPException(403,'无权访问该历史分析版本')
@@ -488,7 +502,22 @@ async def get_job_detail(job_id: str, request: Request, analysis_revision: Optio
             from src.schemas.review_report import build_review_report
 
             payload["review_report"] = build_review_report({**payload, "job_id": job_id})
-    else:payload=await published_job_view(job_id,payload,user)
+    elif os.getenv('DATABASE_URL'):
+        light_payload = await run_in_threadpool(_load_light_job_payload, job_id)
+        view = await published_job_view(job_id, light_payload, user)
+        if view is light_payload:
+            payload = await run_in_threadpool(runtime.get_job_status_payload, job_id)
+        else:
+            payload = view
+            if "page_count" not in payload:
+                meta_pages = ((payload.get("result") or {}).get("meta") or {}).get("pages")
+                if isinstance(meta_pages, int) and meta_pages > 0:
+                    payload["page_count"] = meta_pages
+                elif "page_count" in light_payload:
+                    payload["page_count"] = light_payload["page_count"]
+    else:
+        payload = await run_in_threadpool(runtime.get_job_status_payload, job_id)
+        payload = await published_job_view(job_id, payload, user)
     payload.setdefault("job_id", job_id)
     try:
         payload["filename"] = runtime.find_first_pdf(runtime.UPLOAD_ROOT / job_id).name

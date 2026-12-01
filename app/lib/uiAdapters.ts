@@ -1,5 +1,15 @@
-import type { Problem, Task } from "@/lib/mock";
+import type {
+  ColumnShiftContext,
+  NarrativeSumEvidence,
+  NarrativeSumItemDetail,
+  Problem,
+  Task,
+} from "@/lib/mock";
 import { getSeverityMeta, normalizeSeverityCode } from "./issueSeverity";
+import {
+  cleanReadableTitle,
+  humanizeTechnicalText,
+} from "../app/components/review-workbench/reviewReadingAdapters";
 import { hasVerifiedSourceIdentity } from "./evidenceIdentity";
 import { displayedAnalysisRevision, fileAnalysisRevision } from "./reportVersion";
 import { issueCategory } from "./issueCategories";
@@ -14,6 +24,24 @@ const TABLE_CODE_LABELS: Record<string, string> = {
   FIN_07_three_public: "财政拨款“三公”经费支出决算表",
   FIN_08_gov_fund: "政府性基金预算财政拨款收入支出决算表",
   FIN_09_state_capital: "国有资本经营预算财政拨款收入支出决算表",
+  BUD_T1: "财务收支预算总表",
+  BUD_T2: "收入预算总表",
+  BUD_T3: "支出预算总表",
+  BUD_T4: "财政拨款收支预算总表",
+  BUD_T5: "一般公共预算支出功能分类预算表",
+  BUD_T6: "政府性基金预算支出功能分类预算表",
+  BUD_T7: "国有资本经营预算支出功能分类预算表",
+  BUD_T8: "一般公共预算基本支出部门预算经济分类预算表",
+  BUD_T9: "“三公”经费和机关运行经费预算表",
+  BUD_01_income_expenditure_total: "财务收支预算总表",
+  BUD_02_income: "收入预算总表",
+  BUD_03_expenditure: "支出预算总表",
+  BUD_04_fiscal_grant_total: "财政拨款收支预算总表",
+  BUD_05_general_public_expenditure: "一般公共预算支出功能分类预算表",
+  BUD_06_gov_fund: "政府性基金预算支出功能分类预算表",
+  BUD_07_state_capital: "国有资本经营预算支出功能分类预算表",
+  BUD_08_basic_expenditure: "一般公共预算基本支出部门预算经济分类预算表",
+  BUD_09_three_public: "“三公”经费和机关运行经费预算表",
 };
 
 const MEASURE_LABELS: Record<string, string> = {
@@ -22,8 +50,13 @@ const MEASURE_LABELS: Record<string, string> = {
   project_actual: "项目支出决算",
   income_actual: "收入决算金额",
   expenditure_actual: "支出决算金额",
+  economic_actual: "经济分类决算金额",
   total_budget: "预算金额",
   budget_amount: "预算金额",
+  basic_budget: "基本支出预算",
+  project_budget: "项目支出预算",
+  income_budget: "收入预算金额",
+  expenditure_budget: "支出预算金额",
   general_public_budget: "一般公共预算",
   government_fund_budget: "政府性基金预算",
   state_capital_budget: "国有资本经营预算",
@@ -62,9 +95,78 @@ const DIAGNOSTIC_SCOPE_PREFIX_LABELS: Record<string, string> = {
   operational_income: "经营收入",
   subsidiary_income: "附属单位上缴收入",
   other_income: "其他收入",
+  total_actual: "决算合计",
+  basic_actual: "基本支出",
+  project_actual: "项目支出",
+  income_actual: "收入决算",
+  expenditure_actual: "支出决算",
+  economic_actual: "经济分类决算",
+  to_superior_actual: "上缴上级支出",
+  operational_actual: "经营支出",
+  subsidiary_actual: "对附属单位补助支出",
+  overseas: "因公出国（境）费",
+  vehicle_purchase_operation: "公务用车购置及运行费",
+  vehicle_purchase: "公务用车购置费",
+  vehicle_operation: "公务用车运行费",
+  reception: "公务接待费",
+  total_budget: "预算合计",
+  basic_budget: "基本支出预算",
+  project_budget: "项目支出预算",
 };
 
-function humanizeDiagnosticMessage(rawText: string): string {
+const DIAGNOSTIC_SHORT_TABLE_MAP: Record<string, string> = {
+  "1": "收入支出决算总表",
+  "2": "收入决算表",
+  "3": "支出决算表",
+  "4": "财政拨款收入支出决算总表",
+  "5": "一般公共预算财政拨款支出决算表",
+  "6": "一般公共预算财政拨款基本支出决算表",
+  "7": "财政拨款“三公”经费支出决算表",
+  "8": "政府性基金预算财政拨款收入支出决算表",
+  "9": "国有资本经营预算财政拨款收入支出决算表",
+};
+
+const DIAGNOSTIC_BUDGET_SHORT_TABLE_MAP: Record<string, string> = {
+  "1": "财务收支预算总表",
+  "2": "收入预算总表",
+  "3": "支出预算总表",
+  "4": "财政拨款收支预算总表",
+  "5": "一般公共预算支出功能分类预算表",
+  "6": "政府性基金预算支出功能分类预算表",
+  "7": "国有资本经营预算支出功能分类预算表",
+  "8": "一般公共预算基本支出部门预算经济分类预算表",
+  "9": "“三公”经费和机关运行经费预算表",
+};
+
+function resolveDiagnosticShortTableKind(
+  rawText: string,
+  reportKind?: string | null,
+): "budget" | "final" | "unknown" {
+  const explicit = String(reportKind ?? "").trim().toLowerCase();
+  if (explicit.includes("final") || explicit.includes("决算") || /\b(?:fin_|obl-fin-)/i.test(explicit)) return "final";
+  if (explicit.includes("budget") || explicit.includes("预算") || /\b(?:bud_|obl-bud-)/i.test(explicit)) return "budget";
+  if (/\b(?:BUD_(?:T?[1-9]|0[1-9])|OBL-BUD-)/i.test(rawText)) return "budget";
+  if (/\b(?:FIN_(?:T?[1-9]|0[1-9])|OBL-FIN-)/i.test(rawText)) return "final";
+  // 决算表名常含“一般公共预算”，因此必须先判“决算”再判“预算”
+  if (rawText.includes("决算")) return "final";
+  if (rawText.includes("预算")) return "budget";
+  return "unknown";
+}
+
+function resolveDetailReportKind(detail: JobDetailRecord | null | undefined): "budget" | "final" | "unknown" {
+  if (!detail) return "unknown";
+  const result = isRecord(detail.result) ? detail.result : {};
+  const meta = isRecord(result.meta) ? result.meta : {};
+  const raw = String(
+    detail.report_kind ?? result.report_kind ?? detail.doc_type ?? result.doc_type ?? meta.doc_type ?? "",
+  ).trim().toLowerCase();
+  if (raw.includes("final") || raw.includes("决算")) return "final";
+  if (raw.includes("budget") || raw.includes("预算")) return "budget";
+  return "unknown";
+}
+
+function humanizeDiagnosticMessage(rawText: string, reportKind?: string | null): string {
+  const tableKind = resolveDiagnosticShortTableKind(rawText, reportKind);
   const head = rawText.split(/[；;]\s*结构[：:]/u, 1)[0] ?? rawText;
   return head
     .replace(/\{[^{}]*'([a-z_]+)'\s*:\s*\d+[^{}]*\}/g, (rawDict) => {
@@ -77,12 +179,42 @@ function humanizeDiagnosticMessage(rawText: string): string {
       }
       return parts.length ? `（${parts.join("，")}）` : "";
     })
-    .replace(/(?:table:)?((?:FIN|BUD)_\d+_[A-Za-z0-9_]+)/g, (_, code: string) => {
+    .replace(/(?:table:)?((?:FIN|BUD)_[A-Za-z0-9_]+)/g, (_, code: string) => {
       const name = displayTableName(code);
       return name && name !== code ? `《${name}》` : "";
     })
+    .replace(/UNKNOWN_P(\d+)_FOOTER\b/gi, "第 $1 页跨页续表")
+    .replace(/UNKNOWN_P(\d+)_[A-Za-z0-9_]+/gi, "第 $1 页未识别表格")
     .replace(/单元格\s*[0-9a-f]{8,}:r(\d+)c(\d+)/gi, "第$1行第$2列单元格")
     .replace(/[0-9a-f]{8,}:r(\d+)c(\d+)/gi, "第$1行第$2列单元格")
+    .replace(/科目total\/([a-z_]+)/gi, (_, key: string) => {
+      const label = MEASURE_LABELS[key] ?? DIAGNOSTIC_SCOPE_PREFIX_LABELS[key] ?? key;
+      return `合计行的「${label}」`;
+    })
+    .replace(/科目total\b/gi, "合计行")
+    .replace(/(?<![A-Za-z0-9_])([0-9A-Za-z\u4e00-\u9fff]+)\/(total_actual|basic_actual|project_actual|income_actual|expenditure_actual|economic_actual|fiscal_allocation|superior_subsidy_income|business_income|operational_income|subsidiary_income|other_income|to_superior_actual|operational_actual|subsidiary_actual|overseas|vehicle_purchase_operation|vehicle_purchase|vehicle_operation|reception|general_public_budget|government_fund_budget|state_capital_budget|total_budget|basic_budget|project_budget)\b/gi, (_, prefix: string, key: string) => {
+      const label = MEASURE_LABELS[key] ?? DIAGNOSTIC_SCOPE_PREFIX_LABELS[key] ?? key;
+      return `${prefix}的「${label}」`;
+    })
+    .replace(/(?<![A-Za-z0-9_])(total_actual|basic_actual|project_actual|income_actual|expenditure_actual|economic_actual|fiscal_allocation|superior_subsidy_income|business_income|operational_income|subsidiary_income|other_income|to_superior_actual|operational_actual|subsidiary_actual|overseas|vehicle_purchase_operation|vehicle_purchase|vehicle_operation|reception|general_public_budget|government_fund_budget|state_capital_budget|total_budget|basic_budget|project_budget)(?!\/(?:决算|预算))(?![A-Za-z0-9_])/gi, (_, key: string) => {
+      const label = MEASURE_LABELS[key] ?? DIAGNOSTIC_SCOPE_PREFIX_LABELS[key] ?? key;
+      return `「${label}」`;
+    })
+    .replace(/(?<=表)\s*[（(](?:BUD_)?T([1-9])[)）]/g, "")
+    .replace(/\bT([1-9])(?=[^\dA-Za-z_]|$)/g, (match, num: string) => {
+      if (tableKind === "budget") {
+        const name = DIAGNOSTIC_BUDGET_SHORT_TABLE_MAP[num];
+        return name ? `《${name}》` : `表${num}`;
+      }
+      if (tableKind === "final") {
+        const name = DIAGNOSTIC_SHORT_TABLE_MAP[num];
+        return name ? `《${name}》` : `表${num}`;
+      }
+      return match;
+    })
+    .replace(/\b(overseas|reception)\/(?=决算|预算)/gi, (_, key: string) =>
+      DIAGNOSTIC_SCOPE_PREFIX_LABELS[key.toLowerCase()] ?? key,
+    )
     .replace(/([A-Za-z]+_[A-Za-z0-9_]*)\/(?=决算|预算)/g, (_, key: string) =>
       DIAGNOSTIC_SCOPE_PREFIX_LABELS[key] ?? "",
     )
@@ -144,7 +276,9 @@ export function displayTableName(value: unknown): string {
   const raw = String(value ?? "").trim();
   if (!raw) return raw;
   if (TABLE_CODE_LABELS[raw]) return TABLE_CODE_LABELS[raw];
-  const unknownMatch = /^UNKNOWN_P(\d+)_T\d+$/i.exec(raw);
+  const footerMatch = /^UNKNOWN_P(\d+)_FOOTER$/i.exec(raw);
+  if (footerMatch) return `第 ${footerMatch[1]} 页跨页续表`;
+  const unknownMatch = /^UNKNOWN_P(\d+)_[A-Za-z0-9_]+$/i.exec(raw);
   if (unknownMatch) return `第 ${unknownMatch[1]} 页未识别表格`;
   return raw;
 }
@@ -568,7 +702,7 @@ function getFallbackSubjectName(filename: string): string {
   return stripped || withoutExtension;
 }
 
-function inferReportSubjectType(
+export function inferReportSubjectType(
   job: Pick<JobSummaryRecord, "organization_level" | "doc_type" | "filename">,
 ): "department" | "unit" {
   const organizationLevel = String(job.organization_level ?? "").trim().toLowerCase();
@@ -1068,12 +1202,15 @@ function collectReviewReportManualIssues(reviewReport: Record<string, unknown>):
     }
     const id = String(item.id ?? `${recordType}:${item.code ?? item.obligation_id ?? index}`);
     const rawSuggestion = item.suggestion ?? candidateFinding.suggestion ?? item.recommended_action;
+    const rawOriginalSeverity = isFindingCandidate ? candidateFinding.severity : undefined;
     return [{
       id,
       source: String(candidateFinding.source ?? (isFindingCandidate ? "ai" : "manual_review")),
       review_kind: isFindingCandidate ? "manual_review" : "review_notice",
+      manual_review_type: recordType,
       rule_id: String(candidateFinding.rule_id ?? item.code ?? item.obligation_id ?? recordType.toUpperCase()),
       severity: "manual_review",
+      ...(rawOriginalSeverity ? { original_severity: rawOriginalSeverity } : {}),
       title,
       message,
       location,
@@ -1156,7 +1293,20 @@ function annotateFindingSources(
   });
 }
 
-const MACHINE_CODE_AI_TITLE = /^(待人工复核：)?([A-Za-z][A-Za-z0-9_-]*)$/;
+const MACHINE_CODE_AI_TITLE = /^(待人工复核：)?([A-Za-z][A-Za-z0-9_.-]*)$/;
+
+const AI_CODE_TITLE_MAP: Record<string, string> = {
+  direction_conflict: "预决算增减方向表述矛盾",
+  duplicate_phrase: "重复表述或模板残句",
+  duplicate_text: "重复表述或模板残句",
+  duplicate_term: "重复表述或模板残句",
+  fragment_sentence: "语句不完整或残句",
+  sentence_residue: "语句连接异常",
+  word_order_error: "语序或统计口径异常",
+  wording_residue: "存在明显文字残留",
+  performance_rating_sum: "绩效评级数量合计不一致",
+  code_subject_consistency: "科目与金额表述一致性待核",
+};
 
 /**
  * 旧版 AI 结果里，问题类型不在中文对照表时标题落成了英文机器代码（如“待人工复核：generic”），
@@ -1167,7 +1317,7 @@ function withReadableAiTitle(issue: Record<string, unknown>): Record<string, unk
   const title = String(issue.title ?? "").trim();
   const match = MACHINE_CODE_AI_TITLE.exec(title);
   const metrics = isRecord(issue.metrics) ? issue.metrics : {};
-  const checkName = String(issue.check ?? metrics.check ?? "").trim();
+  const checkName = String(issue.check ?? metrics.check ?? "").trim() || (match ? (AI_CODE_TITLE_MAP[match[2]] ?? "") : "");
   if (!match || !checkName) return issue;
   const readable = `${match[1] ?? ""}${checkName}`;
   // 只有带“待人工复核：”前缀时才在长文本里替换，裸代码可能是别的词的一部分。
@@ -1198,6 +1348,79 @@ function readExpenditureContext(value: unknown): Problem["expenditureContext"] {
     })) };
 }
 
+function readNarrativeSumGroup(
+  loc: Record<string, unknown>,
+  fallbackLabel?: string,
+): NarrativeSumEvidence | null {
+  const calc = isRecord(loc.calculation_evidence) ? loc.calculation_evidence : null;
+  const rawList = Array.isArray(calc?.included) && calc.included.length > 0
+    ? calc.included
+    : Array.isArray(loc.included_items)
+      ? loc.included_items
+      : [];
+  const items: NarrativeSumItemDetail[] = rawList
+    .filter(isRecord)
+    .map((entry, idx) => {
+      const pageNum = toNumber(entry.page);
+      const rawKind = String(entry.kind ?? "").trim();
+      const kind: "budget" | "final" | undefined =
+        rawKind === "budget" || rawKind === "final" ? rawKind : undefined;
+      return {
+        index: idx + 1,
+        kind,
+        page: Number.isFinite(pageNum) && pageNum > 0 ? pageNum : undefined,
+        span: normalizeEvidenceQuoteText(entry.span ?? entry.quote),
+        itemHead: normalizeEvidenceQuoteText(entry.item_head),
+        raw: String(entry.raw ?? "").trim(),
+        unit: String(entry.unit ?? "").trim() || undefined,
+        unitOriginal: String(entry.unit_original ?? "").trim() || undefined,
+        valueWan:
+          entry.value_wan !== undefined && entry.value_wan !== null && String(entry.value_wan).trim()
+            ? String(entry.value_wan).trim()
+            : undefined,
+      };
+    });
+  if (items.length === 0) return null;
+  const checklist = String(loc.checklist_item ?? "").trim();
+  const groupKind: "budget" | "final" | undefined =
+    checklist === "C-11"
+      ? "budget"
+      : checklist === "C-12"
+        ? "final"
+        : items[0]?.kind;
+  const label =
+    fallbackLabel
+    ?? (groupKind === "budget" ? "年初预算" : groupKind === "final" ? "支出决算" : undefined);
+  const includedCountRaw = toNumber(calc?.included_count);
+  return {
+    kind: groupKind,
+    label,
+    includedCount:
+      Number.isFinite(includedCountRaw) && includedCountRaw > 0
+        ? includedCountRaw
+        : items.length,
+    items,
+    subtotalWan: String(calc?.subtotal_wan ?? loc.included_subtotal_wan ?? "").trim() || undefined,
+    statedTotalWan: String(calc?.stated_total_wan ?? loc.stated_total_wan ?? "").trim() || undefined,
+    differenceWan: String(calc?.difference_wan ?? loc.difference_wan ?? "").trim() || undefined,
+  };
+}
+
+function readNarrativeSumEvidences(rawLocation: Record<string, unknown>): NarrativeSumEvidence[] | undefined {
+  const groups: NarrativeSumEvidence[] = [];
+  if (Array.isArray(rawLocation.detail_sum_checks) && rawLocation.detail_sum_checks.length > 0) {
+    for (const check of rawLocation.detail_sum_checks) {
+      if (!isRecord(check)) continue;
+      const parsed = readNarrativeSumGroup(check);
+      if (parsed) groups.push(parsed);
+    }
+  } else {
+    const parsed = readNarrativeSumGroup(rawLocation);
+    if (parsed) groups.push(parsed);
+  }
+  return groups.length > 0 ? groups : undefined;
+}
+
 function normalizeEvidenceQuoteText(raw: unknown): string | undefined {
   const text = String(raw ?? "")
     .replace(
@@ -1211,6 +1434,16 @@ function normalizeEvidenceQuoteText(raw: unknown): string | undefined {
 
 export function toUiProblems(detail: JobDetailRecord, options: { includeEvidencePreview?: boolean } = {}): Problem[] {
   const result = isRecord(detail.result) ? detail.result : {};
+  const meta = isRecord(result.meta) ? result.meta : {};
+  const rawReportKind = String(
+    detail.report_kind ?? result.report_kind ?? detail.doc_type ?? result.doc_type ?? meta.doc_type ?? "",
+  ).trim().toLowerCase();
+  const reportKind: "budget" | "final" | "unknown" = rawReportKind.includes("budget")
+    ? "budget"
+    : rawReportKind.includes("final")
+      ? "final"
+      : "unknown";
+  const isDocBudget = reportKind === "budget";
   const reviewReport = isRecord(detail.review_report) ? detail.review_report : {};
   const canonicalIssues = Array.isArray(reviewReport.issues)
     ? dedupeIssuesById([
@@ -1239,12 +1472,27 @@ export function toUiProblems(detail: JobDetailRecord, options: { includeEvidence
       const { page, evidence } = anchor;
       const rawLocation = isRecord(issue.location) ? issue.location : {};
       const expenditureContext = readExpenditureContext(rawLocation.expenditure_context);
+      const narrativeSumEvidences = readNarrativeSumEvidences(rawLocation);
       const display = isRecord(issue.display) ? issue.display : {};
       const title = String(issue.title ?? issue.message ?? `问题 ${index + 1}`).trim();
+      const rawDescription = String(issue.message ?? title);
       // 合并后的双口径事项以新标题为准，兼容已落库的成员旧 display.summary。
       const groupedDetailSums = Array.isArray(rawLocation.detail_sum_checks) && rawLocation.detail_sum_checks.length > 1;
-      const resolvedTitle = groupedDetailSums ? title : String(display.summary ?? issue.rule_name ?? title).trim() || title;
+      const baseTitle = groupedDetailSums ? title : String(display.summary ?? issue.rule_name ?? title).trim() || title;
       const snippet = String(evidence?.quote ?? evidence?.text_snippet ?? evidence?.text ?? issue.text_snippet ?? "").trim();
+      const firstRefQuote = Array.isArray(rawLocation.table_refs)
+        ? rawLocation.table_refs.filter(isRecord).map((r) => String(r.quote ?? r.span ?? "").trim()).find(Boolean)
+        : undefined;
+      const issueRuleId = String(issue.rule_id ?? issue.rule ?? "");
+      const issueTableCode = String(rawLocation.table_code ?? "").trim();
+      const issueIsBudget = isDocBudget || /^BUD[-_]/i.test(issueRuleId) || /^BUD_/i.test(issueTableCode);
+      const resolvedTitle = cleanReadableTitle(
+        baseTitle,
+        rawDescription,
+        issueRuleId,
+        firstRefQuote || snippet,
+        issueIsBudget,
+      );
       const location = resolveProblemLocation(issue, page);
       const relatedRuleIds = Array.from(new Set([
         ...(Array.isArray(issue.related_rule_ids) ? issue.related_rule_ids : []),
@@ -1271,8 +1519,19 @@ export function toUiProblems(detail: JobDetailRecord, options: { includeEvidence
           ["exact_cell", "exact_span"].includes(locationLevel) && verificationStatus === "verified" && Array.isArray(ref.bbox)
             ? ref.bbox.map((item) => Number(item))
             : undefined;
-        const labels = [displayTableName(ref.table), ref.section, ref.row, displayMeasureName(ref.field),
-          ref.code ?? ref.subject_code, ref.subject_name ?? ref.subject]
+        const tableName = displayTableName(ref.table ?? ref.table_code);
+        const measureCode = String(ref.field ?? ref.indicator ?? "").trim();
+        const measureName = displayMeasureName(ref.field ?? ref.indicator);
+        const subjectCode = String(ref.subject_code ?? ref.code ?? "").trim();
+        const subjectName = normalizeEvidenceQuoteText(ref.subject_name ?? ref.subject ?? ref.row);
+        const labels = [
+          tableName,
+          normalizeEvidenceQuoteText(ref.section),
+          normalizeEvidenceQuoteText(ref.row),
+          measureName,
+          subjectCode,
+          normalizeEvidenceQuoteText(ref.subject_name ?? ref.subject),
+        ]
           .map((item) => String(item ?? "").trim())
           .filter((item, labelIndex, all) => Boolean(item) && all.indexOf(item) === labelIndex);
         const valueText = ref.current_value !== undefined && ref.current_value !== null
@@ -1288,6 +1547,11 @@ export function toUiProblems(detail: JobDetailRecord, options: { includeEvidence
           operandId: ref.operand_id == null ? undefined : String(ref.operand_id),
           sourceCellId: ref.source_cell_id == null ? undefined : String(ref.source_cell_id),
           blankAsZero: ref.blank_as_zero === true && verificationStatus === "verified" && locationLevel === "exact_cell",
+          ...(tableName ? { tableName } : {}),
+          ...(measureCode ? { measureCode } : {}),
+          ...(measureName ? { measureName } : {}),
+          ...(subjectCode ? { subjectCode } : {}),
+          ...(subjectName ? { subjectName } : {}),
           page: Math.floor(refPage),
           locationText: [`第 ${Math.floor(refPage)} 页`, ...labels].join(" · "),
           valueText,
@@ -1381,7 +1645,26 @@ export function toUiProblems(detail: JobDetailRecord, options: { includeEvidence
         valueText: cell.value, bbox: cell.bbox, blankAsZero: cell.blankAsZero,
         locationLevel: "exact_cell", verificationStatus: "verified",
       }))) ?? [];
-      const allEvidenceRefs = [...evidenceRefs, ...factRefs, ...pairRefs, ...rejectedPairRefs, ...columnRefs].filter(
+      // 当 fact_source_refs 与 table_refs 指向完全同一单元格时，优先把可读角色赋予 table_refs 条目并跳过重复格。
+      const evidenceBoxIndex = new Map<string, number>();
+      evidenceRefs.forEach((ref, idx) => {
+        if (ref.bbox && ref.bbox.length >= 4) {
+          const boxKey = `${ref.page}|${ref.bbox.slice(0, 4).map((v) => v.toFixed(1)).join(",")}`;
+          if (!evidenceBoxIndex.has(boxKey)) evidenceBoxIndex.set(boxKey, idx);
+        }
+      });
+      const dedupedFactRefs = factRefs.filter((ref) => {
+        if (!ref.bbox || ref.bbox.length < 4) return true;
+        const boxKey = `${ref.page}|${ref.bbox.slice(0, 4).map((v) => v.toFixed(1)).join(",")}`;
+        const matchIdx = evidenceBoxIndex.get(boxKey);
+        if (matchIdx === undefined) return true;
+        const existing = evidenceRefs[matchIdx];
+        if (existing && /^(?:final_disclosure_amount|budget_disclosure_amount|narrative_amount)(?::\d+)?$/i.test(existing.role)) {
+          evidenceRefs[matchIdx] = { ...existing, role: ref.role };
+        }
+        return false;
+      });
+      const allEvidenceRefs = [...evidenceRefs, ...dedupedFactRefs, ...pairRefs, ...rejectedPairRefs, ...columnRefs].filter(
         (ref, refIndex, all) => all.findIndex((item) => item.key === ref.key) === refIndex,
       );
       const roundingCases = Array.isArray(rawLocation.rounding_cases)
@@ -1398,6 +1681,29 @@ export function toUiProblems(detail: JobDetailRecord, options: { includeEvidence
             }];
           })
         : [];
+      const rawColumnShift = isRecord(rawLocation.column_shift) ? rawLocation.column_shift : null;
+      const columnShift: ColumnShiftContext | undefined =
+        rawColumnShift && Array.isArray(rawColumnShift.pairs)
+          ? {
+              direction: rawColumnShift.direction === "right" ? "right" : "left",
+              missingLabel: String(rawColumnShift.missing_label ?? "").trim() || undefined,
+              blankLabel: String(rawColumnShift.blank_label ?? "").trim() || undefined,
+              rowsChecked: toNumber(rawColumnShift.rows_checked) > 0 ? toNumber(rawColumnShift.rows_checked) : undefined,
+              rowsMismatched:
+                toNumber(rawColumnShift.rows_mismatched) > 0 ? toNumber(rawColumnShift.rows_mismatched) : undefined,
+              pairs: rawColumnShift.pairs
+                .filter(isRecord)
+                .map((pair) => ({
+                  detailRole: String(pair.detail_role ?? "").trim(),
+                  detailLabel: String(pair.detail_label ?? "").trim(),
+                  detailSum: String(pair.detail_sum ?? "").trim(),
+                  totalRole: String(pair.total_role ?? "").trim(),
+                  totalLabel: String(pair.total_label ?? "").trim(),
+                  total: String(pair.total ?? "").trim(),
+                }))
+                .filter((pair) => pair.detailLabel && pair.totalLabel),
+            }
+          : undefined;
       return {
         id: String(issue.id ?? `${detail.job_id}-issue-${index + 1}`),
         ruleId: String(issue.rule_id ?? issue.rule ?? "UNKNOWN"),
@@ -1410,7 +1716,8 @@ export function toUiProblems(detail: JobDetailRecord, options: { includeEvidence
         category: inferProblemCategory(issue),
         page,
         location,
-        description: String(issue.message ?? resolvedTitle),
+        description: humanizeTechnicalText(rawDescription, issueIsBudget),
+        reportKind: issueIsBudget ? "budget" : reportKind,
         suggestion: String(
           issue.suggestion ??
             issue.rule_suggestion ??
@@ -1421,6 +1728,8 @@ export function toUiProblems(detail: JobDetailRecord, options: { includeEvidence
         evidenceImage: includeEvidencePreview ? createEvidencePreviewDataUrl(resolvedTitle, snippet, page, location) : "",
         status: "pending",
         source: String(issue.source ?? ""),
+        manualReviewType: String(issue.manual_review_type ?? "").trim() || undefined,
+        originalSeverity: issue.original_severity ? mapSeverity(issue.original_severity) : undefined,
         reviewKind: issue.review_kind === "review_notice" || issue.source === "structured_ingest"
           ? "review_notice"
           : issue.review_kind === "manual_review"
@@ -1430,6 +1739,10 @@ export function toUiProblems(detail: JobDetailRecord, options: { includeEvidence
         bbox: anchor.bbox,
         evidenceRefs: allEvidenceRefs,
         expenditureContext,
+        ...(narrativeSumEvidences ? { narrativeSumEvidences } : {}),
+        ...(columnShift && columnShift.pairs.length > 0 ? { columnShift } : {}),
+        tableCode: String(rawLocation.table_code ?? "").trim() || undefined,
+        columnIndicator: String(rawLocation.column ?? expenditureContext?.checkedIndicator ?? "").trim() || undefined,
         roundingCases,
         expectedName: String(issue.expected_name ?? rawLocation.expected_name ?? ""),
         actualName: String(issue.actual_name ?? rawLocation.actual_name ?? ""),
@@ -1480,6 +1793,12 @@ export interface ReviewDiagnosticItem {
   rootIssueIds?: string[];
 }
 
+export interface UnfinishedCheckRelatedLocation {
+  page: number;
+  label?: string;
+  evidence: { page: number; bbox?: number[] }[];
+}
+
 export interface UnfinishedCheckGroup {
   id: string;
   title: string;
@@ -1491,6 +1810,7 @@ export interface UnfinishedCheckGroup {
   locationLevel: "exact" | "table" | "page" | "unlocated";
   unlocatedReason?: string;
   evidence: { page: number; bbox?: number[] }[];
+  relatedLocations?: UnfinishedCheckRelatedLocation[];
   blockingObligationIds?: string[];
   coveredObligationIds?: string[];
   obligationIds?: string[];
@@ -1547,6 +1867,24 @@ export function isProblemSubjectBound(
   return haystack.includes(subject);
 }
 
+function parseUnfinishedEvidenceRefs(rawRefs: unknown, targetPage: number): { page: number; bbox?: number[] }[] {
+  if (!Array.isArray(rawRefs) || targetPage <= 0) return [];
+  return rawRefs.filter(isRecord).flatMap((ref) => {
+    const bbox = ref.bbox;
+    if (
+      toNumber(ref.page) !== targetPage
+      || !Array.isArray(bbox)
+      || bbox.length !== 4
+      || !bbox.every((value) => typeof value === "number" && Number.isFinite(value))
+      || bbox[2] <= bbox[0]
+      || bbox[3] <= bbox[1]
+    ) {
+      return [];
+    }
+    return [{ page: targetPage, bbox }];
+  });
+}
+
 export function extractUnfinishedCheckGroups(
   detail: JobDetailRecord | null,
   checks: ReviewDiagnosticItem[],
@@ -1560,18 +1898,29 @@ export function extractUnfinishedCheckGroups(
       evidence: check.evidence ?? [],
     }));
   }
+  const detailKind = resolveDetailReportKind(detail);
   const checkIds = new Set(checks.map((check) => check.id));
   return groups.filter(isRecord).flatMap((group) => {
+    const groupKind = resolveDiagnosticShortTableKind(
+      `${String(group.title ?? "")} ${String(group.plain_reason ?? "")} ${String(group.action_hint ?? "")}`,
+      detailKind,
+    );
     const ids = Array.isArray(group.check_ids) ? group.check_ids.map(String).filter((id) => checkIds.has(id)) : [];
     if (!ids.length) return [];
     const page = toNumber(group.page);
-    const evidence = Array.isArray(group.evidence) ? group.evidence.filter(isRecord).flatMap((ref) => {
-      const bbox = ref.bbox;
-      if (toNumber(ref.page) !== page || !Array.isArray(bbox) || bbox.length !== 4 ||
-          !bbox.every((value) => typeof value === "number" && Number.isFinite(value)) ||
-          bbox[2] <= bbox[0] || bbox[3] <= bbox[1]) return [];
-      return [{ page, bbox }];
-    }) : [];
+    const evidence = parseUnfinishedEvidenceRefs(group.evidence, page);
+    const relatedLocations: UnfinishedCheckRelatedLocation[] = Array.isArray(group.related_locations)
+      ? group.related_locations.filter(isRecord).flatMap((loc) => {
+          const locPage = toNumber(loc.page);
+          if (!Number.isInteger(locPage) || locPage <= 0) return [];
+          const locLabel = typeof loc.label === "string" && loc.label.trim() ? loc.label.trim() : undefined;
+          return [{
+            page: locPage,
+            ...(locLabel ? { label: locLabel } : {}),
+            evidence: parseUnfinishedEvidenceRefs(loc.evidence, locPage),
+          }];
+        })
+      : [];
     const rawLevel = String(group.location_level ?? "");
     const locationLevel: UnfinishedCheckGroup["locationLevel"] =
       rawLevel === "table" && page > 0 ? "table"
@@ -1597,15 +1946,16 @@ export function extractUnfinishedCheckGroups(
     const coveredByIssue = typeof group.covered_by_issue === "boolean" ? group.covered_by_issue : undefined;
     return [{
       id: String(group.id),
-      title: String(group.title),
+      title: humanizeDiagnosticMessage(String(group.title), groupKind),
       checkIds: ids,
       page: Number.isInteger(page) && page > 0 ? page : undefined,
-      tableName: String(group.table_name ?? ""),
+      tableName: displayTableName(String(group.table_name ?? "")),
       section: String(group.section ?? ""),
       subject: String(group.subject ?? ""),
       locationLevel,
       unlocatedReason: typeof group.unlocated_reason === "string" && group.unlocated_reason ? group.unlocated_reason : undefined,
       evidence,
+      ...(relatedLocations.length ? { relatedLocations } : {}),
       blockingObligationIds,
       coveredObligationIds,
       obligationIds,
@@ -1626,8 +1976,10 @@ export function extractUnfinishedCheckGroups(
         ? group.decision_scope : undefined,
       analysisRevision: typeof group.analysis_revision === "string" && group.analysis_revision
         ? group.analysis_revision : undefined,
-      plainReason: typeof group.plain_reason === "string" && group.plain_reason ? group.plain_reason : undefined,
-      actionHint: typeof group.action_hint === "string" && group.action_hint ? group.action_hint : undefined,
+      plainReason: typeof group.plain_reason === "string" && group.plain_reason
+        ? humanizeDiagnosticMessage(group.plain_reason, groupKind) : undefined,
+      actionHint: typeof group.action_hint === "string" && group.action_hint
+        ? humanizeDiagnosticMessage(group.action_hint, groupKind) : undefined,
     }];
   });
 }
@@ -1660,6 +2012,7 @@ export function extractReviewDiagnostics(
   field: "diagnostics" | "unfinished_checks" = "diagnostics",
 ): ReviewDiagnosticItem[] {
   if (!detail || !isRecord(detail.review_report)) return [];
+  const detailKind = resolveDetailReportKind(detail);
   const records = detail.review_report[field];
   const rawDiagnostics = Array.isArray(records) ? records.filter(isRecord) : [];
   return rawDiagnostics.map((item, index) => {
@@ -1685,10 +2038,17 @@ export function extractReviewDiagnostics(
         ? item.detail ?? item.message ?? item.reason ?? "本次未能自动完成该项核对。"
         : item.message ?? item.detail ?? item.reason ?? "该检查状态需要复核说明。",
     ).trim();
-    const message = humanizeDiagnosticMessage(rawMessage);
+    const itemKind = resolveDiagnosticShortTableKind(
+      `${String(item.obligation_id ?? "")} ${tableCode} ${title} ${rawMessage}`,
+      detailKind,
+    );
+    const cleanTitle = humanizeDiagnosticMessage(title, itemKind) || title;
+    const message = humanizeDiagnosticMessage(rawMessage, itemKind);
 
     const rawSuggestion = item.suggestion ?? item.recommended_action;
-    const suggestion = rawSuggestion ? displayRecommendedAction(rawSuggestion) : undefined;
+    const suggestion = rawSuggestion
+      ? humanizeDiagnosticMessage(displayRecommendedAction(rawSuggestion), itemKind)
+      : undefined;
     const page = resolveDiagnosticPage(item, rawMessage);
     const evidence: NonNullable<ReviewDiagnosticItem["evidence"]> = [];
     for (const record of [item.cells, item.missing_operands].flatMap((value) =>
@@ -1712,7 +2072,7 @@ export function extractReviewDiagnostics(
     return {
       id,
       recordType,
-      title,
+      title: cleanTitle,
       message,
       suggestion,
       page,

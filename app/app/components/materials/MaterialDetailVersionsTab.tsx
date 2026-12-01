@@ -18,7 +18,7 @@ import {
   presentSourceStatus,
   presentVersionBadge,
 } from "../../../lib/materialDetailPresentation";
-import { formatMaterialTimestamp } from "@/lib/materialStatusPresentation";
+import { formatMaterialPublicationDate, formatMaterialTimestamp } from "@/lib/materialStatusPresentation";
 import { useMaterialResource } from "./useMaterialResource";
 
 /**
@@ -162,7 +162,7 @@ export function MaterialDetailVersionsTab({ slotId, detail, reviewReturnTo }: Ma
                       className="inline text-slate-700"
                       data-testid={`gbc-material-source-${index}-published`}
                     >
-                      {formatMaterialTimestamp(source.published_at)}
+                      {formatMaterialPublicationDate(source.published_at)}
                     </dd>
                   </div>
                   <div>

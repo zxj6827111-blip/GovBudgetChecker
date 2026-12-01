@@ -197,8 +197,16 @@ class EngineRuleRunner:
 
         ``expected`` 只表示“表内一侧”，不冒充已确认的正确值；正确侧仍需人工判断。
         """
-        actual = location.get("declared_amount_wan") or location.get("actual")
-        expected = location.get("table_amount_wan") or location.get("expected")
+        actual = (
+            location.get("declared_amount_wan")
+            or location.get("included_subtotal_wan")
+            or location.get("actual")
+        )
+        expected = (
+            location.get("table_amount_wan")
+            or location.get("stated_total_wan")
+            or location.get("expected")
+        )
         difference = location.get("difference_wan") or location.get("difference") or location.get("diff")
         check = location.get("relation_type") or location.get("check")
         table_or_section = location.get("section") or location.get("table") or location.get("table_code")

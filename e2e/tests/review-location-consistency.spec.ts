@@ -1,10 +1,33 @@
 import { expect, test, type Page } from "../../app/node_modules/playwright/test";
 
-/** 问题列表按需展开：断言列表行之前先展开（已展开时不重复点击）。 */
+/** 问题列表在 Plan A 右栏手风琴中默认展开。 */
 async function openIssueList(page: Page) {
-  const toggle = page.getByTestId("gbc-review-toggle-list");
-  if ((await toggle.getAttribute("aria-expanded")) !== "true") await toggle.click();
-  await expect(page.getByTestId("gbc-review-list-panel")).toBeVisible();
+  await expect(page.getByTestId("gbc-review-issues-list")).toBeVisible();
+}
+
+/** 按最终像素位置验证证据框，覆盖百分比定位与短行框的 calc 外扩。 */
+async function expectEvidenceBox(page: Page, bbox: number[], scale: number) {
+  const image = page.getByTestId("gbc-review-pdf-page-image");
+  await expect(image).toHaveAttribute("src", new RegExp(`scale=${scale}(?:&|$)`));
+  await expect.poll(async () => {
+    const actual = await page.getByTestId("gbc-review-evidence-highlight").boundingBox();
+    const geometry = await image.evaluate((element: HTMLImageElement) => {
+      const rect = element.getBoundingClientRect();
+      return { x: rect.x, y: rect.y, width: rect.width, height: rect.height,
+        naturalWidth: element.naturalWidth, naturalHeight: element.naturalHeight };
+    });
+    if (!actual || !geometry.naturalWidth || !geometry.naturalHeight) return Infinity;
+    const widthRatio = scale / geometry.naturalWidth;
+    const heightRatio = scale / geometry.naturalHeight;
+    const shortLine = (bbox[3] - bbox[1]) * heightRatio * 100 < 2.6;
+    const expected = {
+      x: geometry.x + bbox[0] * widthRatio * geometry.width - (shortLine ? 3 : 0),
+      y: geometry.y + bbox[1] * heightRatio * geometry.height - (shortLine ? 2 : 0),
+      width: (bbox[2] - bbox[0]) * widthRatio * geometry.width + (shortLine ? 6 : 0),
+      height: (bbox[3] - bbox[1]) * heightRatio * geometry.height + (shortLine ? 4 : 0),
+    };
+    return Math.max(...(["x", "y", "width", "height"] as const).map((key) => Math.abs(actual[key] - expected[key])));
+  }).toBeLessThan(1.5);
 }
 
 test("表文跨页定位保持页码和框配对；输入跳页、错误页码和返回证据同步", async ({ page }) => {
@@ -29,19 +52,20 @@ test("表文跨页定位保持页码和框配对；输入跳页、错误页码�
   });
   await page.goto("/review?job=location-fixture");
   await openIssueList(page);
+  await page.getByTestId("gbc-review-toggle-source-details").click();
   await page.getByTestId("gbc-review-source-rule").click();
   await page.getByTestId("gbc-review-issue-card-rule-cross-page").click();
   const input = page.getByTestId("gbc-review-pdf-page-input");
   const frame = page.getByTestId("gbc-review-evidence-highlight");
   await expect(input).toHaveValue("40");
   await expect(frame).toBeVisible();
-  await expect(frame).toHaveAttribute("style", /top: 83\./);
+  await expectEvidenceBox(page, narrative.bbox, 1.6);
   await page.getByTestId("gbc-review-evidence-ref-rule-cross-page-表格金额|28|0").click();
   await expect(input).toHaveValue("28");
-  await expect.poll(async () => Number((await frame.getAttribute("style"))?.match(/top: ([\d.]+)/)?.[1])).toBeCloseTo(202.49 * 1.6 / 953 * 100, 3);
+  await expectEvidenceBox(page, table.bbox, 1.6);
   await page.getByTestId("gbc-review-pdf-zoom-in").click();
   await expect(page.getByTestId("gbc-review-pdf-zoom-level")).toHaveText("125%");
-  await expect.poll(async () => Number((await frame.getAttribute("style"))?.match(/top: ([\d.]+)/)?.[1])).toBeCloseTo(202.49 * 2 / 1191 * 100, 3);
+  await expectEvidenceBox(page, table.bbox, 2);
   await page.getByTestId("gbc-review-pdf-zoom-out").click();
   await expect(page.getByTestId("gbc-review-pdf-zoom-level")).toHaveText("100%");
   await input.fill("26");
@@ -52,14 +76,16 @@ test("表文跨页定位保持页码和框配对；输入跳页、错误页码�
   await page.getByRole("button", { name: "返回证据页" }).click();
   await expect(input).toHaveValue("28");
   await expect(frame).toBeVisible();
+  await expectEvidenceBox(page, table.bbox, 1.6);
   await input.fill("47");
   await page.getByTestId("gbc-review-pdf-jump").click();
   await expect(page.getByTestId("gbc-review-pdf-viewer").getByRole("alert")).toContainText("1–46");
   await expect(page.getByTestId("gbc-review-pdf-page-image")).toHaveAttribute("alt", "第 28 页");
-  // 待人工核实的 AI 条目在参考页签。
-  await page.getByTestId("gbc-review-tab-reference").click();
-  await openIssueList(page);
+  // 待人工核实的 AI 条目在仅供参考区（先将来源切到大模型）。
+  await page.getByTestId("gbc-review-toggle-source-details").click();
   await page.getByTestId("gbc-review-source-ai").click();
+  const refToggle = page.getByTestId("gbc-review-toggle-reference");
+  if ((await refToggle.getAttribute("aria-expanded")) !== "true") await refToggle.click();
   await page.getByTestId("gbc-review-issue-card-ai-repeat").click();
   await expect(input).toHaveValue("39");
   await expect(page.getByTestId("gbc-review-issue-detail")).toContainText("PDF 第 39 页存在重复表述");

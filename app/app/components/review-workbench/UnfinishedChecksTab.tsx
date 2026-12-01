@@ -2,7 +2,12 @@
 
 import { useState } from "react";
 import type { Problem } from "../../../lib/mock";
-import { isProblemSubjectBound, type ReviewDiagnosticItem, type UnfinishedCheckGroup } from "../../../lib/uiAdapters";
+import {
+  isProblemSubjectBound,
+  type ReviewDiagnosticItem,
+  type UnfinishedCheckGroup,
+  type UnfinishedCheckRelatedLocation,
+} from "../../../lib/uiAdapters";
 import { ObligationDecisionPanel, type ObligationPanelDecision } from "./ObligationDecisionPanel";
 import { OBLIGATION_DECISION_LABELS, readableObligationReason, type ObligationDecision } from "./obligationProblems";
 import {
@@ -69,7 +74,11 @@ export function decisionSummaryLabel(
 }
 
 function locationButtonLabel(group: UnfinishedCheckGroup): string {
-  if (group.locationLevel === "exact") return `定位第 ${group.page} 页 ↖`;
+  if (group.locationLevel === "exact") {
+    return group.relatedLocations?.length && group.tableName
+      ? `定位第 ${group.page} 页（表内科目）↖`
+      : `定位第 ${group.page} 页 ↖`;
+  }
   if (group.locationLevel === "table") return `查看第 ${group.page} 页（对应表）↖`;
   return `查看第 ${group.page} 页 ↖`;
 }
@@ -96,12 +105,14 @@ export function UnfinishedChecksTab({
   onDecideGroup,
   readOnly = false,
   readOnlyHint,
+  reportKind,
 }: {
   checks: ReviewDiagnosticItem[];
   groups: UnfinishedCheckGroup[];
   initialGroupId: string | null;
   related: Map<string, Problem[]>;
-  onLocate: (group: UnfinishedCheckGroup) => void;
+  reportKind?: string | null;
+  onLocate: (group: UnfinishedCheckGroup, target?: UnfinishedCheckRelatedLocation) => void;
   onOpenProblem: (problem: Problem) => void;
   obligationById?: Record<string, ObligationReviewItemRecord>;
   onDecideGroup?: (
@@ -267,6 +278,18 @@ export function UnfinishedChecksTab({
                 {locationButtonLabel(group)}
               </button>
             ) : null}
+            {group.relatedLocations?.map((loc, locIdx) => (
+              <button
+                key={`${loc.page}-${loc.label ?? locIdx}`}
+                type="button"
+                className={linkClass}
+                onClick={() => onLocate(group, loc)}
+              >
+                {loc.evidence.length > 0
+                  ? `定位第 ${loc.page} 页（${loc.label ?? "关联原文"}）↖`
+                  : `查看第 ${loc.page} 页（${loc.label ?? "关联原文"}）↖`}
+              </button>
+            ))}
             {problems.map((problem) => (
               <button key={problem.id} type="button" className={linkClass}
                 aria-label={`查看关联问题 ${problem.title}（第 ${problem.page ?? "未知"} 页）`}
@@ -357,7 +380,10 @@ export function UnfinishedChecksTab({
                   <details open={groupChecks.length === 1}>
                     <summary className="cursor-pointer text-sm">{check.title}</summary>
                     <p className="mt-1 whitespace-pre-line text-xs leading-relaxed text-slate-600">
-                      {readableObligationReason(check.message.split(/[；;]\s*结构[：:]/u, 1)[0])}
+                      {readableObligationReason(
+                        check.message.split(/[；;]\s*结构[：:]/u, 1)[0],
+                        reportKind && reportKind !== "unknown" ? reportKind : check.title,
+                      )}
                     </p>
                   </details>
                 </li>
@@ -395,7 +421,17 @@ export function UnfinishedChecksTab({
           key={`${panelTarget.group.id}:${panelTarget.decision}`}
           decision={panelTarget.decision}
           checkName={`${panelTarget.group.page ? `第 ${panelTarget.group.page} 页 · ` : ""}${panelTarget.group.title}${panelTarget.items.length > 1 ? `（同步处理 ${panelTarget.items.length} 项检查）` : ""}`}
-          defaultNote={panelTarget.group.plainReason || readableObligationReason(panelTarget.items[0]?.detail)}
+          defaultNote={
+            panelTarget.group.plainReason ||
+            readableObligationReason(
+              panelTarget.items[0]?.detail,
+              reportKind && reportKind !== "unknown"
+                ? reportKind
+                : [panelTarget.items[0]?.obligation_id, panelTarget.items[0]?.title, panelTarget.group.title]
+                    .filter(Boolean)
+                    .join(" "),
+            )
+          }
           item={mergeObligationRecords(panelTarget.group, panelTarget.items)}
           scopeLabel={panelTarget.group.decisionScope
             ? [panelTarget.group.page ? `第 ${panelTarget.group.page} 页` : null, panelTarget.group.subject || panelTarget.group.title]

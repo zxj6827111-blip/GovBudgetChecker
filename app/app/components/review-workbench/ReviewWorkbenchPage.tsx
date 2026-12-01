@@ -34,38 +34,50 @@
 "use client";
 import AnalysisCheckProgress from "@/components/AnalysisCheckProgress";
 import { ReanalyzeMethodDialog, buildReanalyzeRequestBody, type ReanalyzeMethodValue } from "@/components/ReanalyzeMethodPicker";
-import { displayedAnalysisRevision, reportDownloadUrl } from "@/lib/reportVersion";
+import { REVIEWED_BUNDLE_COPY, executeZipDownload } from "@/lib/reportExport";
+import { displayedAnalysisRevision, reportDownloadUrl, reviewedBundleDownloadUrl } from "@/lib/reportVersion";
 
 import type { Route } from "next";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ArrowLeft, ChevronDown, PanelsTopLeft } from "lucide-react";
+import { Fragment, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { ArrowLeft, ChevronDown, PanelLeftClose, PanelLeftOpen, PanelsTopLeft } from "lucide-react";
 
 import { Badge, Button } from "@/components/ui";
-import { EmbeddedWorkspaceTopbar } from "@/components/workspace/EmbeddedWorkspaceTopbar";
+import { EmbeddedTopbarContext, EmbeddedWorkspaceTopbar } from "@/components/workspace/EmbeddedWorkspaceTopbar";
 import { resolvePollingDecision } from "@/lib/jobPolling";
 import type { Problem } from "@/lib/mock";
 import { describeBlockers, invalidationReasonLabel } from "@/lib/reviewLifecyclePresentation";
 import type { JobDetailRecord, StructuredIngestRecord } from "@/lib/uiAdapters";
-import { invalidateReviewWorklist } from "@/lib/reviewWorklistEvents";
+import { invalidateReviewWorklist, resetReviewWorklistDataCache } from "@/lib/reviewWorklistEvents";
 import { readReviewJson, invalidateReviewReads } from "@/lib/reviewReadRequests";
-import { safeReviewReturnPath } from "./reviewListAdapters";
+import { reviewDetailPath, safeReviewReturnPath } from "./reviewListAdapters";
 import { selectCorrectionTargets } from "../../../lib/textCorrectionTargets";
-import { ReviewDetailNavigation } from "./ReviewDetailNavigation";
-import { extractReviewDiagnostics, extractUnfinishedCheckGroups, isProblemSubjectBound, isUiTaskFinished, normalizeUiTaskStatus, selectStructuredForJob, toUiProblems, toUiSourceProblems, type UnfinishedCheckGroup } from "@/lib/uiAdapters";
+import { ReviewDetailNavigation, type ReviewSequenceInfo } from "./ReviewDetailNavigation";
+import { extractReviewDiagnostics, extractUnfinishedCheckGroups, inferReportSubjectType, isProblemSubjectBound, isUiTaskFinished, normalizeUiTaskStatus, resolveReportLabel, selectStructuredForJob, toUiProblems, toUiSourceProblems, type UnfinishedCheckGroup, type UnfinishedCheckRelatedLocation } from "@/lib/uiAdapters";
 
 import { CorrectionsTab, type CorrectionFocus } from "./CorrectionsTab";
 import type { CorrectionLocation } from "./correctionAdapters";
+import { CompleteReviewDialog } from "./CompleteReviewDialog";
+import type { SimilarFindingItem } from "./IgnoreReasonPanel";
 import { IssueNoteDialog } from "./IssueNoteDialog";
+import { ShortcutHelpModal } from "./ShortcutHelpModal";
 import { TextCorrectionDialog, type TextCorrectionSubmission, type TextCorrectionTargetRecord } from "./TextCorrectionDialog";
+import { useReviewHotkeys } from "./useReviewHotkeys";
+import { reviewSeverityRank } from "./reviewSeverityTokens";
 import type { IssueWorkflowAction, LinkedUnfinishedGroupContext } from "./IssueCard";
 import { IssuesTab } from "./IssuesTab";
-import type { IssueDecisionNotice, ReviewQueue, ReviewTextSize, SourceFindingViews, SourceView } from "./IssuesTab";
+import type { IssueDecisionNotice, ReviewQueue, SourceFindingViews, SourceView } from "./IssuesTab";
 import { composeDecisionNote, parseDecisionNote, stripIgnoreReason, type IgnoreReason } from "./reviewDecisionNotes";
-import { buildCalculationGroups, evidenceRoleLabel } from "./reviewReadingAdapters";
-import { ReviewInfoPanel, ReviewStatusChips, type ReviewProgressCounts } from "./ReviewStatusPanels";
-import type { PdfRelatedRef } from "./PdfViewerPane";
+import {
+  buildCalculationGroups,
+  buildPdfCalculationHighlights,
+  buildPdfCheckGuidance,
+  evidenceRoleLabel,
+  findRelatedRootCauseLinks,
+} from "./reviewReadingAdapters";
+import { ReviewInfoPanel, type ReviewProgressCounts } from "./ReviewStatusPanels";
+import type { PdfProblemMarker, PdfRelatedRef } from "./PdfViewerPane";
 import { deriveAiScope } from "../../../lib/aiScope";
 import type { AiScopeView } from "../../../lib/aiScope";
 import { MetadataTab } from "./MetadataTab";
@@ -99,10 +111,14 @@ import {
   type ObligationDecision,
 } from "./obligationProblems";
 import {
+  canReviewProblem,
   computeWorkflowStatusCounts,
   countFormalProblems,
   classifyFindingSources,
+  effectiveDisplaySeverity,
   extractTotalPageCount,
+  formatCompleteButtonLabel,
+  isAiCandidateProblem,
   isFormalProblem,
   resolveProblemTargetPage,
   resolveWorkbenchHeaderBadge,
@@ -147,22 +163,40 @@ function ReviewStateFrame({ children }: { children: ReactNode }) {
   );
 }
 
-/** 原文与解释并排：原文默认占一半；拖动后的宽度按浏览器记住。 */
-const DOCUMENT_SHARE_KEY = "gbc-review-document-share";
-const DEFAULT_DOCUMENT_SHARE = 50;
-/** 放大解释时原文栏收窄但保留，仍能看到证据框。 */
-const FOCUS_DOCUMENT_SHARE = 36;
-const TEXT_SIZE_KEY = "gbc-review-text-size";
+type LayoutPreset = "pdf" | "balanced" | "detail";
+const LAYOUT_PRESET_KEY = "gbc-review-preset-v2";
+const RIGHT_WIDTH_KEY = "gbc-review-rightw-v2";
+const MIN_PDF_PANE_PX = 460;
+const PRESET_SPECS: Record<LayoutPreset, { label: string; ratio: number; min: number; max: number }> = {
+  pdf: { label: "原文优先", ratio: 0.34, min: 420, max: 600 },
+  balanced: { label: "均衡", ratio: 0.42, min: 480, max: 760 },
+  detail: { label: "详情优先", ratio: 0.5, min: 540, max: 900 },
+};
+
+function computePresetRightWidth(containerWidth: number, preset: LayoutPreset): number {
+  if (containerWidth <= 0) return 540;
+  const spec = PRESET_SPECS[preset];
+  const desired = Math.round(Math.max(spec.min, Math.min(spec.max, containerWidth * spec.ratio)));
+  const maxAllowed = containerWidth >= 960
+    ? Math.max(360, containerWidth - MIN_PDF_PANE_PX - 6)
+    : Math.max(320, Math.round(containerWidth * 0.52));
+  return Math.min(desired, maxAllowed);
+}
+
+function clampRightWidth(containerWidth: number, candidate: number): number {
+  if (containerWidth <= 0) return Math.max(380, Math.min(860, candidate));
+  const maxAllowed = containerWidth >= 960
+    ? Math.max(360, containerWidth - MIN_PDF_PANE_PX - 6)
+    : Math.max(320, Math.round(containerWidth * 0.54));
+  return Math.max(360, Math.min(maxAllowed, Math.round(candidate)));
+}
+
 /** 状态条里阻塞原因超过这个条数时先收起，避免把问题区再挤回去。 */
 const COLLAPSED_BLOCKER_COUNT = 4;
-/** 已由页签条数或「开始复核」按钮表达的门禁原因，状态条上不再重复。 */
+/** 已由进度或「开始复核」按钮表达的门禁原因，状态条上不再重复。 */
 const COUNTED_BLOCKER_CODES = new Set([
   "pending_findings", "needs_review_findings", "blocking_obligations", "review_not_started", "review_already_completed",
 ]);
-
-function clampDocumentShare(value: number): number {
-  return Math.max(35, Math.min(65, Math.round(value)));
-}
 
 function persistPreference(key: string, value: string) {
   try {
@@ -172,14 +206,12 @@ function persistPreference(key: string, value: string) {
   }
 }
 
-function persistDocumentShare(value: number) {
-  persistPreference(DOCUMENT_SHARE_KEY, String(value));
-}
-
 export function ReviewWorkbenchPage({ initialJobId }: { initialJobId?: string } = {}) {
   const router = useRouter();
   const searchParams = useSearchParams();
+  const embeddedTopbar = useContext(EmbeddedTopbarContext);
   const jobId = initialJobId || (searchParams.get("job") ?? "");
+  const initialIssueIdParam = (searchParams.get("issue") ?? "").trim() || null;
   const returnTo = safeReviewReturnPath(searchParams.get("returnTo"));
   // 历史版本回看：只读展示当时的报告与核对分组，不写复核决定、不触发完成。
   const analysisRevision = (searchParams.get("analysis_revision") ?? "").trim() || undefined;
@@ -192,24 +224,63 @@ export function ReviewWorkbenchPage({ initialJobId }: { initialJobId?: string } 
   const [initialGroupId, setInitialGroupId] = useState<string | null>(null);
   const [diagnosticFocus, setDiagnosticFocus] = useState<{ title: string; page?: number; refs: PdfRelatedRef[]; locateSeq?: number } | null>(null);
   const [showThumbnails, setShowThumbnails] = useState(false);
-  const [focusMode, setFocusMode] = useState(false);
-  const [issueQueue, setIssueQueue] = useState<ReviewQueue>("required");
   // 外部跳转要求的问题来源筛选（AI 参考条目直达）；nonce 递增保证重复点击也生效。
-  const [issueSourceRequest, setIssueSourceRequest] = useState<{ value: SourceView; nonce: number } | null>(null);
-  const [textSize, setTextSize] = useState<ReviewTextSize>("standard");
+  const [issueSourceRequest, setIssueSourceRequest] = useState<{ value: SourceView; queue?: ReviewQueue; nonce: number } | null>(null);
   const [infoPanel, setInfoPanel] = useState(false);
   const [infoPanelSection, setInfoPanelSection] = useState<"ai" | null>(null);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
-  const [documentShare, setDocumentShare] = useState(DEFAULT_DOCUMENT_SHARE);
+  const [layoutPreset, setLayoutPreset] = useState<LayoutPreset>("balanced");
+  const [customRightWidth, setCustomRightWidth] = useState<number | null>(null);
+  const [containerWidth, setContainerWidth] = useState<number>(1280);
   const [showAllBlockers, setShowAllBlockers] = useState(false);
+  const [completeModalOpen, setCompleteModalOpen] = useState(false);
+  const [shortcutModalOpen, setShortcutModalOpen] = useState(false);
+  const [confirmHotkeyNonce, setConfirmHotkeyNonce] = useState(0);
+  const [ignoreHotkeyNonce, setIgnoreHotkeyNonce] = useState(0);
+  const [issuesChildModalOpen, setIssuesChildModalOpen] = useState(false);
+  const [sequenceInfo, setSequenceInfo] = useState<ReviewSequenceInfo>({ currentIndex: -1, total: 0, prevItem: null, nextItem: null });
+  const [evidenceFlashSeq, setEvidenceFlashSeq] = useState(0);
+  const [undoToastOpen, setUndoToastOpen] = useState(false);
+  const pendingAutoCompletePromptRef = useRef(false);
   const splitPaneRef = useRef<HTMLDivElement>(null);
+
   useEffect(() => {
     try {
-      const saved = Number(window.localStorage.getItem(DOCUMENT_SHARE_KEY));
-      if (saved > 0) setDocumentShare(clampDocumentShare(saved));
-      if (window.localStorage.getItem(TEXT_SIZE_KEY) === "large") setTextSize("large");
+      const savedPreset = window.localStorage.getItem(LAYOUT_PRESET_KEY) as LayoutPreset | null;
+      if (savedPreset && savedPreset in PRESET_SPECS) setLayoutPreset(savedPreset);
+      const savedRightW = Number(window.localStorage.getItem(RIGHT_WIDTH_KEY));
+      if (Number.isFinite(savedRightW) && savedRightW >= 360) setCustomRightWidth(savedRightW);
     } catch {
-      // 读不到偏好时使用默认宽度与字号。
+      // 读不到偏好时使用默认宽度。
+    }
+  }, []);
+
+  useEffect(() => {
+    const el = splitPaneRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const updateWidth = () => {
+      const w = el.getBoundingClientRect().width;
+      if (w > 0) setContainerWidth(w);
+    };
+    updateWidth();
+    const ro = new ResizeObserver(updateWidth);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [loading, detail]);
+
+  const effectiveRightWidth = useMemo(() => {
+    if (customRightWidth !== null) return clampRightWidth(containerWidth, customRightWidth);
+    return computePresetRightWidth(containerWidth, layoutPreset);
+  }, [containerWidth, customRightWidth, layoutPreset]);
+
+  const applyPreset = useCallback((preset: LayoutPreset) => {
+    setLayoutPreset(preset);
+    setCustomRightWidth(null);
+    persistPreference(LAYOUT_PRESET_KEY, preset);
+    try {
+      window.localStorage.removeItem(RIGHT_WIDTH_KEY);
+    } catch {
+      // 忽略存储异常
     }
   }, []);
   const [selectedProblemId, setSelectedProblemId] = useState<string | null>(null);
@@ -227,8 +298,28 @@ export function ReviewWorkbenchPage({ initialJobId }: { initialJobId?: string } 
   } | null>(null);
   const [lastIssueDecision, setLastIssueDecision] = useState<IssueDecisionNotice | null>(null);
   const workflowMutationRef = useRef(false);
+  const worklistInvalidateTimerRef = useRef<number | null>(null);
   const activeJobIdRef = useRef(jobId);
   activeJobIdRef.current = jobId;
+
+  const scheduleInvalidateReviewWorklist = useCallback(() => {
+    if (worklistInvalidateTimerRef.current !== null) {
+      window.clearTimeout(worklistInvalidateTimerRef.current);
+    }
+    worklistInvalidateTimerRef.current = window.setTimeout(() => {
+      worklistInvalidateTimerRef.current = null;
+      invalidateReviewWorklist();
+    }, 350);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (worklistInvalidateTimerRef.current !== null) {
+        window.clearTimeout(worklistInvalidateTimerRef.current);
+        worklistInvalidateTimerRef.current = null;
+      }
+    };
+  }, [jobId]);
   const [noteDialogProblem, setNoteDialogProblem] = useState<Problem | null>(null);
   const [lastSavedAt, setLastSavedAt] = useState<Date | null>(null);
   const [isReanalyzing, setIsReanalyzing] = useState(false);
@@ -242,8 +333,6 @@ export function ReviewWorkbenchPage({ initialJobId }: { initialJobId?: string } 
   const [reviewContext, setReviewContext] = useState<ReviewContextState>({ kind: "loading" });
   /** 正在提交复核写动作（开始/完成/重开）。 */
   const [reviewBusy, setReviewBusy] = useState(false);
-  /** 正在批量确认待处理问题。 */
-  const [bulkConfirmBusy, setBulkConfirmBusy] = useState(false);
   /** 自动开启复核会话的去重键（slotId:jobId），避免重复调用 start。 */
   const autoStartedReviewKeyRef = useRef<string | null>(null);
   /** 服务端拒绝完成时的业务原因（逐条显示，不是一句"HTTP 409"）。 */
@@ -293,6 +382,7 @@ export function ReviewWorkbenchPage({ initialJobId }: { initialJobId?: string } 
     async (
       slotId: string,
       action: "start" | "complete" | "reopen",
+      options?: { deferWorklistInvalidation?: boolean },
     ): Promise<{ ok: boolean; detail: ReviewErrorDetail | null }> => {
       setReviewBusy(true);
       setReviewNotice(null);
@@ -306,7 +396,11 @@ export function ReviewWorkbenchPage({ initialJobId }: { initialJobId?: string } 
           loadSeqRef.current += 1; reviewLoadSeqRef.current += 1; workflowLoadSeqRef.current += 1;
           invalidateReviewReads(jobId);
           setReviewBlockers(null);
-          invalidateReviewWorklist();
+          if (options?.deferWorklistInvalidation) {
+            scheduleInvalidateReviewWorklist();
+          } else {
+            invalidateReviewWorklist();
+          }
           return { ok: true, detail: null };
         }
         let body: unknown = null;
@@ -342,7 +436,7 @@ export function ReviewWorkbenchPage({ initialJobId }: { initialJobId?: string } 
         setReviewBusy(false);
       }
     },
-    [jobId],
+    [jobId, scheduleInvalidateReviewWorklist],
   );
 
   const loadJobDetail = useCallback(
@@ -445,6 +539,10 @@ export function ReviewWorkbenchPage({ initialJobId }: { initialJobId?: string } 
     setSelectedProblemId(null);
     setSelectedEvidenceRefKey(null);
     setLastIssueDecision(null);
+    setUndoToastOpen(false);
+    setCompleteModalOpen(false);
+    setIssuesChildModalOpen(false);
+    pendingAutoCompletePromptRef.current = false;
     setWorkflowIssues({});
     setWorkflowNotes({});
     // 切换任务时重置复核状态：否则上一条材料的 blockers 会挂在新材料的页面上。
@@ -453,7 +551,10 @@ export function ReviewWorkbenchPage({ initialJobId }: { initialJobId?: string } 
     setReviewContext({ kind: "loading" });
     // 来源筛选的跳转请求只属于触发它的那份材料，不能带到下一份材料。
     setIssueSourceRequest(null);
+    initialSelectDoneRef.current = null;
   }, [jobId]);
+
+  const initialSelectDoneRef = useRef<string | null>(null);
 
   const totalPages = extractTotalPageCount(detail);
 
@@ -501,25 +602,58 @@ export function ReviewWorkbenchPage({ initialJobId }: { initialJobId?: string } 
   const reviewDiagnostics = useMemo(() => extractReviewDiagnostics(detail), [detail]);
   const unfinishedChecks = useMemo(() => extractReviewDiagnostics(detail, "unfinished_checks"), [detail]);
   const unfinishedGroups = useMemo(() => extractUnfinishedCheckGroups(detail, unfinishedChecks), [detail, unfinishedChecks]);
-  const unfinishedTabBadge = useMemo(() => {
+  const obligationAuthorityLive = Boolean(obligationBlock?.available);
+  const pendingManualCheckGroups = useMemo(() => {
     const hasMode = unfinishedGroups.some((group) => typeof group.blocksCompletion === "boolean" || Boolean(group.handlingMode));
-    if (!hasMode) return { count: unfinishedChecks.length, tone: "warning" as const };
+    if (!hasMode && !obligationAuthorityLive) return unfinishedGroups;
     const manualGroups = unfinishedGroups.filter((group) => {
       const ids = group.blockingObligationIds?.length ? group.blockingObligationIds : (group.obligationIds ?? group.checkIds);
       const hasLiveObligation = ids.some((id) => Boolean(obligationById[id]));
+      if (obligationAuthorityLive) {
+        return hasLiveObligation;
+      }
       if (hasLiveObligation) return true;
       return group.handlingMode === "manual_required" || group.blocksCompletion === true;
     });
-    const pendingCount = manualGroups.filter((group) => {
+    return manualGroups.filter((group) => {
       const ids = group.blockingObligationIds?.length ? group.blockingObligationIds : (group.obligationIds ?? group.checkIds);
       const records = ids.map((id) => obligationById[id]).filter((item): item is ObligationReviewItemRecord => Boolean(item));
       return records.length === 0 || records.some((record) => {
         const decision = obligationDecisionForScope(record, group.decisionScope).decision;
         return decision !== "verified_ok" && decision !== "verified_issue" && decision !== "not_applicable";
       });
+    });
+  }, [obligationAuthorityLive, obligationById, unfinishedGroups]);
+  const livePendingObligations = useMemo(() => {
+    if (!obligationAuthorityLive) return 0;
+    if (typeof obligationBlock?.pending_total === "number" && Number.isFinite(obligationBlock.pending_total)) {
+      return Math.max(0, obligationBlock.pending_total);
+    }
+    return Object.values(obligationById).filter((record) => {
+      const decision = String(record.decision ?? "").trim();
+      return decision !== "verified_ok" && decision !== "verified_issue" && decision !== "not_applicable";
     }).length;
+  }, [obligationAuthorityLive, obligationBlock?.pending_total, obligationById]);
+  const unfinishedTabBadge = useMemo(() => {
+    const hasMode = unfinishedGroups.some((group) => typeof group.blocksCompletion === "boolean" || Boolean(group.handlingMode));
+    if (!hasMode && !obligationAuthorityLive) {
+      return { count: unfinishedChecks.length, tone: unfinishedChecks.length > 0 ? ("warning" as const) : ("muted" as const) };
+    }
+    const pendingCount = pendingManualCheckGroups.length > 0
+      ? pendingManualCheckGroups.length
+      : livePendingObligations;
     return { count: pendingCount, tone: pendingCount > 0 ? ("warning" as const) : ("muted" as const) };
-  }, [obligationById, unfinishedChecks.length, unfinishedGroups]);
+  }, [livePendingObligations, obligationAuthorityLive, pendingManualCheckGroups.length, unfinishedChecks.length, unfinishedGroups]);
+  const pendingManualCheckDialogItems = useMemo(
+    () =>
+      pendingManualCheckGroups.map((group) => ({
+        id: group.id,
+        title: group.title,
+        page: group.page ?? null,
+        reason: group.plainReason ?? null,
+      })),
+    [pendingManualCheckGroups],
+  );
   const relatedProblems = useMemo(() => {
     const groupRelatedIdsByCheck = new Map<string, Set<string>>();
     for (const group of unfinishedGroups) {
@@ -552,16 +686,18 @@ export function ReviewWorkbenchPage({ initialJobId }: { initialJobId?: string } 
     }));
   }, [unfinishedChecks, unfinishedGroups, reviewProblems]);
 
-  const locateUnfinishedGroup = useCallback((group: UnfinishedCheckGroup) => {
-    const refs = group.evidence.filter((ref) => ref.page === group.page && ref.bbox);
+  const locateUnfinishedGroup = useCallback((group: UnfinishedCheckGroup, target?: UnfinishedCheckRelatedLocation) => {
+    const targetPage = target?.page ?? group.page;
+    const rawRefs = target ? target.evidence : group.evidence;
+    const refs = rawRefs.filter((ref) => ref.page === targetPage && ref.bbox);
     const unique = new Map(refs.map((ref) => [JSON.stringify(ref.bbox), ref]));
     setDiagnosticFocus((prev) => ({
-      title: group.title,
-      page: group.page,
+      title: target?.label ? `${group.title} · ${target.label}` : group.title,
+      page: targetPage,
       refs: Array.from(unique, ([key, ref]) => ({ ...ref, key, tone: "focus" })),
       locateSeq: (prev?.locateSeq ?? 0) + 1,
     }));
-    if (group.page) setCurrentPage(group.page);
+    if (targetPage) setCurrentPage(targetPage);
   }, []);
 
   useEffect(() => {
@@ -712,39 +848,6 @@ export function ReviewWorkbenchPage({ initialJobId }: { initialJobId?: string } 
     };
   }, [activeTab, correctionFocus, highlightedProblem]);
 
-  /** 当前证据的合计/明细在原文上一起标出，主框仍是选中的那一处。 */
-  const pdfRelatedRefs = useMemo<PdfRelatedRef[]>(() => {
-    if (activeTab === "checks") return diagnosticFocus?.refs ?? [];
-    if (activeTab !== "issues" || !selectedProblem) return [];
-    const refsByKey = new Map((selectedProblem.evidenceRefs ?? []).map((ref) => [ref.key, ref]));
-    return buildCalculationGroups(selectedProblem).flatMap((group) => [group.total, ...group.items].map((row, index) => ({
-      key: row.key,
-      page: row.page,
-      bbox: refsByKey.get(row.key)?.bbox,
-      tone: index === 0 ? "total" as const : "item" as const,
-    })));
-  }, [activeTab, diagnosticFocus, selectedProblem]);
-
-  const pdfLocator = useMemo(() => {
-    if (activeTab === "checks" && diagnosticFocus?.page) return { label: diagnosticFocus.title, page: diagnosticFocus.page };
-    if (activeTab !== "issues" || !selectedProblem || !highlightedProblem?.page) return null;
-    const ref = selectedProblem.evidenceRefs?.find((item) => item.key === selectedEvidenceRefKey);
-    // 计算明细里的项用解释区同一个名称，便于左右对照。
-    const calcRow = buildCalculationGroups(selectedProblem)
-      .flatMap((group) => [{ row: group.total, role: "合计" }, ...group.items.map((row) => ({ row, role: "明细" }))])
-      .find((item) => item.row.key === selectedEvidenceRefKey);
-    // 只说证据是什么、哪条规则；问题标题已在右侧，不在这里重复。
-    const source = selectedProblem.source === "ai" ? "大模型" : selectedProblem.source === "rule" ? "本地规则"
-      : selectedProblem.source === "obligation" ? "未能自动核对" : "";
-    const mappedRole = ref ? evidenceRoleLabel(ref.role) : "";
-    const label = calcRow
-      ? `${calcRow.role} · ${calcRow.row.label} · ${calcRow.row.valueText} 万元`
-      : ref && (ref.role === "parent" || ref.role === "child" || ref.valueText || mappedRole !== ref.role || ref.quoteText)
-        ? [mappedRole, ref.valueText ? `${ref.valueText} 万元` : ""].filter(Boolean).join(" · ")
-        : [source, selectedProblem.source === "obligation" ? selectedProblem.check : selectedProblem.ruleId].filter(Boolean).join(" · ");
-    return { label, page: highlightedProblem.page };
-  }, [activeTab, diagnosticFocus, selectedProblem, selectedEvidenceRefKey, highlightedProblem]);
-
   const handleCorrectionFocus = useCallback((focus: CorrectionFocus | null) => {
     setCorrectionFocus(focus);
     if (focus) {
@@ -772,17 +875,19 @@ export function ReviewWorkbenchPage({ initialJobId }: { initialJobId?: string } 
     const ref = problem.evidenceRefs?.find((item) => item.key === refKey);
     setSelectedProblemId(problem.id);
     setSelectedEvidenceRefKey(refKey);
+    setEvidenceFlashSeq((prev) => prev + 1);
     if (ref) setCurrentPage(ref.page);
   }, []);
 
   const mutateWorkflow = useCallback(
-    async (problem: Problem, status: string, note?: string): Promise<boolean> => {
+    async (problem: Problem, status: string, note?: string, reasonCode?: string): Promise<boolean> => {
       if (workflowMutationRef.current || reviewBusy || isReanalyzing || reviewContext.kind !== "available" || reviewContext.review.current_analysis.job_uuid !== jobId || !canDecideObligations(reviewContext.review)) return false;
       workflowMutationRef.current = true;
       setSubmittingIssueId(problem.id);
       setReviewNotice(null);
+      let response: Response;
       try {
-        const response = await fetch("/api/workflow", {
+        response = await fetch("/api/workflow", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -791,52 +896,70 @@ export function ReviewWorkbenchPage({ initialJobId }: { initialJobId?: string } 
             issue_id: problem.id,
             status,
             note: typeof note === "string" ? note : workflowNotes[problem.id] ?? null,
+            ...(reasonCode ? { reason_code: reasonCode } : {}),
           }),
         });
-        if (activeJobIdRef.current !== jobId) return false;
-        if (response.ok) {
-          loadSeqRef.current += 1; reviewLoadSeqRef.current += 1; workflowLoadSeqRef.current += 1;
-          invalidateReviewReads(jobId);
-          setWorkflowIssues((prev) => ({ ...prev, [problem.id]: { issue_id: problem.id, status } }));
-          if (typeof note === "string") {
-            setWorkflowNotes((prev) => ({ ...prev, [problem.id]: note }));
-          }
-          setLastSavedAt(new Date());
-          // 问题状态已持久化后，必须重取服务端完成条件；只更新底部计数
-          // 会留下旧的 pending_findings，让最后一项处理完仍无法完成复核。
-          setReviewBlockers(null);
-          await Promise.all([loadReviewContext(), loadWorkflow()]);
-          return activeJobIdRef.current === jobId;
-        } else {
-          let body: unknown = null;
-          try {
-            body = await response.json();
-          } catch {
-            body = null;
-          }
-          const parsed = parseReviewErrorDetail(body);
-          setReviewNotice(
-            parsed?.message ?? (
-              response.status === 403
-                ? "没有权限处理这条问题。"
-                : response.status === 404
-                  ? "这条问题已不属于当前分析结果，请刷新后核对。"
-                  : `问题处理未能确认保存（HTTP ${response.status}），请刷新后核对。`
-            ),
-          );
-          // 被拒时可能已完成复核或分析已更新，同步实际上下文，避免继续
-          // 显示过期的可操作状态；失败的决定不写入本地“已确认/已忽略”。
-          await loadReviewContext();
-          return false;
-        }
       } catch {
         if (activeJobIdRef.current === jobId) setReviewNotice("问题处理服务暂时不可用，请刷新后核对是否已保存。");
         return false;
       } finally {
         workflowMutationRef.current = false;
-        // 写入期间切换材料时也要释放操作锁；旧请求不会改写新材料的问题状态。
-        setSubmittingIssueId(null);
+        setSubmittingIssueId((prev) => (prev === problem.id ? null : prev));
       }
+      if (activeJobIdRef.current !== jobId) return false;
+      if (response.ok) {
+        loadSeqRef.current += 1; reviewLoadSeqRef.current += 1; workflowLoadSeqRef.current += 1;
+        invalidateReviewReads(jobId);
+        resetReviewWorklistDataCache();
+        let workflowPayload: WorkflowStateResponse | null = null;
+        try {
+          workflowPayload = (await response.json()) as WorkflowStateResponse;
+        } catch {
+          workflowPayload = null;
+        }
+        if (activeJobIdRef.current !== jobId) return false;
+        if (workflowPayload?.issues && typeof workflowPayload.issues === "object") {
+          const next = workflowViewForJob(workflowPayload, jobId);
+          setWorkflowIssues(next.issues);
+          setWorkflowNotes(next.notes);
+          setPriorDecisions(next.priorDecisions);
+        } else {
+          setWorkflowIssues((prev) => ({
+            ...prev,
+            [problem.id]: {
+              issue_id: problem.id,
+              status,
+              ...(reasonCode ? { reason_code: reasonCode } : {}),
+            },
+          }));
+          if (typeof note === "string") {
+            setWorkflowNotes((prev) => ({ ...prev, [problem.id]: note }));
+          }
+          void loadWorkflow();
+        }
+        setLastSavedAt(new Date());
+        setReviewBlockers(null);
+        void loadReviewContext();
+        return activeJobIdRef.current === jobId;
+      }
+      let body: unknown = null;
+      try {
+        body = await response.json();
+      } catch {
+        body = null;
+      }
+      const parsed = parseReviewErrorDetail(body);
+      setReviewNotice(
+        parsed?.message ?? (
+          response.status === 403
+            ? "没有权限处理这条问题。"
+            : response.status === 404
+              ? "这条问题已不属于当前分析结果，请刷新后核对。"
+              : `问题处理未能确认保存（HTTP ${response.status}），请刷新后核对。`
+        ),
+      );
+      void loadReviewContext();
+      return false;
     },
     [jobId, loadReviewContext, loadWorkflow, workflowNotes, reviewContext, reviewBusy, isReanalyzing],
   );
@@ -845,110 +968,185 @@ export function ReviewWorkbenchPage({ initialJobId }: { initialJobId?: string } 
     async (problem: Problem, action: IssueWorkflowAction, ignoreReason?: IgnoreReason): Promise<boolean> => {
       if (analysisRevision) return false;
       if (action !== "note") {
-        // 忽略必须带理由；理由写在 note 开头，离开“已忽略”时去掉，补充意见原样保留。
         if (action === "ignore" && !ignoreReason) return false;
         const status = action === "confirm" ? "confirmed" : action === "ignore" ? "no_issue" : "pending";
         const previousStatus = workflowIssues[problem.id]?.status ?? "pending";
         const previousNote = workflowNotes[problem.id] ?? "";
         const userNote = stripIgnoreReason(previousNote);
         const note = action === "ignore" && ignoreReason ? composeDecisionNote(ignoreReason, userNote) : userNote;
-        const saved = await mutateWorkflow(problem, status, note);
-        if (saved) setLastIssueDecision({ problem, previousStatus, previousNote, status });
+        const saved = await mutateWorkflow(problem, status, note, action === "ignore" ? ignoreReason?.code : undefined);
+        if (saved) {
+          setLastIssueDecision({ problem, previousStatus, previousNote, status });
+          setUndoToastOpen(true);
+        }
         return saved;
       }
-      // action === "note"：打开备注输入框，保存时沿用当前状态（若尚无记录则为 pending），
-      // 只补充/更新 note 字段，不强行把问题状态改成某个终态。
       setNoteDialogProblem(problem);
       return false;
     },
-    [mutateWorkflow, workflowIssues, workflowNotes],
+    [analysisRevision, mutateWorkflow, workflowIssues, workflowNotes],
   );
 
-  const requiredPendingProblemIds = useMemo(
-    () =>
-      problems
-        .filter(
-          (problem) =>
-            isFormalProblem(problem) &&
-            !["confirmed", "no_issue", "in_package"].includes(workflowStatusByIssueId[problem.id] ?? ""),
-        )
-        .map((problem) => problem.id),
-    [problems, workflowStatusByIssueId],
-  );
-
-  const handleConfirmAllPending = useCallback(async () => {
-    if (
-      !jobId ||
-      bulkConfirmBusy ||
-      reviewBusy ||
-      isReanalyzing ||
-      reviewContext.kind !== "available" ||
-      reviewContext.review.current_analysis.job_uuid !== jobId ||
-      !canDecideObligations(reviewContext.review) ||
-      requiredPendingProblemIds.length === 0
-    ) {
-      return;
-    }
-    setBulkConfirmBusy(true);
-    setReviewNotice(null);
-    try {
-      const response = await fetch("/api/workflow", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          action: "batch_update_issues",
+  const handleBatchIgnoreSimilar = useCallback(
+    async ({
+      currentProblem,
+      reasonCode,
+      label,
+      detail: reasonDetail,
+      selectedSimilar,
+    }: {
+      currentProblem: Problem;
+      reasonCode: string;
+      label: string;
+      detail: string;
+      selectedSimilar: SimilarFindingItem[];
+    }): Promise<boolean> => {
+      if (workflowMutationRef.current || analysisRevision || reviewBusy || isReanalyzing || reviewContext.kind !== "available" || !canDecideObligations(reviewContext.review)) {
+        return false;
+      }
+      const userNote = stripIgnoreReason(workflowNotes[currentProblem.id] ?? "");
+      const note = composeDecisionNote({ code: reasonCode, label, detail: reasonDetail }, userNote);
+      const currentRev = workflowIssues[currentProblem.id]?.decision_revision;
+      const batchItems = [
+        {
           job_id: jobId,
-          issue_ids: requiredPendingProblemIds,
-          status: "confirmed",
-        }),
-      });
-      if (activeJobIdRef.current !== jobId) return;
-      if (response.ok) {
+          issue_id: currentProblem.id,
+          ...(typeof currentRev === "number" ? { expected_decision_revision: currentRev } : {}),
+        },
+        ...selectedSimilar.map((item) => ({
+          job_id: item.job_id,
+          issue_id: item.issue_id,
+          ...(item.fingerprint ? { fingerprint: item.fingerprint } : {}),
+          ...(typeof item.decision_revision === "number"
+            ? { expected_decision_revision: item.decision_revision }
+            : {}),
+        })),
+      ];
+      workflowMutationRef.current = true;
+      setSubmittingIssueId(currentProblem.id);
+      setReviewNotice(null);
+      try {
+        const response = await fetch("/api/workflow", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "cross_job_batch_update",
+            items: batchItems,
+            status: "no_issue",
+            reason_code: reasonCode,
+            note,
+          }),
+        });
+        if (!response.ok) {
+          const body = await response.json().catch(() => null);
+          const parsed = parseReviewErrorDetail(body);
+          setReviewNotice(parsed?.message ?? `批量忽略未成功（HTTP ${response.status}）`);
+          return false;
+        }
+        const payload = (await response.json().catch(() => ({}))) as { batch_id?: string; updated_count?: number };
+        if (activeJobIdRef.current !== jobId) return false;
         loadSeqRef.current += 1;
         reviewLoadSeqRef.current += 1;
         workflowLoadSeqRef.current += 1;
         invalidateReviewReads(jobId);
-        setReviewBlockers(null);
+        scheduleInvalidateReviewWorklist();
+        const affectedCurrentIds = [
+          currentProblem.id,
+          ...selectedSimilar.filter((item) => item.job_id === jobId).map((item) => item.issue_id),
+        ];
         setWorkflowIssues((prev) => {
           const next = { ...prev };
-          for (const id of requiredPendingProblemIds) {
-            next[id] = { issue_id: id, status: "confirmed" };
+          for (const id of affectedCurrentIds) {
+            next[id] = {
+              issue_id: id,
+              status: "no_issue",
+              reason_code: reasonCode,
+            };
+          }
+          return next;
+        });
+        setWorkflowNotes((prev) => {
+          const next = { ...prev };
+          for (const id of affectedCurrentIds) {
+            const existingUserNote = id === currentProblem.id ? userNote : stripIgnoreReason(prev[id] ?? "");
+            next[id] = composeDecisionNote({ code: reasonCode, label, detail: reasonDetail }, existingUserNote);
           }
           return next;
         });
         setLastSavedAt(new Date());
-        setLastIssueDecision(null);
-        await Promise.all([loadReviewContext(), loadWorkflow()]);
-      } else {
-        let body: unknown = null;
-        try {
-          body = await response.json();
-        } catch {
-          body = null;
-        }
-        const parsed = parseReviewErrorDetail(body);
-        setReviewNotice(parsed?.message ?? `批量确认未完成（HTTP ${response.status}），请刷新后核对。`);
-        await loadReviewContext();
+        setReviewBlockers(null);
+        setLastIssueDecision({
+          problem: currentProblem,
+          previousStatus: workflowIssues[currentProblem.id]?.status ?? "pending",
+          previousNote: workflowNotes[currentProblem.id] ?? "",
+          status: "no_issue",
+          batchId: payload.batch_id,
+          batchCount: payload.updated_count ?? batchItems.length,
+        });
+        setUndoToastOpen(true);
+        void Promise.all([loadReviewContext(), loadWorkflow()]);
+        return true;
+      } catch {
+        setReviewNotice("批量忽略服务暂时不可用，请稍后重试。");
+        return false;
+      } finally {
+        workflowMutationRef.current = false;
+        setSubmittingIssueId((prev) => (prev === currentProblem.id ? null : prev));
       }
-    } catch {
-      if (activeJobIdRef.current === jobId) {
-        setReviewNotice("批量确认服务暂时不可用，请稍后重试。");
-      }
-    } finally {
-      setBulkConfirmBusy(false);
-    }
-  }, [bulkConfirmBusy, isReanalyzing, jobId, loadReviewContext, loadWorkflow, requiredPendingProblemIds, reviewBusy, reviewContext]);
+    },
+    [analysisRevision, isReanalyzing, jobId, loadReviewContext, loadWorkflow, reviewBusy, reviewContext, workflowIssues, workflowNotes],
+  );
 
   const handleUndoIssueDecision = useCallback(async (): Promise<boolean> => {
     if (!lastIssueDecision) return false;
+    if (lastIssueDecision.batchId) {
+      setSubmittingIssueId(lastIssueDecision.problem.id);
+      setReviewNotice(null);
+      try {
+        const response = await fetch("/api/workflow", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "undo_batch", batch_id: lastIssueDecision.batchId }),
+        });
+        if (!response.ok) {
+          setReviewNotice("批量撤销未能成功，请刷新后核对。");
+          return false;
+        }
+        loadSeqRef.current += 1;
+        reviewLoadSeqRef.current += 1;
+        workflowLoadSeqRef.current += 1;
+        invalidateReviewReads(jobId);
+        invalidateReviewWorklist();
+        setLastIssueDecision(null);
+        setUndoToastOpen(false);
+        await Promise.all([loadReviewContext(), loadWorkflow()]);
+        return true;
+      } catch {
+        setReviewNotice("撤销服务暂时不可用，请稍后重试。");
+        return false;
+      } finally {
+        setSubmittingIssueId(null);
+      }
+    }
     if (workflowIssues[lastIssueDecision.problem.id]?.status !== lastIssueDecision.status) {
-      setReviewNotice("该问题的处理状态已变化，请在全部问题中核对后再修改。");
+      setReviewNotice("该问题的处理状态已变化，请在列表中核对后再修改。");
       return false;
     }
     const saved = await mutateWorkflow(lastIssueDecision.problem, lastIssueDecision.previousStatus, lastIssueDecision.previousNote ?? "");
-    if (saved) setLastIssueDecision(null);
+    if (saved) {
+      pendingAutoCompletePromptRef.current = false;
+      handleSelectProblem(lastIssueDecision.problem.id);
+      setLastIssueDecision(null);
+      setUndoToastOpen(false);
+    }
     return saved;
-  }, [lastIssueDecision, mutateWorkflow, workflowIssues]);
+  }, [handleSelectProblem, jobId, lastIssueDecision, loadReviewContext, loadWorkflow, mutateWorkflow, workflowIssues]);
+
+  useEffect(() => {
+    if (!undoToastOpen) return;
+    const timer = window.setTimeout(() => setUndoToastOpen(false), 8000);
+    return () => window.clearTimeout(timer);
+  }, [undoToastOpen, lastIssueDecision]);
 
   const handleSaveNote = useCallback(
     (note: string) => {
@@ -1004,6 +1202,33 @@ export function ReviewWorkbenchPage({ initialJobId }: { initialJobId?: string } 
     window.open(reportDownloadUrl(jobId, "pdf", displayedAnalysisRevision(detail)), "_blank");
   }, [jobId, detail]);
 
+  const exportRevision = detail ? displayedAnalysisRevision(detail) : undefined;
+  const zipExportUrl = jobId ? reviewedBundleDownloadUrl(jobId, exportRevision) : "";
+  const [isExportingZip, setIsExportingZip] = useState(false);
+  const [completeExportError, setCompleteExportError] = useState<string | null>(null);
+
+  const handleExportZip = useCallback(async () => {
+    if (!jobId || !zipExportUrl || isExportingZip) {
+      return;
+    }
+    setIsExportingZip(true);
+    setCompleteExportError(null);
+    setReviewNotice(null);
+    try {
+      const safeName = (detail?.organization_name || jobId).replace(/[\\/:*?"<>|\s]+/g, "_");
+      const result = await executeZipDownload({
+        url: zipExportUrl,
+        fallbackFilename: `${safeName}.zip`,
+      });
+      if (!result.ok) {
+        setCompleteExportError(result.message);
+        setReviewNotice(result.message);
+      }
+    } finally {
+      setIsExportingZip(false);
+    }
+  }, [detail?.organization_name, isExportingZip, jobId, zipExportUrl]);
+
   /**
    * 完成复核：调服务端门禁，只有服务端说通过才算完成。
    *
@@ -1011,17 +1236,28 @@ export function ReviewWorkbenchPage({ initialJobId }: { initialJobId?: string } 
    * 而不是跳走——用户需要看到这件事**真的被记下来了**（这正是此前那个假完成
    * 缺的东西）。
    */
-  const handleCompleteReview = useCallback(async () => {
-    if (analysisRevision) return;
-    if (reviewContext.kind !== "available") {
-      return;
-    }
-    const result = await submitReviewAction(reviewContext.review.slot_id, "complete");
-    if (result.ok) {
-      setLastIssueDecision(null);
-      await Promise.all([loadJobDetail({ silent: true }), loadWorkflow()]);
-    }
-  }, [loadJobDetail, loadWorkflow, reviewContext, submitReviewAction]);
+  const handleCompleteReview = useCallback(
+    async (options?: { willNavigateNext?: boolean }): Promise<boolean> => {
+      if (analysisRevision) return false;
+      if (reviewContext.kind !== "available") {
+        return false;
+      }
+      const result = await submitReviewAction(reviewContext.review.slot_id, "complete", {
+        deferWorklistInvalidation: options?.willNavigateNext,
+      });
+      if (result.ok) {
+        setLastIssueDecision(null);
+        setUndoToastOpen(false);
+        if (!options?.willNavigateNext) {
+          await loadReviewContext();
+          void loadWorkflow();
+        }
+        return true;
+      }
+      return false;
+    },
+    [analysisRevision, loadReviewContext, loadWorkflow, reviewContext, submitReviewAction],
+  );
 
   const handleStartReview = useCallback(async () => {
     if (analysisRevision) return;
@@ -1054,9 +1290,10 @@ export function ReviewWorkbenchPage({ initialJobId }: { initialJobId?: string } 
     }
     const result = await submitReviewAction(reviewContext.review.slot_id, "reopen");
     if (result.ok) {
-      await Promise.all([loadJobDetail({ silent: true }), loadWorkflow()]);
+      await loadReviewContext();
+      void loadWorkflow();
     }
-  }, [loadJobDetail, loadWorkflow, reviewContext, submitReviewAction]);
+  }, [analysisRevision, loadReviewContext, loadWorkflow, reviewContext, submitReviewAction]);
 
   /**
    * 人工补核一条检查义务（WP3-B）。
@@ -1364,6 +1601,232 @@ export function ReviewWorkbenchPage({ initialJobId }: { initialJobId?: string } 
     [jobId, loadJobDetail, loadReviewContext, textCorrectionDialog],
   );
 
+  // 按 5 档严重度 + 页码排序后的全部必查项与页内编号
+  const numberedRequired = useMemo(() => {
+    const sorted = problems
+      .filter(isFormalProblem)
+      .sort((a, b) => {
+        const rankA = reviewSeverityRank(a.severity, { isManualReviewKind: a.reviewKind === "manual_review" });
+        const rankB = reviewSeverityRank(b.severity, { isManualReviewKind: b.reviewKind === "manual_review" });
+        if (rankA !== rankB) return rankA - rankB;
+        const pageA = typeof a.page === "number" && a.page > 0 ? a.page : 9999;
+        const pageB = typeof b.page === "number" && b.page > 0 ? b.page : 9999;
+        if (pageA !== pageB) return pageA - pageB;
+        return a.id.localeCompare(b.id);
+      });
+    return sorted.map((problem, index) => ({ problem, num: index + 1 }));
+  }, [problems]);
+
+  // 按有效严重度 + 页码排序的大模型复核发现（编号 A1..AM，可确认入账）
+  const numberedAiCandidates = useMemo(() => {
+    const sorted = problems
+      .filter(isAiCandidateProblem)
+      .sort((a, b) => {
+        const sevA = effectiveDisplaySeverity(a);
+        const sevB = effectiveDisplaySeverity(b);
+        const rankA = reviewSeverityRank(sevA, { isManualReviewKind: sevA === "manual_review" });
+        const rankB = reviewSeverityRank(sevB, { isManualReviewKind: sevB === "manual_review" });
+        if (rankA !== rankB) return rankA - rankB;
+        const pageA = typeof a.page === "number" && a.page > 0 ? a.page : 9999;
+        const pageB = typeof b.page === "number" && b.page > 0 ? b.page : 9999;
+        if (pageA !== pageB) return pageA - pageB;
+        return a.id.localeCompare(b.id);
+      });
+    return sorted.map((problem, index) => ({ problem, num: `A${index + 1}` }));
+  }, [problems]);
+
+  const pdfPageMarkers: PdfProblemMarker[] = useMemo(
+    () =>
+      numberedRequired.map(({ problem, num }) => ({
+        problem,
+        num,
+        status: reviewStatusById[problem.id] ?? "pending",
+      })),
+    [numberedRequired, reviewStatusById],
+  );
+
+  /** 当前证据的合计/明细（含支出表当前校验列与根因科目）在原文上一起标出，主框仍是选中的那一处。 */
+  const pdfRelatedRefs = useMemo<PdfRelatedRef[]>(() => {
+    if (activeTab === "checks") return diagnosticFocus?.refs ?? [];
+    if (activeTab !== "issues" || !selectedProblem) return [];
+    const rootLinks = findRelatedRootCauseLinks(
+      selectedProblem,
+      pdfPageMarkers.map(({ problem, num }) => ({ problem, num })),
+    );
+    return buildPdfCalculationHighlights(selectedProblem, rootLinks);
+  }, [activeTab, diagnosticFocus, pdfPageMarkers, selectedProblem]);
+
+  const pdfLocator = useMemo(() => {
+    if (activeTab === "checks" && diagnosticFocus?.page) return { label: diagnosticFocus.title, page: diagnosticFocus.page };
+    if (activeTab !== "issues" || !selectedProblem || !highlightedProblem?.page) return null;
+    const ref = selectedProblem.evidenceRefs?.find((item) => item.key === selectedEvidenceRefKey);
+    // 计算明细里的项用解释区同一个名称，便于左右对照。
+    const calcRow = buildCalculationGroups(selectedProblem)
+      .flatMap((group) => [{ row: group.total, role: "合计" }, ...group.items.map((row) => ({ row, role: "明细" }))])
+      .find((item) => item.row.key === selectedEvidenceRefKey);
+    const guidance = !calcRow && !ref ? buildPdfCheckGuidance(selectedProblem, highlightedProblem.page) : null;
+    const activeNum = pdfPageMarkers.find((m) => m.problem.id === selectedProblem.id)?.num;
+    const mappedRole = ref ? evidenceRoleLabel(ref.role) : "";
+    const label = calcRow
+      ? `${calcRow.role} · ${calcRow.row.label} · ${calcRow.row.valueText} 万元`
+      : ref && (ref.role === "parent" || ref.role === "child" || ref.valueText || mappedRole !== ref.role || ref.quoteText)
+        ? [mappedRole, ref.valueText ? `${ref.valueText} 万元` : ""].filter(Boolean).join(" · ")
+        : guidance
+          ?? [
+            activeNum ? `第 ${activeNum} 条` : "",
+            selectedProblem.title,
+            selectedProblem.source === "obligation" ? selectedProblem.check : selectedProblem.ruleId,
+          ].filter(Boolean).join(" · ");
+    return { label, page: highlightedProblem.page };
+  }, [activeTab, diagnosticFocus, selectedProblem, selectedEvidenceRefKey, highlightedProblem, pdfPageMarkers]);
+
+  const confirmedNumbered = useMemo(
+    () =>
+      [...numberedRequired, ...numberedAiCandidates].filter(({ problem }) => {
+        const st = reviewStatusById[problem.id];
+        return st === "confirmed" || st === "in_package" || st === "verified_issue";
+      }),
+    [numberedAiCandidates, numberedRequired, reviewStatusById],
+  );
+
+  const pendingNumbered = useMemo(
+    () =>
+      numberedRequired.filter(({ problem }) => {
+        const st = reviewStatusById[problem.id];
+        return !["confirmed", "no_issue", "in_package", "verified_ok", "verified_issue", "not_applicable"].includes(st ?? "");
+      }),
+    [numberedRequired, reviewStatusById],
+  );
+
+  // 首次加载或 ?issue= 深链自动选中对应条目（否则首条待判定，或首条问题）并跳到所在页
+  useEffect(() => {
+    if (loading || !jobId || problems.length === 0) return;
+    if (initialSelectDoneRef.current === jobId) return;
+    initialSelectDoneRef.current = jobId;
+    const requested = initialIssueIdParam ? problems.find((p) => p.id === initialIssueIdParam) : null;
+    const target =
+      requested
+      ?? pendingNumbered[0]?.problem
+      ?? numberedRequired[0]?.problem
+      ?? numberedAiCandidates[0]?.problem
+      ?? problems[0]
+      ?? null;
+    if (target) {
+      setSelectedProblemId(target.id);
+      const targetPage = resolveProblemTargetPage(target);
+      if (targetPage !== null) setCurrentPage(targetPage);
+    }
+  }, [initialIssueIdParam, jobId, loading, numberedAiCandidates, numberedRequired, pendingNumbered, problems]);
+
+  const reviewDataForHotkeys = reviewContext.kind === "available" ? reviewContext.review : null;
+  const canEditForHotkeys = Boolean(
+    !analysisRevision
+      && reviewDataForHotkeys?.current_analysis.job_uuid === jobId
+      && canDecideObligations(reviewDataForHotkeys),
+  );
+  const hotkeyNavigationOrder = useMemo(() => {
+    const base = [
+      ...numberedRequired.map((entry) => entry.problem),
+      ...numberedAiCandidates.map((entry) => entry.problem),
+    ];
+    if (selectedProblem && !canReviewProblem(selectedProblem)) {
+      return [...base, selectedProblem];
+    }
+    return base;
+  }, [numberedAiCandidates, numberedRequired, selectedProblem]);
+
+  useReviewHotkeys({
+    enabled: Boolean(jobId && !loading && detail && activeTab === "issues"),
+    modalOpen: Boolean(
+      completeModalOpen
+        || shortcutModalOpen
+        || issuesChildModalOpen
+        || noteDialogProblem
+        || textCorrectionDialog
+        || isReanalyzeDialogOpen
+        || infoPanel
+        || moreMenuOpen,
+    ),
+    onCloseModal: () => {
+      if (shortcutModalOpen) setShortcutModalOpen(false);
+      else if (completeModalOpen) setCompleteModalOpen(false);
+      else if (noteDialogProblem) setNoteDialogProblem(null);
+      else if (textCorrectionDialog && !confirmUnitBusy) setTextCorrectionDialog(null);
+      else if (isReanalyzeDialogOpen && !isReanalyzing) setIsReanalyzeDialogOpen(false);
+      else if (infoPanel) setInfoPanel(false);
+      else if (moreMenuOpen) setMoreMenuOpen(false);
+    },
+    onNextIssue: () => {
+      if (!hotkeyNavigationOrder.length) return;
+      const idx = selectedProblemId ? hotkeyNavigationOrder.findIndex((p) => p.id === selectedProblemId) : -1;
+      const next = hotkeyNavigationOrder[Math.min(hotkeyNavigationOrder.length - 1, idx + 1)];
+      if (next) handleSelectProblem(next.id);
+    },
+    onPrevIssue: () => {
+      if (!hotkeyNavigationOrder.length) return;
+      const idx = selectedProblemId ? hotkeyNavigationOrder.findIndex((p) => p.id === selectedProblemId) : 0;
+      const next = hotkeyNavigationOrder[Math.max(0, idx - 1)];
+      if (next) handleSelectProblem(next.id);
+    },
+    onConfirm: () => {
+      if (!canEditForHotkeys || !selectedProblem || !canReviewProblem(selectedProblem)) return;
+      const st = reviewStatusById[selectedProblem.id];
+      if (["confirmed", "no_issue", "in_package", "verified_ok", "verified_issue", "not_applicable"].includes(st ?? "")) return;
+      setConfirmHotkeyNonce((prev) => prev + 1);
+    },
+    onIgnore: () => {
+      if (!canEditForHotkeys || !selectedProblem || !canReviewProblem(selectedProblem)) return;
+      const st = reviewStatusById[selectedProblem.id];
+      if (["confirmed", "no_issue", "in_package", "verified_ok", "verified_issue", "not_applicable"].includes(st ?? "")) return;
+      setIgnoreHotkeyNonce((prev) => prev + 1);
+    },
+    onNote: () => {
+      if (!canEditForHotkeys || !selectedProblem) return;
+      setNoteDialogProblem(selectedProblem);
+    },
+    onUndo: () => {
+      if (!canEditForHotkeys || !lastIssueDecision) return;
+      void handleUndoIssueDecision();
+    },
+    onNextDocument: sequenceInfo.nextItem?.job_id
+      ? () => router.push(reviewDetailPath(sequenceInfo.nextItem!.job_id!, returnTo) as Route)
+      : undefined,
+    onPrevDocument: sequenceInfo.prevItem?.job_id
+      ? () => router.push(reviewDetailPath(sequenceInfo.prevItem!.job_id!, returnTo) as Route)
+      : undefined,
+    onToggleHelp: () => setShortcutModalOpen((prev) => !prev),
+  });
+
+  const requiredPendingBeforeReturn = statusCounts.pending + statusCounts.needsReview;
+  const reviewDataBeforeReturn = reviewContext.kind === "available" ? reviewContext.review : null;
+  const completeButtonBeforeReturn = resolveCompleteButtonState(reviewDataBeforeReturn, statusCounts.pending);
+  const readyForAutoCompleteModal = Boolean(
+    !loading
+      && detail
+      && isUiTaskFinished(normalizeUiTaskStatus(detail.status))
+      && !analysisRevision
+      && !reviewBusy
+      && submittingIssueId === null
+      && reviewDataBeforeReturn?.current_analysis.job_uuid === jobId
+      && !completeButtonBeforeReturn.completed
+      && reviewDataBeforeReturn?.completion_gate?.can_complete === true
+      && requiredPendingBeforeReturn === 0
+      && !issuesChildModalOpen
+      && activeTab === "issues",
+  );
+
+  useEffect(() => {
+    if (!pendingAutoCompletePromptRef.current) return;
+    if (requiredPendingBeforeReturn > 0 || completeButtonBeforeReturn.completed) {
+      pendingAutoCompletePromptRef.current = false;
+      return;
+    }
+    if (readyForAutoCompleteModal) {
+      pendingAutoCompletePromptRef.current = false;
+      setCompleteModalOpen(true);
+    }
+  }, [completeButtonBeforeReturn.completed, readyForAutoCompleteModal, requiredPendingBeforeReturn]);
+
   if (!jobId) {
     return (
       <div className="flex h-full flex-col items-center justify-center p-8 text-center" data-testid="gbc-review-no-job">
@@ -1441,6 +1904,9 @@ export function ReviewWorkbenchPage({ initialJobId }: { initialJobId?: string } 
    * 复核门禁仅针对“系统检出的正式问题”；未能自动核对条目已移入参考区。
    */
   const pendingObligations = currentReviewJob ? pendingObligationCount(reviewData) : null;
+  const pendingManualCheckCount = pendingManualCheckGroups.length > 0
+    ? pendingManualCheckGroups.length
+    : Math.max(0, pendingObligations ?? 0);
   const requiredTotal = countFormalProblems(problems);
   const progressCounts: ReviewProgressCounts = {
     requiredTotal,
@@ -1457,7 +1923,7 @@ export function ReviewWorkbenchPage({ initialJobId }: { initialJobId?: string } 
       ? Boolean(processingSummary.check_complete) : null,
   };
   const requiredPending = statusCounts.pending + statusCounts.needsReview;
-  const referenceCount = reviewProblems.length - requiredTotal;
+  const referenceCount = reviewProblems.filter((problem) => !canReviewProblem(problem)).length;
   const blockerLines = describeBlockers(reviewBlockers?.blockers ?? []);
   /**
    * 服务端算出的门禁阻塞：每一条原因都必须常驻可见，而不是等用户点了按钮才出现
@@ -1470,6 +1936,12 @@ export function ReviewWorkbenchPage({ initialJobId }: { initialJobId?: string } 
    */
   const gateBlockers = reviewData?.completion_gate?.blockers ?? [];
   const gateBlockerLines = describeBlockers(gateBlockers);
+  const nonObligationGateBlockerLines = describeBlockers(
+    gateBlockers.filter((item) => String(item?.code ?? "") !== "blocking_obligations"),
+  );
+  const hasBlockingObligationGate = gateBlockers.some(
+    (item) => String(item?.code ?? "") === "blocking_obligations",
+  );
   const extraGateBlockerLines = describeBlockers(gateBlockers.filter((item) => !COUNTED_BLOCKER_CODES.has(String(item?.code ?? ""))));
   const canComplete = completeButton.completed || reviewData?.completion_gate?.can_complete === true;
   const visibleBlockerLines = showAllBlockers ? blockerLines : blockerLines.slice(0, COLLAPSED_BLOCKER_COUNT);
@@ -1492,7 +1964,6 @@ export function ReviewWorkbenchPage({ initialJobId }: { initialJobId?: string } 
     setActiveTab(tab);
     setInfoPanel(false);
     setMoreMenuOpen(false);
-    if (tab !== "issues") setFocusMode(false);
   };
   const openChecks = (groupId: string | null = null) => {
     setInitialGroupId(groupId);
@@ -1500,78 +1971,480 @@ export function ReviewWorkbenchPage({ initialJobId }: { initialJobId?: string } 
     openTab("checks");
   };
   const openIssueQueue = (queue: ReviewQueue, source?: SourceView) => {
-    setIssueQueue(queue);
-    if (source) {
-      setIssueSourceRequest((previous) => ({ value: source, nonce: (previous?.nonce ?? 0) + 1 }));
-    }
+    setIssueSourceRequest((previous) => ({
+      value: source ?? "all",
+      queue,
+      nonce: (previous?.nonce ?? 0) + 1,
+    }));
     openTab("issues");
   };
-  const focusActive = focusMode && activeTab === "issues";
-  const effectiveDocumentShare = focusActive ? Math.min(FOCUS_DOCUMENT_SHARE, documentShare) : documentShare;
-  const tabClass = (active: boolean) => `inline-flex items-center gap-1 border-b-2 px-2.5 py-2 text-xs font-medium transition-colors ${
-    active ? "border-primary-600 text-primary-700" : "border-transparent text-slate-500 hover:text-slate-700"
-  }`;
-  const countBadge = (count: number, tone: "warning" | "muted") => (
-    <span className={`rounded px-1.5 text-[11px] font-medium tabular-nums ${tone === "warning" ? "bg-warning-50 text-warning-700" : "bg-surface-100 text-slate-500"}`}>{count}</span>
-  );
+  // 文种标签必须跟随材料主体层级：单位材料显示“单位决算/单位预算”，
+  // 不能因为后端 doc_type 统一叫 dept_final/dept_budget 就一律写成“部门”。
+  const reportKindLabel =
+    detail.report_kind === "budget" || detail.report_kind === "final"
+      ? resolveReportLabel(detail.report_kind, inferReportSubjectType(detail))
+      : null;
+  const orgTitle = detail.organization_name?.trim()
+    ? [
+        detail.organization_name.trim(),
+        detail.fiscal_year ? `${detail.fiscal_year}年` : null,
+        reportKindLabel,
+      ]
+        .filter(Boolean)
+        .join(" · ")
+    : filename;
+  const decidedRequiredCount = statusCounts.confirmed + statusCounts.ignored + statusCounts.inPackage;
+  const progressPct = requiredTotal > 0 ? Math.min(100, Math.round((decidedRequiredCount / requiredTotal) * 100)) : 100;
+  const documentSharePct = Math.round(((containerWidth - effectiveRightWidth - 6) / Math.max(1, containerWidth)) * 100);
+  const canClickCompleteModal =
+    !analysisRevision
+    && !reviewBusy
+    && submittingIssueId === null
+    && currentReviewJob
+    && reviewContext.kind === "available";
+  const nextMaterial = sequenceInfo.nextItem;
+  const undoLabel = lastIssueDecision
+    ? lastIssueDecision.batchId
+      ? `已将 ${lastIssueDecision.batchCount ?? 1} 条同类问题判为误报`
+      : lastIssueDecision.status === "confirmed"
+        ? `已确认：${lastIssueDecision.problem.title}`
+        : lastIssueDecision.status === "no_issue"
+          ? `已忽略：${lastIssueDecision.problem.title}`
+          : `已恢复待判定：${lastIssueDecision.problem.title}`
+    : "";
 
   return (
-    <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden" data-testid="gbc-review-workbench-page">
+    <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-white" data-testid="gbc-review-workbench-page">
+      {/* 1. 单行全宽顶栏（48px，对齐 Plan A Demo .wb-top） */}
+      <header className="flex h-12 shrink-0 items-center gap-2 border-b border-border bg-white px-3">
+        {embeddedTopbar ? (
+          <button
+            type="button"
+            onClick={embeddedTopbar.onToggleSidebar}
+            aria-label={embeddedTopbar.sidebarCollapsed ? "展开导航" : "收起导航"}
+            aria-expanded={!embeddedTopbar.sidebarCollapsed}
+            data-testid="gbc-workspace-sidebar-toggle"
+            className="shrink-0 rounded-md p-1.5 text-slate-500 hover:bg-surface-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400"
+          >
+            {embeddedTopbar.sidebarCollapsed ? <PanelLeftOpen className="h-4 w-4" /> : <PanelLeftClose className="h-4 w-4" />}
+          </button>
+        ) : null}
+
+        <button
+          type="button"
+          onClick={() => router.push(returnTo as Route)}
+          data-testid="gbc-review-back-button"
+          className="inline-flex shrink-0 items-center gap-1 rounded-md border border-border bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-surface-100"
+        >
+          <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+          清单
+        </button>
+
+        <span
+          className="min-w-0 truncate text-sm font-semibold text-slate-900"
+          title={filename}
+          data-testid="gbc-review-filename"
+        >
+          {orgTitle}
+        </span>
+
+        <ReviewDetailNavigation
+          jobId={jobId}
+          returnTo={returnTo}
+          onSequenceResolved={setSequenceInfo}
+        />
+
+        {reviewBadge ? (
+          <span className="shrink-0" data-testid="gbc-review-lifecycle-badge">
+            <Badge tone={reviewBadge.tone}>{reviewBadge.label}</Badge>
+          </span>
+        ) : (
+          <span className="shrink-0">
+            <Badge tone={headerBadge.tone}>{headerBadge.label}</Badge>
+          </span>
+        )}
+
+        <div className="ml-auto flex shrink-0 items-center gap-2">
+          {/* 进度条按钮：点击可打开「检查与复核状态」 */}
+          <button
+            type="button"
+            onClick={() => {
+              setInfoPanelSection(null);
+              setInfoPanel((value) => !value);
+            }}
+            aria-expanded={infoPanel}
+            data-testid="gbc-review-state-progress"
+            className="hidden items-center gap-2 rounded-md px-2 py-1 text-xs text-slate-600 hover:bg-surface-100 sm:inline-flex"
+            title="点击查看检查与复核详情"
+          >
+            <span className="whitespace-nowrap tabular-nums font-medium">
+              已判定 {decidedRequiredCount} / {requiredTotal}
+            </span>
+            <span className="h-2 w-24 overflow-hidden rounded bg-surface-100">
+              <i className="block h-full bg-primary-500 transition-all duration-300" style={{ width: `${progressPct}%` }} />
+            </span>
+          </button>
+
+          {showStartReview ? (
+            <Button
+              size="sm"
+              variant="primary"
+              onClick={() => void handleStartReview()}
+              disabled={reviewBusy || Boolean(analysisRevision)}
+              data-testid="gbc-review-start"
+            >
+              {reviewBusy ? "提交中…" : analysisRevision ? "历史版本只读" : startLabel}
+            </Button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                if (completeButton.completed) {
+                  void handleReopenReview();
+                } else {
+                  setCompleteModalOpen(true);
+                }
+              }}
+              disabled={!canClickCompleteModal}
+              data-testid="gbc-review-complete"
+              title={
+                reviewContext.kind !== "available"
+                  ? REVIEW_CONTEXT_UNAVAILABLE_MESSAGE
+                  : completeButton.hint || (gateBlockerLines.length > 0 ? gateBlockerLines.join("；") : undefined)
+              }
+              className={`inline-flex items-center gap-1 whitespace-nowrap rounded-md border px-3 py-1.5 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                completeButton.completed
+                  ? "border-border bg-white text-slate-700 hover:bg-surface-100"
+                  : canComplete
+                    ? "gbc-complete-ready border-primary-600 bg-primary-600 text-white hover:bg-primary-700"
+                    : "border-border bg-white text-slate-700 hover:bg-surface-100"
+              }`}
+            >
+              {formatCompleteButtonLabel({
+                reviewBusy,
+                completed: completeButton.completed,
+                requiredPending,
+                manualCheckPending: pendingManualCheckCount,
+              })}
+            </button>
+          )}
+
+          {/* 原文优先 | 均衡 | 详情优先 预设切换 */}
+          <div className="hidden items-center gap-0.5 rounded-md bg-surface-100 p-0.5 text-xs md:inline-flex" role="group" aria-label="双栏宽度预设">
+            {(["pdf", "balanced", "detail"] as LayoutPreset[]).map((presetKey) => {
+              const isSelected = customRightWidth === null && layoutPreset === presetKey;
+              return (
+                <button
+                  key={presetKey}
+                  type="button"
+                  onClick={() => applyPreset(presetKey)}
+                  aria-pressed={isSelected}
+                  data-testid={presetKey === "detail" ? "gbc-review-focus-toggle" : `gbc-review-preset-${presetKey}`}
+                  className={`rounded px-2 py-1 text-xs transition-colors ${
+                    isSelected ? "bg-white font-semibold text-primary-700 shadow-sm" : "text-slate-600 hover:text-slate-900"
+                  }`}
+                >
+                  {PRESET_SPECS[presetKey].label}
+                </button>
+              );
+            })}
+            {customRightWidth !== null ? (
+              <span
+                data-testid="gbc-review-preset-custom"
+                className="rounded bg-white px-2 py-1 text-xs font-semibold text-primary-700 shadow-sm"
+              >
+                自定义
+              </span>
+            ) : null}
+          </div>
+
+          {/* 更多菜单 */}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setMoreMenuOpen((value) => !value)}
+              aria-expanded={moreMenuOpen}
+              aria-haspopup="menu"
+              data-testid="gbc-review-tab-more"
+              className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                activeMoreTab !== null
+                  ? "border-primary-300 bg-primary-50 text-primary-700"
+                  : "border-border bg-white text-slate-700 hover:bg-surface-100"
+              }`}
+            >
+              更多{activeMoreTab ? ` · ${activeMoreTab.label}` : ""}
+              <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+            {moreMenuOpen ? (
+              <>
+                <button type="button" aria-label="关闭菜单" className="fixed inset-0 z-40 cursor-default" onClick={() => setMoreMenuOpen(false)} />
+                <div role="menu" className="absolute right-0 top-full z-50 mt-1 w-56 rounded-md border border-border bg-white py-1 shadow-float">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="gbc-review-menu-status"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      setInfoPanelSection(null);
+                      setInfoPanel(true);
+                    }}
+                    className="block w-full px-3 py-2 text-left text-xs text-slate-700 hover:bg-surface-100"
+                  >
+                    检查与复核状态
+                  </button>
+                  {MORE_TABS.map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      role="menuitem"
+                      onClick={() => openTab(tab.id)}
+                      data-testid={`gbc-review-tab-${tab.id}`}
+                      aria-current={activeTab === tab.id ? "true" : undefined}
+                      className={`block w-full px-3 py-2 text-left text-xs hover:bg-surface-100 ${
+                        activeTab === tab.id ? "font-semibold text-primary-700" : "text-slate-700"
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                  {unfinishedChecks.length > 0 || pendingManualCheckCount > 0 || activeTab === "checks" ? (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => openChecks(pendingManualCheckGroups[0]?.id ?? null)}
+                      data-testid="gbc-review-tab-checks"
+                      className={`block w-full px-3 py-2 text-left text-xs hover:bg-surface-100 ${
+                        activeTab === "checks"
+                          ? "font-semibold text-primary-700"
+                          : pendingManualCheckCount > 0
+                            ? "font-semibold text-warning-800"
+                            : "text-slate-700"
+                      }`}
+                    >
+                      核对未完成（{unfinishedTabBadge.count}）
+                    </button>
+                  ) : null}
+                  <div className="mt-1 border-t border-border pt-1">
+                    {completeButton.completed ? (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={isExportingZip}
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          void handleExportZip();
+                        }}
+                        data-testid="gbc-review-export-zip"
+                        className="block w-full px-3 py-2 text-left text-xs font-medium text-primary-800 hover:bg-primary-50 disabled:cursor-not-allowed disabled:opacity-60"
+                      >
+                        {isExportingZip ? "正在打包导出…" : REVIEWED_BUNDLE_COPY.bundleMenuLabel}
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        handleExport();
+                      }}
+                      data-testid="gbc-review-export"
+                      className="block w-full px-3 py-2 text-left text-xs text-slate-700 hover:bg-surface-100"
+                    >
+                      {completeButton.completed ? "导出系统留档报告" : "导出报告"}
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        setIsReanalyzeDialogOpen(true);
+                      }}
+                      disabled={isReanalyzing || submittingIssueId !== null || Boolean(analysisRevision)}
+                      data-testid="gbc-review-reanalyze"
+                      className="block w-full px-3 py-2 text-left text-xs text-slate-700 hover:bg-surface-100 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {isReanalyzing ? "重新分析中…" : analysisRevision ? "重新分析（历史版本只读）" : "重新分析"}
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        setShortcutModalOpen(true);
+                      }}
+                      data-testid="gbc-review-shortcuts-btn"
+                      className="block w-full px-3 py-2 text-left text-xs text-slate-700 hover:bg-surface-100"
+                    >
+                      快捷键说明（?）
+                    </button>
+                  </div>
+                  <div className="mt-1 border-t border-border px-3 pb-1 pt-2 text-[11px] text-slate-400" data-testid="gbc-review-header-meta">
+                    <span className="mb-1 block" data-testid="gbc-review-analysis-status">分析状态：{headerBadge.label}</span>
+                    {reportId ? `报告 ${reportId} · ` : ""}
+                    {totalPages !== null ? `${totalPages} 页` : "页数未知"}
+                    <Link href={"/reports" as Route} className="mt-1 block text-primary-700 hover:underline" data-testid="gbc-review-department-reports">
+                      按部门 / 年度查看报告
+                    </Link>
+                  </div>
+                </div>
+              </>
+            ) : null}
+          </div>
+        </div>
+      </header>
+
+      {/* 仅在异常或重要生命周期提示时出现的单行提示条 */}
+      {analysisRevision ? (
+        <div className="shrink-0 border-b border-info-200 bg-info-50 px-3 py-1.5 text-xs text-info-700" data-testid="gbc-review-history-banner">
+          当前查看历史分析版本 <code className="font-mono">{analysisRevision}</code>：仅供回看当时的报告与核对记录；复核表态与完成操作已停用。
+        </div>
+      ) : null}
+      {reviewNotice ? (
+        <div
+          role="alert"
+          className="flex shrink-0 items-center justify-between gap-2 border-b border-danger-200 bg-danger-50 px-3 py-1.5 text-xs text-danger-700"
+          data-testid="gbc-review-action-notice"
+        >
+          <span>{reviewNotice}</span>
+          <button
+            type="button"
+            onClick={() => setReviewNotice(null)}
+            aria-label="关闭提示"
+            data-testid="gbc-review-action-notice-close"
+            className="shrink-0 rounded px-1.5 py-0.5 text-danger-700 hover:bg-danger-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-danger-400"
+          >
+            ×
+          </button>
+        </div>
+      ) : null}
+      {completedSummary || reviewContext.kind === "unavailable" || extraGateBlockerLines.length > 0 || blockerLines.length > 0 || showInvalidatedNotice ? (
+        <div
+          className={`flex shrink-0 flex-wrap items-baseline gap-x-4 gap-y-0.5 border-b px-3 py-1.5 text-xs ${
+            blockerLines.length > 0 || extraGateBlockerLines.length > 0 || showInvalidatedNotice
+              ? "border-warning-200 bg-warning-50"
+              : "border-border bg-surface-50"
+          }`}
+          data-testid="gbc-review-status-strip"
+        >
+          {completedSummary ? <span className="text-success-700" data-testid="gbc-review-completed-summary">已完成复核：{completedSummary}</span> : null}
+          {completeButton.completed && completedSummary ? (
+            <span className="ml-auto flex flex-wrap items-center gap-2" data-testid="gbc-workbench-export-actions">
+              <button
+                type="button"
+                disabled={isExportingZip}
+                onClick={() => void handleExportZip()}
+                title={REVIEWED_BUNDLE_COPY.bundleContentsHint}
+                data-testid="gbc-workbench-export-zip"
+                className="inline-flex items-center rounded border border-primary-300 bg-white px-2 py-0.5 text-[11px] font-medium text-primary-800 hover:bg-primary-50 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {isExportingZip ? "正在打包导出…" : REVIEWED_BUNDLE_COPY.bundleButtonLabel}
+              </button>
+            </span>
+          ) : null}
+          {showInvalidatedNotice && invalidated ? (
+            <span className="font-medium text-warning-800" data-testid="gbc-review-status-strip-invalidated">
+              {invalidationReasonLabel(invalidated.invalidated_reason) || "复核依据已变化，需要重新复核"}
+            </span>
+          ) : null}
+          {reviewContext.kind === "unavailable" ? (
+            <span className="text-warning-700" data-testid="gbc-review-context-unavailable">{reviewContext.message}</span>
+          ) : null}
+          {extraGateBlockerLines.length > 0 ? (
+            <span className="text-warning-800" data-testid="gbc-review-gate-blockers-extra">
+              <span className="font-medium">完成前还需：</span>{extraGateBlockerLines.join("；")}
+            </span>
+          ) : null}
+          {visibleBlockerLines.length > 0 ? (
+            <span className="text-danger-700" data-testid="gbc-review-complete-blockers">
+              <span className="font-medium">当前无法完成复核：</span>
+              {visibleBlockerLines.map((line, index) => (
+                <Fragment key={line}>
+                  {index > 0 ? "；" : null}
+                  <span data-testid="gbc-review-complete-blocker-item">{line}</span>
+                </Fragment>
+              ))}
+            </span>
+          ) : null}
+          {blockerLines.length > COLLAPSED_BLOCKER_COUNT ? (
+            <button
+              type="button"
+              onClick={() => setShowAllBlockers((value) => !value)}
+              aria-expanded={showAllBlockers}
+              data-testid="gbc-review-toggle-blockers"
+              className="text-primary-700 hover:underline"
+            >
+              {showAllBlockers ? "收起" : `另有 ${hiddenBlockerCount} 项，展开`}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* 2. 主体两栏工作区（左 PDF 原文 | 6px 可拖分隔线 | 右手风琴清单） */}
       <div
         ref={splitPaneRef}
         className="grid min-h-0 min-w-0 flex-1 overflow-hidden"
-        style={{ gridTemplateColumns: `minmax(0, ${effectiveDocumentShare}fr) 8px minmax(0, ${100 - effectiveDocumentShare}fr)` }}
+        style={{ gridTemplateColumns: `minmax(0, 1fr) 6px ${effectiveRightWidth}px` }}
         data-testid="gbc-review-split-pane"
-        data-focus-mode={focusActive ? "true" : "false"}
+        data-focus-mode={layoutPreset === "detail" ? "true" : "false"}
       >
-        <div className="flex min-h-0 min-w-0 overflow-hidden bg-white" data-testid="gbc-review-document-pane">
+        <div className="flex min-h-0 min-w-0 overflow-hidden bg-surface-200" data-testid="gbc-review-document-pane">
           {showThumbnails ? (
-            <div className="w-40 shrink-0 overflow-hidden border-r border-border">
+            <div className="w-40 shrink-0 overflow-hidden border-r border-border bg-white">
               <ThumbnailRail jobId={jobId} totalPages={totalPages} currentPage={currentPage} onSelectPage={setCurrentPage} />
             </div>
           ) : null}
           <div className="min-h-0 min-w-0 flex-1">
-          <PdfViewerPane
-            jobId={jobId}
-            totalPages={totalPages}
-            currentPage={currentPage}
-            onPageChange={(page) => setCurrentPage(Math.max(1, page))}
-            highlightedProblem={pdfHighlight}
-            relatedRefs={pdfRelatedRefs}
-            locator={pdfLocator}
-            focusSeq={activeTab === "checks" ? diagnosticFocus?.locateSeq : undefined}
-            regionPick={regionRequest ? { active: true, label: regionRequest.label } : null}
-            onRegionPicked={(region) => {
-              setPickedRegion(region);
-              setRegionRequest(null);
-              setCurrentPage(region.physical_page);
-            }}
-            onRegionPickCancel={() => setRegionRequest(null)}
-            leadingControls={
-              <button
-                type="button"
-                onClick={() => setShowThumbnails((value) => !value)}
-                aria-expanded={showThumbnails}
-                aria-label={showThumbnails ? "收起缩略图" : "展开缩略图"}
-                data-testid="gbc-review-toggle-thumbnails"
-                className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-slate-600 hover:bg-surface-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400"
-              >
-                <PanelsTopLeft className="h-4 w-4" aria-hidden="true" />缩略图
-              </button>
-            }
-          />
+            <PdfViewerPane
+              jobId={jobId}
+              totalPages={totalPages}
+              currentPage={currentPage}
+              onPageChange={(page) => setCurrentPage(Math.max(1, page))}
+              highlightedProblem={pdfHighlight}
+              relatedRefs={pdfRelatedRefs}
+              locator={pdfLocator}
+              focusSeq={activeTab === "checks" ? diagnosticFocus?.locateSeq : undefined}
+              pageMarkers={activeTab === "issues" ? pdfPageMarkers : []}
+              onSelectProblem={(pid) => {
+                setActiveTab("issues");
+                handleSelectProblem(pid);
+              }}
+              activeEvidenceRefKey={selectedEvidenceRefKey}
+              evidenceFlashSeq={evidenceFlashSeq}
+              regionPick={regionRequest ? { active: true, label: regionRequest.label } : null}
+              onRegionPicked={(region) => {
+                setPickedRegion(region);
+                setRegionRequest(null);
+                setCurrentPage(region.physical_page);
+              }}
+              onRegionPickCancel={() => setRegionRequest(null)}
+              leadingControls={
+                <button
+                  type="button"
+                  onClick={() => setShowThumbnails((value) => !value)}
+                  aria-expanded={showThumbnails}
+                  aria-label={showThumbnails ? "收起缩略图" : "展开缩略图"}
+                  data-testid="gbc-review-toggle-thumbnails"
+                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-slate-600 hover:bg-surface-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400"
+                >
+                  <PanelsTopLeft className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span className="hidden sm:inline">缩略图</span>
+                </button>
+              }
+            />
           </div>
         </div>
+
         <div
           role="separator"
           tabIndex={0}
-          aria-label="调整原文与解释区宽度"
+          aria-label="调整原文与问题栏宽度（双击恢复均衡）"
           aria-orientation="vertical"
           aria-valuemin={35}
           aria-valuemax={65}
-          aria-valuenow={effectiveDocumentShare}
+          aria-valuenow={documentSharePct}
           data-testid="gbc-review-resize-handle"
-          className="flex touch-none cursor-col-resize items-center justify-center border-x border-border bg-surface-100 hover:bg-primary-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary-400"
+          className="flex touch-none cursor-col-resize items-center justify-center bg-surface-100 transition-colors hover:bg-primary-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary-400"
+          onDoubleClick={() => applyPreset("balanced")}
           onPointerDown={(event) => {
             event.currentTarget.setPointerCapture(event.pointerId);
             event.preventDefault();
@@ -1580,230 +2453,119 @@ export function ReviewWorkbenchPage({ initialJobId }: { initialJobId?: string } 
             if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
             const bounds = splitPaneRef.current?.getBoundingClientRect();
             if (!bounds || bounds.width <= 0) return;
-            // 手动拖动即退出放大解释，以拖到的宽度为准。
-            setFocusMode(false);
-            setDocumentShare(clampDocumentShare(((event.clientX - bounds.left) / bounds.width) * 100));
+            const nextRight = clampRightWidth(bounds.width, bounds.right - event.clientX);
+            setCustomRightWidth(nextRight);
           }}
           onPointerUp={(event) => {
             if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
             event.currentTarget.releasePointerCapture(event.pointerId);
-            persistDocumentShare(documentShare);
+            if (customRightWidth !== null) {
+              persistPreference(RIGHT_WIDTH_KEY, String(customRightWidth));
+            }
           }}
           onKeyDown={(event) => {
             if (event.key !== "ArrowLeft" && event.key !== "ArrowRight" && event.key !== "Home") return;
             event.preventDefault();
-            const next = event.key === "Home" ? DEFAULT_DOCUMENT_SHARE : clampDocumentShare(effectiveDocumentShare + (event.key === "ArrowLeft" ? -2 : 2));
-            setFocusMode(false);
-            setDocumentShare(next);
-            persistDocumentShare(next);
-          }}
-        ><span className="h-8 w-0.5 rounded bg-slate-300" /></div>
-        <div className="flex min-h-0 min-w-0 flex-col overflow-hidden bg-white" data-testid="gbc-review-problems-pane">
-          <EmbeddedWorkspaceTopbar
-            leading={
-              // 窄栏时裁掉放不下的部分，不压到右侧的全局按钮上。
-              <div className="flex min-w-0 items-center gap-1.5 overflow-hidden">
-                <button
-                  type="button"
-                  onClick={() => router.push(returnTo as Route)}
-                  aria-label={returnTo.startsWith("/review") ? "返回复核清单" : "返回来源列表"}
-                  title={returnTo.startsWith("/review") ? "返回复核清单" : "返回来源列表"}
-                  data-testid="gbc-review-back-button"
-                  className="shrink-0 rounded-md p-1 text-slate-500 transition-colors hover:bg-surface-100 hover:text-slate-800"
-                >
-                  <ArrowLeft className="h-4 w-4" aria-hidden="true" />
-                </button>
-                <span className="min-w-0 truncate text-sm font-semibold text-slate-900" title={filename} data-testid="gbc-review-filename">
-                  {filename}
-                </span>
-              </div>
+            if (event.key === "Home") {
+              applyPreset("balanced");
+              return;
             }
-          />
-          <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-border bg-surface-50 px-3 py-1.5" data-testid="gbc-review-status-row">
-            {/* 只放一枚状态，与它对应的操作按钮同排；复核页先看复核状态，分析状态在「更多」里。
-                顶栏窄时会被全局按钮挤掉，所以不放在顶栏。 */}
-            {reviewBadge ? (
-              <span className="shrink-0" data-testid="gbc-review-lifecycle-badge">
-                <Badge tone={reviewBadge.tone}>{reviewBadge.label}</Badge>
-              </span>
-            ) : (
-              <span className="shrink-0"><Badge tone={headerBadge.tone}>{headerBadge.label}</Badge></span>
-            )}
-            <ReviewStatusChips
-              aiScope={aiScope}
-              aiFindingCount={sourceFindings?.aiFindingCount}
-              canComplete={canComplete}
-              open={infoPanel}
-              onOpen={(section) => { setInfoPanelSection(section); setInfoPanel((value) => !value); }}
-            />
-            <div className="ml-auto flex flex-wrap items-center gap-2">
-              <ReviewDetailNavigation jobId={jobId} returnTo={returnTo} />
-              {/* 未开始/已失效时只给「开始复核」一个动作；完成按钮在复核进行中才出现。 */}
-              {showStartReview ? <Button size="sm" variant="primary" onClick={() => void handleStartReview()} disabled={reviewBusy || Boolean(analysisRevision)} data-testid="gbc-review-start">{reviewBusy ? "提交中…" : analysisRevision ? "历史版本只读" : startLabel}</Button> : (
-              <span title={reviewContext.kind !== "available" ? REVIEW_CONTEXT_UNAVAILABLE_MESSAGE : completeButton.hint || (gateBlockerLines.length > 0 ? gateBlockerLines.join("；") : undefined)}>
-              <Button
-                size="sm"
-                variant="primary"
-                onClick={() =>
-                  void (completeButton.completed ? handleReopenReview() : handleCompleteReview())
-                }
-                disabled={
-                  Boolean(analysisRevision) ||
-                  reviewBusy || submittingIssueId !== null ||
-                  !currentReviewJob ||
-                  reviewContext.kind !== "available" ||
-                  (!completeButton.completed && !completeButton.enabled)
-                }
-                data-testid="gbc-review-complete"
-                title={
-                  reviewContext.kind !== "available"
-                    ? REVIEW_CONTEXT_UNAVAILABLE_MESSAGE
-                    : completeButton.hint || (gateBlockerLines.length > 0 ? gateBlockerLines.join("；") : undefined)
-                }
+            const next = clampRightWidth(containerWidth, effectiveRightWidth + (event.key === "ArrowLeft" ? 24 : -24));
+            setCustomRightWidth(next);
+            persistPreference(RIGHT_WIDTH_KEY, String(next));
+          }}
+        >
+          <span className="h-8 w-0.5 rounded bg-slate-300" />
+        </div>
+
+        <div className="relative flex min-h-0 min-w-0 flex-col overflow-hidden border-l border-border bg-surface-50" data-testid="gbc-review-problems-pane">
+          {(activeTab === "issues" || activeTab === "checks") && (pendingManualCheckCount > 0 || activeTab === "checks") ? (
+            <div
+              className="flex min-h-[41px] shrink-0 items-center gap-1 border-b border-border bg-white px-3 py-1.5 text-xs"
+              role="tablist"
+              aria-label="复核工作视图"
+              data-testid="gbc-review-right-tabs"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === "issues"}
+                onClick={() => openTab("issues")}
+                data-testid="gbc-review-tab-issues"
+                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 transition-colors ${
+                  activeTab === "issues"
+                    ? "bg-primary-50 font-semibold text-primary-700"
+                    : "text-slate-600 hover:bg-surface-100 hover:text-slate-900"
+                }`}
               >
-                {reviewBusy ? "提交中…" : completeButton.label}
-              </Button>
+                <span>问题清单</span>
+                <span className="rounded bg-surface-100 px-1.5 py-0.5 text-[11px] tabular-nums text-slate-600">
+                  {requiredPending > 0 ? `待判 ${requiredPending}` : `${requiredTotal} 已判`}
+                </span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === "checks"}
+                onClick={() => openChecks(pendingManualCheckGroups[0]?.id ?? null)}
+                data-testid="gbc-review-tab-checks-bar"
+                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 transition-colors ${
+                  activeTab === "checks"
+                    ? "bg-primary-50 font-semibold text-primary-700"
+                    : "text-slate-600 hover:bg-surface-100 hover:text-slate-900"
+                }`}
+              >
+                <span>需人工核对</span>
+                {pendingManualCheckCount > 0 ? (
+                  <span className="rounded bg-warning-100 px-1.5 py-0.5 text-[11px] font-semibold tabular-nums text-warning-800">
+                    {pendingManualCheckCount}
+                  </span>
+                ) : (
+                  <span className="rounded bg-success-50 px-1.5 py-0.5 text-[11px] font-medium text-success-700">
+                    已核对
+                  </span>
+                )}
+              </button>
+            </div>
+          ) : activeTab !== "issues" ? (
+            <div className="flex min-h-[41px] shrink-0 items-center justify-between border-b border-border bg-white px-3 py-1.5 text-xs">
+              <button
+                type="button"
+                onClick={() => openTab("issues")}
+                data-testid="gbc-review-tab-issues"
+                className="inline-flex items-center gap-1 font-semibold text-primary-700 hover:underline"
+              >
+                ← 返回问题清单
+              </button>
+              <span className="font-medium text-slate-600">
+                {MORE_TABS.find((t) => t.id === activeTab)?.label ?? ""}
               </span>
-              )}
-            </div>
-          </div>
-          {/* 复核生命周期的状态与拒绝原因：都必须出现在页面上，而不是只留在控制台。
-              只显示 HTTP 409 等于把唯一有用的信息丢掉。这条状态条只放别处没说过的：
-              已完成记录、上下文不可用、页签与按钮表达不了的门禁原因、操作被拒原因。
-              预览/失效提示在问题区底部操作栏的位置。*/}
-          {analysisRevision ? (
-            <div
-              className="shrink-0 border-b border-info-200 bg-info-50 px-3 py-1.5 text-xs text-info-700"
-              data-testid="gbc-review-history-banner"
-            >
-              当前查看历史分析版本 <code className="font-mono">{analysisRevision}</code>：
-              仅供回看当时的报告与核对记录；复核表态、补核与完成操作已停用。
-            </div>
-          ) : null}
-          {reviewNotice ? (
-            <div
-              className="shrink-0 border-b border-danger-200 bg-danger-50 px-3 py-1.5 text-xs text-danger-700"
-              data-testid="gbc-review-action-notice"
-            >
-              {reviewNotice}
-            </div>
-          ) : null}
-          {completedSummary || reviewContext.kind === "unavailable" || extraGateBlockerLines.length > 0 || blockerLines.length > 0 ? (
-            <div
-              className={`flex shrink-0 flex-wrap items-baseline gap-x-4 gap-y-0.5 border-b px-3 py-1.5 text-xs ${
-                blockerLines.length > 0 || extraGateBlockerLines.length > 0 ? "border-warning-200 bg-warning-50" : "border-border bg-surface-50"
-              }`}
-              data-testid="gbc-review-status-strip"
-            >
-              {completedSummary ? <span className="text-success-700" data-testid="gbc-review-completed-summary">已完成复核：{completedSummary}</span> : null}
-              {reviewContext.kind === "unavailable" ? (
-                <span className="text-warning-700" data-testid="gbc-review-context-unavailable">{reviewContext.message}</span>
-              ) : null}
-              {extraGateBlockerLines.length > 0 ? (
-                <span className="text-warning-700" data-testid="gbc-review-gate-blockers-extra">
-                  <span className="font-medium">完成前还需：</span>{extraGateBlockerLines.join("；")}
-                </span>
-              ) : null}
-              {visibleBlockerLines.length > 0 ? (
-                <span className="text-danger-700" data-testid="gbc-review-complete-blockers">
-                  <span className="font-medium">当前无法完成复核：</span>
-                  {visibleBlockerLines.map((line, index) => (
-                    <Fragment key={line}>
-                      {index > 0 ? "；" : null}
-                      <span data-testid="gbc-review-complete-blocker-item">{line}</span>
-                    </Fragment>
-                  ))}
-                </span>
-              ) : null}
-              {blockerLines.length > COLLAPSED_BLOCKER_COUNT ? (
-                <button
-                  type="button"
-                  onClick={() => setShowAllBlockers((value) => !value)}
-                  aria-expanded={showAllBlockers}
-                  data-testid="gbc-review-toggle-blockers"
-                  className="text-primary-700 hover:underline"
-                >
-                  {showAllBlockers ? "收起" : `另有 ${hiddenBlockerCount} 项，展开`}
-                </button>
-              ) : null}
             </div>
           ) : null}
 
-          {focusActive ? null : (
-            <div className="flex shrink-0 flex-wrap items-center gap-0.5 border-b border-border px-2" data-testid="gbc-review-tabs">
-              <button type="button" onClick={() => openIssueQueue("required", "all")} data-testid="gbc-review-tab-issues"
-                aria-pressed={activeTab === "issues" && issueQueue === "required"} className={tabClass(activeTab === "issues" && issueQueue === "required")}>
-                必须处理 {countBadge(requiredPending, requiredPending > 0 ? "warning" : "muted")}
-              </button>
-              <button type="button" onClick={() => openIssueQueue("reference", "all")} data-testid="gbc-review-tab-reference"
-                aria-pressed={activeTab === "issues" && issueQueue === "reference"} className={tabClass(activeTab === "issues" && issueQueue === "reference")}>
-                参考 {countBadge(referenceCount, "muted")}
-              </button>
-              {unfinishedChecks.length > 0 || activeTab === "checks" ? (
-                <button type="button" onClick={() => openChecks()} data-testid="gbc-review-tab-checks"
-                  aria-pressed={activeTab === "checks"} className={tabClass(activeTab === "checks")}>
-                  核对未完成 {countBadge(unfinishedTabBadge.count, unfinishedTabBadge.tone)}
-                </button>
-              ) : null}
-              <div className="relative ml-auto">
-                <button type="button" onClick={() => setMoreMenuOpen((value) => !value)} aria-expanded={moreMenuOpen} aria-haspopup="menu"
-                  data-testid="gbc-review-tab-more" className={tabClass(activeMoreTab !== null)}>
-                  更多{activeMoreTab ? ` · ${activeMoreTab.label}` : ""}<ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
-                </button>
-                {moreMenuOpen ? (
-                  <>
-                    <button type="button" aria-label="关闭菜单" className="fixed inset-0 z-40 cursor-default" onClick={() => setMoreMenuOpen(false)} />
-                    <div role="menu" className="absolute right-0 top-full z-50 mt-1 w-56 rounded-md border border-border bg-white py-1 shadow-lg">
-                      {MORE_TABS.map((tab) => (
-                        <button key={tab.id} type="button" role="menuitem" onClick={() => openTab(tab.id)} data-testid={`gbc-review-tab-${tab.id}`}
-                          aria-current={activeTab === tab.id ? "true" : undefined}
-                          className={`block w-full px-3 py-2 text-left text-xs hover:bg-surface-100 ${activeTab === tab.id ? "font-medium text-primary-700" : "text-slate-700"}`}>
-                          {tab.label}
-                        </button>
-                      ))}
-                      <div className="mt-1 border-t border-border pt-1">
-                        <button type="button" role="menuitem" onClick={() => { setMoreMenuOpen(false); handleExport(); }} data-testid="gbc-review-export"
-                          className="block w-full px-3 py-2 text-left text-xs text-slate-700 hover:bg-surface-100">导出报告</button>
-                        <button type="button" role="menuitem" onClick={() => { setMoreMenuOpen(false); setIsReanalyzeDialogOpen(true); }}
-                          disabled={isReanalyzing || submittingIssueId !== null || Boolean(analysisRevision)}
-                          title={analysisRevision ? "当前为历史分析版本，请显式切回当前版本后再重新分析" : undefined}
-                          data-testid="gbc-review-reanalyze"
-                          className="block w-full px-3 py-2 text-left text-xs text-slate-700 hover:bg-surface-100 disabled:cursor-not-allowed disabled:opacity-50">
-                          {isReanalyzing ? "重新分析中…" : analysisRevision ? "重新分析（历史版本只读）" : "重新分析"}
-                        </button>
-                      </div>
-                      <div className="mt-1 border-t border-border px-3 pb-1 pt-2 text-[11px] text-slate-400" data-testid="gbc-review-header-meta">
-                        <span className="mb-1 block" data-testid="gbc-review-analysis-status">分析状态：{headerBadge.label}</span>
-                        {reportId ? `报告 ${reportId} · ` : ""}
-                        {totalPages !== null ? `${totalPages} 页` : "页数未知"}
-                        <Link href={"/reports" as Route} className="mt-1 block text-primary-700 hover:underline" data-testid="gbc-review-department-reports">按部门 / 年度查看报告</Link>
-                      </div>
-                    </div>
-                  </>
-                ) : null}
-              </div>
-            </div>
-          )}
           <div className="relative min-h-0 flex-1 overflow-hidden">
             {activeTab === "issues" ? (
               <IssuesTab
                 key={jobId}
+                jobId={jobId}
+                reportKind={detail.report_kind}
                 problems={reviewProblems}
                 sourceFindings={sourceFindings}
-                queue={issueQueue}
-                onOpenRelatedQueue={(queue, problemId) => {
-                  openIssueQueue(queue, "all");
-                  handleSelectProblem(problemId);
-                }}
                 sourceRequest={issueSourceRequest}
                 selectedProblemId={selectedProblemId}
                 onSelectProblem={handleSelectProblem}
                 selectedEvidenceRefKey={selectedEvidenceRefKey}
                 workflowStatusByIssueId={reviewStatusById}
+                workflowRecords={analysisRevision ? {} : workflowIssues}
                 workflowNotes={analysisRevision ? {} : workflowNotes}
-                workflowInheritedByIssueId={analysisRevision ? {} : Object.fromEntries(Object.entries(workflowIssues).map(([id, record]) => [id, record.inherited === true]))}
+                workflowInheritedByIssueId={
+                  analysisRevision
+                    ? {}
+                    : Object.fromEntries(Object.entries(workflowIssues).map(([id, record]) => [id, record.inherited === true]))
+                }
                 priorDecisions={analysisRevision ? [] : priorDecisions}
                 onAction={handleIssueAction}
+                onBatchIgnoreSimilar={handleBatchIgnoreSimilar}
                 submittingIssueId={submittingIssueId}
                 lastDecision={lastIssueDecision}
                 onUndo={handleUndoIssueDecision}
@@ -1811,10 +2573,13 @@ export function ReviewWorkbenchPage({ initialJobId }: { initialJobId?: string } 
                 cascadedChecks={cascadedChecks}
                 onOpenUnfinishedChecks={(problemId) => {
                   const ownerProblem = reviewProblems.find((problem) => problem.id === problemId);
-                  const checks = unfinishedChecks.filter((check) => relatedProblems.get(check.id)?.some((problem) => problem.id === problemId));
-                  const candidates = unfinishedGroups.filter((group) =>
-                    checks.some((check) => group.checkIds.includes(check.id))
-                    && (!ownerProblem || isProblemSubjectBound(group, ownerProblem)),
+                  const checks = unfinishedChecks.filter((check) =>
+                    relatedProblems.get(check.id)?.some((problem) => problem.id === problemId),
+                  );
+                  const candidates = unfinishedGroups.filter(
+                    (group) =>
+                      checks.some((check) => group.checkIds.includes(check.id))
+                      && (!ownerProblem || isProblemSubjectBound(group, ownerProblem)),
                   );
                   if (!candidates.length) return undefined;
                   const targetPage = ownerProblem?.page ?? selectedProblem?.page;
@@ -1827,9 +2592,9 @@ export function ReviewWorkbenchPage({ initialJobId }: { initialJobId?: string } 
                     const mode = resolveGroupMode(group, records);
                     const handledLabel = decisionSummaryLabel(records, group.decisionScope);
                     const handledNote = records[0]
-                      ? (group.decisionScope
-                          ? (records[0].scope_decisions?.[group.decisionScope]?.note ?? records[0].note ?? null)
-                          : (records[0].note ?? null))
+                      ? group.decisionScope
+                        ? (records[0].scope_decisions?.[group.decisionScope]?.note ?? records[0].note ?? null)
+                        : (records[0].note ?? null)
                       : null;
                     return {
                       group,
@@ -1852,41 +2617,48 @@ export function ReviewWorkbenchPage({ initialJobId }: { initialJobId?: string } 
                 onObligationDecision={handleObligationDecision}
                 onOpenScope={() => openTab("metadata")}
                 onSelectEvidenceRef={handleSelectEvidenceRef}
+                onSelectPage={(page) => setCurrentPage(Math.max(1, page))}
                 onConfirmUnit={handleConfirmUnit}
                 confirmUnitBusy={confirmUnitBusy}
                 readOnly={!canEditReview || Boolean(analysisRevision)}
-                readOnlyHint={analysisRevision
-                  ? {
-                      text: "当前为历史分析版本，仅供回看；请切换到最新版本后再处理。",
-                      invalidatedReason: "analysis_revision",
-                    }
-                  : readOnlyHint}
+                readOnlyHint={
+                  analysisRevision
+                    ? {
+                        text: "当前为历史分析版本，仅供回看；请切换到最新版本后再处理。",
+                        invalidatedReason: "analysis_revision",
+                      }
+                    : readOnlyHint
+                }
                 savedAtText={savedAtText}
-                pendingConfirmCount={requiredPendingProblemIds.length}
-                onConfirmAllPending={handleConfirmAllPending}
-                bulkConfirmBusy={bulkConfirmBusy}
-                textSize={textSize}
-                onToggleTextSize={() => {
-                  const next: ReviewTextSize = textSize === "large" ? "standard" : "large";
-                  setTextSize(next);
-                  persistPreference(TEXT_SIZE_KEY, next);
+                confirmTriggerNonce={confirmHotkeyNonce}
+                ignoreModalTriggerNonce={ignoreHotkeyNonce}
+                onOpenCompleteModal={() => setCompleteModalOpen(true)}
+                pendingManualCheckCount={pendingManualCheckCount}
+                onOpenManualChecks={() => openChecks(pendingManualCheckGroups[0]?.id ?? null)}
+                onAllRequiredDecided={() => {
+                  pendingAutoCompletePromptRef.current = true;
                 }}
-                focusMode={focusActive}
-                onToggleFocus={() => setFocusMode((value) => !value)}
+                onModalOpenChange={setIssuesChildModalOpen}
+                hasNextMaterial={Boolean(nextMaterial?.job_id)}
               />
             ) : activeTab === "checks" ? (
-              <UnfinishedChecksTab key={initialGroupId ?? "all"} checks={unfinishedChecks} groups={unfinishedGroups} initialGroupId={initialGroupId}
-                related={relatedProblems} onLocate={locateUnfinishedGroup}
+              <UnfinishedChecksTab
+                key={initialGroupId ?? "all"}
+                reportKind={detail.report_kind}
+                checks={unfinishedChecks}
+                groups={unfinishedGroups}
+                initialGroupId={initialGroupId}
+                related={relatedProblems}
+                onLocate={locateUnfinishedGroup}
                 obligationById={obligationById}
                 onDecideGroup={handleUnfinishedGroupDecision}
                 readOnly={!canEditReview || Boolean(analysisRevision)}
-                readOnlyHint={analysisRevision
-                  ? "当前为历史分析版本，仅供回看。"
-                  : readOnlyHint?.text ?? null}
+                readOnlyHint={analysisRevision ? "当前为历史分析版本，仅供回看。" : readOnlyHint?.text ?? null}
                 onOpenProblem={(problem) => {
                   openIssueQueue(isFormalProblem(problem) ? "required" : "reference", "all");
                   handleSelectProblem(problem.id);
-                }} />
+                }}
+              />
             ) : activeTab === "corrections" ? (
               <CorrectionsTab
                 key={`${jobId}:${displayedAnalysisRevision(detail) ?? ""}`}
@@ -1905,23 +2677,26 @@ export function ReviewWorkbenchPage({ initialJobId }: { initialJobId?: string } 
                   setPickedRegion(null);
                   setRegionRequest(null);
                   invalidateReviewReads(jobId);
-                  // 静默刷新：留住页签上的提交结果；重分析开始后页面会自动切到进度视图。
                   void Promise.all([loadJobDetail({ silent: true }), loadWorkflow()]);
                 }}
               />
             ) : activeTab === "metadata" ? (
-              <div className="h-full overflow-y-auto">
+              <div className="h-full overflow-y-auto bg-white">
                 {analysisRevision ? null : (
                   <DocumentScopePanel key={`${jobId}:${displayedAnalysisRevision(detail) ?? ""}`} jobId={jobId} onQueued={handleScopeQueued} />
                 )}
                 <MetadataTab job={detail} detail={detail} />
               </div>
             ) : (
-              <><AnalysisCheckProgress value={detail.check_progress} /><StageHistoryTab
-                stageProgress={detail.stage_progress as { phase?: string | null; percent?: number | null } | null}
-                stageFailedAt={detail.stage_failed_at as { phase?: string | null } | null}
-              /></>
+              <div className="h-full overflow-y-auto bg-white">
+                <AnalysisCheckProgress value={detail.check_progress} />
+                <StageHistoryTab
+                  stageProgress={detail.stage_progress as { phase?: string | null; percent?: number | null } | null}
+                  stageFailedAt={detail.stage_failed_at as { phase?: string | null } | null}
+                />
+              </div>
             )}
+
             {infoPanel ? (
               <ReviewInfoPanel
                 aiScope={aiScope}
@@ -1935,8 +2710,9 @@ export function ReviewWorkbenchPage({ initialJobId }: { initialJobId?: string } 
                 focusSection={infoPanelSection}
                 diagnostics={reviewDiagnostics}
                 onJumpToPage={(page, diagnostic) => {
-                  const check = unfinishedChecks.find((item) => item.id === diagnostic.id
-                    || diagnostic.obligationId && item.obligationId === diagnostic.obligationId);
+                  const check = unfinishedChecks.find(
+                    (item) => item.id === diagnostic.id || (diagnostic.obligationId && item.obligationId === diagnostic.obligationId),
+                  );
                   const target = check && unfinishedGroups.find((group) => group.page === page && group.checkIds.includes(check.id));
                   if (target) {
                     openChecks(target.id);
@@ -1952,6 +2728,57 @@ export function ReviewWorkbenchPage({ initialJobId }: { initialJobId?: string } 
         </div>
       </div>
 
+      {/* 完成本份确认弹窗 */}
+      <CompleteReviewDialog
+        open={completeModalOpen}
+        isCompleted={completeButton.completed}
+        completedSummary={completedSummary}
+        isSubmitting={reviewBusy}
+        canComplete={Boolean(reviewData?.completion_gate?.can_complete)}
+        pendingItems={pendingNumbered}
+        pendingManualChecks={pendingManualCheckDialogItems}
+        hasBlockingObligationGate={hasBlockingObligationGate}
+        gateBlockerLines={pendingManualCheckDialogItems.length > 0 ? nonObligationGateBlockerLines : gateBlockerLines}
+        confirmedItems={confirmedNumbered}
+        ignoredCount={statusCounts.ignored}
+        referenceCount={referenceCount}
+        nextMaterial={nextMaterial}
+        zipExportUrl={jobId ? zipExportUrl : null}
+        onDownloadZip={handleExportZip}
+        isExportingZip={isExportingZip}
+        exportError={completeExportError}
+        onJumpToProblem={(problemId) => {
+          setActiveTab("issues");
+          handleSelectProblem(problemId);
+        }}
+        onJumpToManualCheck={(groupId) => openChecks(groupId ?? pendingManualCheckGroups[0]?.id ?? null)}
+        onConfirmComplete={async () => {
+          const targetNextJobId = nextMaterial?.job_id ?? null;
+          const ok = await handleCompleteReview({ willNavigateNext: Boolean(targetNextJobId) });
+          if (ok) {
+            if (targetNextJobId) {
+              setCompleteModalOpen(false);
+              router.push(reviewDetailPath(targetNextJobId, returnTo) as Route);
+            }
+          }
+          return ok;
+        }}
+        onConfirmCompleteAndStay={async () => {
+          const ok = await handleCompleteReview({ willNavigateNext: false });
+          return ok;
+        }}
+        onReopen={async () => {
+          await handleReopenReview();
+          setCompleteModalOpen(false);
+        }}
+        onClose={() => {
+          setCompleteExportError(null);
+          setCompleteModalOpen(false);
+        }}
+      />
+
+      {shortcutModalOpen ? <ShortcutHelpModal onClose={() => setShortcutModalOpen(false)} /> : null}
+
       {noteDialogProblem ? (
         <IssueNoteDialog
           problemTitle={noteDialogProblem.title}
@@ -1961,6 +2788,7 @@ export function ReviewWorkbenchPage({ initialJobId }: { initialJobId?: string } 
           isSubmitting={submittingIssueId === noteDialogProblem.id}
         />
       ) : null}
+
       {textCorrectionDialog ? (
         <TextCorrectionDialog
           targets={textCorrectionDialog.targets}
@@ -1973,6 +2801,7 @@ export function ReviewWorkbenchPage({ initialJobId }: { initialJobId?: string } 
           }}
         />
       ) : null}
+
       {isReanalyzeDialogOpen && jobId ? (
         <ReanalyzeMethodDialog
           jobId={jobId}
@@ -1983,6 +2812,34 @@ export function ReviewWorkbenchPage({ initialJobId }: { initialJobId?: string } 
             if (!isReanalyzing) setIsReanalyzeDialogOpen(false);
           }}
         />
+      ) : null}
+
+      {/* 底部撤销提示条 */}
+      {undoToastOpen && lastIssueDecision && !completeModalOpen && !issuesChildModalOpen && !shortcutModalOpen && !noteDialogProblem ? (
+        <div
+          role="status"
+          data-testid="gbc-review-undo-toast"
+          className="fixed bottom-6 left-1/2 z-50 flex max-w-[85vw] -translate-x-1/2 items-center gap-3 rounded-lg bg-slate-900 px-4 py-2.5 text-[13px] text-white shadow-dialog"
+        >
+          <span className="min-w-0 truncate" data-testid="gbc-review-decision-notice">{undoLabel}</span>
+          <button
+            type="button"
+            onClick={() => void handleUndoIssueDecision()}
+            disabled={submittingIssueId !== null}
+            data-testid="gbc-review-undo"
+            className="shrink-0 rounded border border-slate-500 px-2.5 py-0.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50"
+          >
+            撤销 Z
+          </button>
+          <button
+            type="button"
+            onClick={() => setUndoToastOpen(false)}
+            aria-label="关闭提示"
+            className="text-slate-400 hover:text-white"
+          >
+            ×
+          </button>
+        </div>
       ) : null}
     </div>
   );

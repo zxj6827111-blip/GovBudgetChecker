@@ -1,85 +1,135 @@
 /**
- * IssueCard：审核工作台问题区的三块——列表行（IssueRow）、当前问题的完整解释
- * （IssueCard），以及固定在解释区底部的处理栏（IssueDecisionFooter）。
+ * IssueCard：审核工作台右侧手风琴列表与展开详情卡（Plan A Demo 1:1 还原）。
  *
- * 解释区按“结论 → 金额对照 → 计算明细 → 检查依据 → 原文证据 → 处理建议 →
- * 处理记录”的顺序阅读；计算明细与证据都能点回左侧原文。字号由外层容器的
- * font-size 决定，这里一律用 em，阅读字号切换时整块等比放大。
- *
- * 颜色一律用语义令牌（primary/success/danger/warning/info/surface/slate），
- * 不复用 app/lib/issueSeverity.ts 的 badgeClass/accentClass/panelClass——那批
- * className 用了被禁止的调色板，这里只复用 normalizeSeverityCode/
- * getSeverityMeta(...).riskLabel 这些不含颜色的语义部分。
- *
- * evidence_status=degraded 的降级标识：用户有权知道哪条证据不完整，降级问题
- * 必须带一个明显但不与严重度徽章混淆的独立标识。
+ * - Collapsed（IssueRow）：严格单行「彩色编号圆 + 单行标题 + 状态 + P# + ▸」，无重复灰字。
+ * - Expanded（IssueCard）：三段式阅读（标题摘要 + 三栏大字对照 → 证据 A/B/C + 修改建议 → 默认折叠计算明细与检查依据 + 处理记录）。
+ * - Actionbar（IssueDecisionFooter）：底部固定两行大按钮，保留快捷键提示（C / I / N / K / J）。
  */
 "use client";
 
-import { ExpenditureContextTable } from "./ExpenditureContextTable";
-import { evidenceExcerptLabel } from "@/lib/evidenceIdentity";
+import { useState } from "react";
+import { ChevronDown, ChevronRight, ChevronUp } from "lucide-react";
 
+import { ExpenditureContextTable } from "./ExpenditureContextTable";
+import {
+  HorizontalReconciliationTable,
+  StructuredBreakdownPanel,
+  VerticalCalculationTable,
+} from "./IssueReconciliationPanels";
 import { getSeverityMeta, normalizeSeverityCode, type SeverityCode } from "../../../lib/issueSeverity";
 import type { Problem } from "../../../lib/mock";
 import type { UnfinishedCheckGroup } from "../../../lib/uiAdapters";
-import { parseDecisionNote } from "./reviewDecisionNotes";
+import { ignoreReasonLabel, parseDecisionNote } from "./reviewDecisionNotes";
 import type { ObligationCascadeItemRecord, ObligationReviewItemRecord } from "./reviewLifecycleAdapters";
 import type { ObligationPanelDecision } from "./ObligationDecisionPanel";
 import {
   buildAmountComparison,
   buildCalculationGroups,
   buildEvidenceRefDisplay,
+  buildStructuredIssueBreakdown,
   detailSummary,
-  type CalculationGroup,
+  formatEvidenceBadgeLabel,
+  humanizeSuggestion,
+  isBudgetProblem,
+  selectCardEvidenceRefs,
+  splitBlankZeroSummary,
+  type RelatedRootCauseLink,
 } from "./reviewReadingAdapters";
-import { dedupeEvidenceRefsForDisplay, isProblemDegraded } from "./reviewWorkbenchAdapters";
+import {
+  canReviewProblem,
+  effectiveDisplaySeverity,
+  isAiCandidateProblem,
+  isProblemDegraded,
+  type WorkflowIssueRecord,
+} from "./reviewWorkbenchAdapters";
+import { getReviewSeverityStyle } from "./reviewSeverityTokens";
 import { OBLIGATION_DECISION_LABELS, isObligationProblem, type ObligationDecision } from "./obligationProblems";
-
-const SEVERITY_TONE_CLASSES: Record<SeverityCode, string> = {
-  critical: "bg-danger-100 text-danger-700",
-  high: "bg-danger-100 text-danger-700",
-  medium: "bg-warning-100 text-warning-700",
-  low: "bg-slate-100 text-slate-600",
-  info: "bg-slate-100 text-slate-600",
-  manual_review: "bg-info-100 text-info-700",
-};
 
 export type IssueWorkflowAction = "confirm" | "ignore" | "note" | "restore";
 
 function sourceLabel(problem: Problem): string {
-  return (problem.findingSources ?? (problem.source === "ai" || problem.source === "rule" ? [problem.source] : []))
-    .map((source) => source === "ai" ? "大模型" : "本地规则")
-    .join(" + ");
+  const mapped = (problem.findingSources ?? (problem.source === "ai" || problem.source === "rule" ? [problem.source] : []))
+    .map((source) => (source === "ai" ? "大模型" : "本地规则"));
+  if (mapped.length > 0) return mapped.join(" + ");
+  if (problem.source === "obligation") return "未能自动核对";
+  if (problem.source === "manual_review") return "系统复核";
+  return "规则检测";
+}
+
+function sourceBadgeInfo(problem: Problem): { shortLabel: string; fullLabel: string; pillClass: string } | null {
+  const sources = new Set<"ai" | "rule">(
+    problem.findingSources
+    ?? (problem.source === "ai" ? ["ai"] : problem.source === "rule" ? ["rule"] : []),
+  );
+  if (sources.has("ai") && sources.has("rule")) {
+    return {
+      shortLabel: "双源",
+      fullLabel: problem.sourceRelationLabel ? `大模型 + 本地规则 · ${problem.sourceRelationLabel}` : "大模型 + 本地规则",
+      pillClass: "border-primary-200 bg-primary-50 text-primary-700",
+    };
+  }
+  if (sources.has("ai") || problem.source === "ai") {
+    return {
+      shortLabel: "AI",
+      fullLabel: problem.sourceRelationLabel ? `大模型 · ${problem.sourceRelationLabel}` : "大模型",
+      pillClass: "border-info-200 bg-info-50 text-info-700",
+    };
+  }
+  if (sources.has("rule") || problem.source === "rule") {
+    return {
+      shortLabel: "规则",
+      fullLabel: problem.sourceRelationLabel ? `本地规则 · ${problem.sourceRelationLabel}` : "本地规则",
+      pillClass: "border-slate-200 bg-slate-100 text-slate-600",
+    };
+  }
+  return null;
 }
 
 export function WorkflowStatusBadge({ workflowStatus }: { workflowStatus: string | null }) {
-  // 补核条目的处理状态是补核决定码，与问题工作流共用一个状态表。
-  if (workflowStatus === "verified_issue") return <span className="shrink-0 rounded-full bg-success-100 px-2 py-0.5 font-medium text-success-700">已确认有问题</span>;
-  if (workflowStatus === "verified_ok") return <span className="shrink-0 rounded-full bg-slate-100 px-2 py-0.5 font-medium text-slate-500">已核对无误</span>;
-  if (workflowStatus === "not_applicable") return <span className="shrink-0 rounded-full bg-slate-100 px-2 py-0.5 font-medium text-slate-500">不适用</span>;
-  if (workflowStatus === "confirmed") return <span className="shrink-0 rounded-full bg-success-100 px-2 py-0.5 font-medium text-success-700">已确认</span>;
-  if (workflowStatus === "no_issue") return <span className="shrink-0 rounded-full bg-slate-100 px-2 py-0.5 font-medium text-slate-500">已忽略</span>;
-  if (workflowStatus === "in_package") return <span className="shrink-0 rounded-full bg-success-100 px-2 py-0.5 font-medium text-success-700">已进整改包</span>;
+  if (workflowStatus === "verified_issue") return <span className="shrink-0 rounded-full bg-success-100 px-2 py-0.5 text-[11px] font-medium text-success-700">✓ 已确认有问题</span>;
+  if (workflowStatus === "verified_ok") return <span className="shrink-0 rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600">✓ 已核对无误</span>;
+  if (workflowStatus === "not_applicable") return <span className="shrink-0 rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-500">不适用</span>;
+  if (workflowStatus === "confirmed") return <span className="shrink-0 rounded-full bg-success-100 px-2 py-0.5 text-[11px] font-medium text-success-700">✓ 已确认</span>;
+  if (workflowStatus === "no_issue") return <span className="shrink-0 rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-500">✗ 误报</span>;
+  if (workflowStatus === "in_package") return <span className="shrink-0 rounded-full bg-success-100 px-2 py-0.5 text-[11px] font-medium text-success-700">已进整改包</span>;
   return null;
 }
 
 export interface IssueRowProps {
   problem: Problem;
+  itemNumber?: string | number;
+  isReference?: boolean;
   isActive: boolean;
   workflowStatus: string | null;
   onSelect: () => void;
 }
 
-/** 列表行：沿用原问题卡的定位属性（data-review-problem-id / aria-current / 处理状态）。 */
-export function IssueRow({ problem, isActive, workflowStatus, onSelect }: IssueRowProps) {
-  const severityCode = normalizeSeverityCode(problem.severity);
-  const severityMeta = getSeverityMeta(problem.severity, problem.severityLabel);
-  const sources = sourceLabel(problem);
+/** 未展开单行项：严格单行「彩色编号 + 单行标题 + 状态 + 页码 + ▸」，不显示灰字说明。 */
+export function IssueRow({
+  problem,
+  itemNumber,
+  isReference = false,
+  isActive,
+  workflowStatus,
+  onSelect,
+}: IssueRowProps) {
+  const displaySev = effectiveDisplaySeverity(problem);
+  const isManual =
+    displaySev === "manual_review"
+    || (!isAiCandidateProblem(problem) && problem.reviewKind === "manual_review")
+    || isObligationProblem(problem);
+  const sevStyle = getReviewSeverityStyle(displaySev, { isManualReviewKind: isManual, isReference });
+  const sourceBadge = sourceBadgeInfo(problem);
+  const isConfirmed = workflowStatus === "confirmed" || workflowStatus === "verified_issue" || workflowStatus === "in_package";
+  const isIgnored = workflowStatus === "no_issue" || workflowStatus === "verified_ok" || workflowStatus === "not_applicable";
+  const isDecided = isConfirmed || isIgnored;
+
   return (
     <div
       onClick={onSelect}
       role="button"
       tabIndex={0}
+      aria-expanded="false"
       onKeyDown={(event) => {
         if (event.target !== event.currentTarget) return;
         if (event.key === "Enter" || event.key === " ") {
@@ -92,24 +142,45 @@ export function IssueRow({ problem, isActive, workflowStatus, onSelect }: IssueR
       data-workflow-status={workflowStatus ?? "pending"}
       aria-current={isActive ? "true" : undefined}
       title={problem.title}
-      className={`flex cursor-pointer flex-col gap-1 rounded-md border px-2.5 py-2 text-[11px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400 ${
-        isActive ? "border-primary-500 bg-primary-50" : "border-transparent border-b-border hover:bg-surface-100"
-      }`}
+      className="my-1 grid cursor-pointer grid-cols-[24px_minmax(0,1fr)_auto] items-center gap-2.5 rounded-lg border border-border bg-white px-3 py-2 text-[13.5px] leading-[1.4] shadow-sm transition-all hover:border-primary-300 hover:bg-primary-50/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400"
     >
-      <span className="flex min-w-0 items-center gap-2 text-slate-500">
-        {isObligationProblem(problem) ? (
-          <span className="shrink-0 rounded-full bg-warning-100 px-2 py-0.5 font-medium text-warning-700">未能自动核对</span>
-        ) : (
-          <span className={`shrink-0 rounded-full px-2 py-0.5 font-medium ${SEVERITY_TONE_CLASSES[severityCode]}`}>
-            {severityMeta.riskLabel}
-          </span>
-        )}
-        {sources ? <span className="shrink-0">{sources}</span> : null}
-        {isProblemDegraded(problem) ? <span className="shrink-0 rounded-full bg-warning-100 px-2 py-0.5 font-medium text-warning-700">证据不足</span> : null}
-        <WorkflowStatusBadge workflowStatus={workflowStatus} />
-        {problem.page ? <span className="ml-auto shrink-0">P{problem.page}</span> : null}
+      <span
+        className={`grid h-6 w-6 shrink-0 place-items-center rounded-full text-[11.5px] font-bold ${
+          isConfirmed ? "bg-success-600 text-white" : isIgnored ? "bg-slate-400 text-white" : sevStyle.circleClass
+        }`}
+      >
+        {isConfirmed ? "✓" : isIgnored ? "✗" : itemNumber ?? "•"}
       </span>
-      <span className={`line-clamp-2 text-[13px] leading-snug ${isActive ? "font-medium text-slate-900" : "text-slate-700"}`}>{problem.title}</span>
+      <span
+        className={`truncate ${
+          isIgnored
+            ? "text-slate-400 line-through"
+            : isDecided
+              ? "text-slate-400"
+              : "text-slate-800"
+        }`}
+      >
+        {problem.title}
+      </span>
+      <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-xs text-slate-500">
+        {isConfirmed ? (
+          <span className="text-[11.5px] font-semibold text-success-700">
+            {workflowStatus === "in_package" ? "✓ 已进整改包" : "✓ 已确认"}
+          </span>
+        ) : null}
+        {isIgnored ? <span className="text-[11.5px] font-semibold text-slate-400">✗ 误报</span> : null}
+        {sourceBadge ? (
+          <span
+            data-testid="gbc-review-row-source-badge"
+            title={sourceBadge.fullLabel}
+            className={`inline-flex items-center rounded border px-1 py-px text-[10.5px] font-medium leading-none ${sourceBadge.pillClass}`}
+          >
+            {sourceBadge.shortLabel}
+          </span>
+        ) : null}
+        {problem.page ? <span className="text-[11.5px] tabular-nums text-slate-500">P{problem.page}</span> : null}
+        <ChevronRight className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
+      </span>
     </div>
   );
 }
@@ -133,157 +204,103 @@ export interface UnfinishedChecksLinkData {
 
 export interface IssueCardProps {
   problem: Problem;
+  itemNumber?: string | number;
   workflowStatus: string | null;
-  /** 工作流 note：开头可能带忽略理由块，其余是补充意见。 */
   workflowNote?: string;
   workflowInherited?: boolean;
+  workflowRecord?: WorkflowIssueRecord;
+  positionLabel?: string;
+  isReference?: boolean;
+  onCollapse?: () => void;
   selectedEvidenceRefKey?: string | null;
   onSelectEvidenceRef?: (refKey: string) => void;
-  /** 因本问题（缺表/空表）而无法自动进行的核对；不单独处理，随本问题了结。 */
+  onSelectPage?: (page: number) => void;
   cascadedChecks?: ObligationCascadeItemRecord[];
   unfinishedChecksLink?: UnfinishedChecksLinkData;
   readOnly?: boolean;
   submittingUnfinishedGroupId?: string | null;
   onStartUnfinishedGroupDecision?: (ctx: LinkedUnfinishedGroupContext, decision: ObligationPanelDecision) => void;
   onUndoUnfinishedGroupDecision?: (ctx: LinkedUnfinishedGroupContext) => void;
-  /** 漏单位问题的正文校正入口：确认单位后重算，不把业务判断当事实。 */
   onConfirmUnit?: (problem: Problem) => void;
   confirmUnitBusy?: boolean;
+  relatedRootCauses?: RelatedRootCauseLink[];
+  onSelectRelatedProblem?: (problemId: string) => void;
 }
 
-const SECTION_TITLE = "mb-2 text-[0.8em] font-semibold text-slate-500";
-
-/** 数字短的三栏并排；AI 给出的长句子逐行列出，免得被挤成竖条。 */
 function isCompactValue(value: string): boolean {
   return value.length <= 16;
 }
 
-function CalculationDetails({ problem, group, selectedKey, onSelect }: {
-  problem: Problem;
-  group: CalculationGroup;
-  selectedKey?: string | null;
-  onSelect?: (refKey: string) => void;
-}) {
-  const rows = [group.total, ...group.items];
-  const formula = group.itemsSum === null ? null
-    : group.items.length <= 8
-      ? `${group.items.map((item) => item.valueText).join(" + ")} = ${group.itemsSum}`
-      : `${group.items.length} 项明细合计 = ${group.itemsSum}`;
-  return (
-    <details open className="mb-5 border-y border-border" data-testid={`gbc-review-calc-${problem.id}`}>
-      <summary className="cursor-pointer py-2.5 text-[0.85em] font-medium text-primary-700">
-        计算明细 · 合计 1 项、明细 {group.items.length} 项
-        <span className="ml-1.5 font-normal text-slate-400">按证据金额逐项加总</span>
-      </summary>
-      {group.roundingSummary ? <p className="mb-2 text-[0.82em] leading-relaxed text-warning-700">{group.roundingSummary}</p> : null}
-      <table className="mb-2 w-full border-collapse text-[0.82em]" aria-label="参与计算的合计与明细，金额单位万元">
-        <thead>
-          <tr className="text-left text-slate-500">
-            <th scope="col" className="px-1 pb-1.5 font-normal">参与项</th>
-            <th scope="col" className="px-1 pb-1.5 text-right font-normal">金额（万元）</th>
-            <th scope="col" className="px-1 pb-1.5 text-right font-normal">原文</th>
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((row, index) => (
-            <tr
-              key={row.key}
-              className={`border-t border-border ${selectedKey === row.key ? "bg-primary-50" : ""}`}
-              data-testid={`gbc-review-calc-row-${row.key}`}
-            >
-              <td className="px-1 py-1.5 align-top">
-                <button type="button" onClick={() => onSelect?.(row.key)} className="text-left text-primary-700 hover:underline">
-                  {index === 0 ? <span className="mr-1 rounded bg-primary-100 px-1 text-[0.85em] text-primary-700">合计</span> : null}
-                  {row.label}
-                </button>
-              </td>
-              <td className="px-1 py-1.5 text-right align-top tabular-nums">{row.valueText}
-                {row.blankAsZero ? <span className="ml-1 text-[0.85em] text-slate-500">（原件空白）</span> : null}
-              </td>
-              <td className="px-1 py-1.5 text-right align-top">
-                <button
-                  type="button"
-                  onClick={() => onSelect?.(row.key)}
-                  aria-label={`定位${row.label}，第 ${row.page} 页`}
-                  className="whitespace-nowrap text-primary-700 hover:underline"
-                >P{row.page}{row.located ? " ↖" : ""}</button>
-              </td>
-            </tr>
-          ))}
-        </tbody>
-        {group.itemsSum !== null ? (
-          <tfoot>
-            <tr className="border-t border-border font-medium">
-              <td className="px-1 py-1.5">明细合计</td>
-              <td className="px-1 py-1.5 text-right tabular-nums">{group.itemsSum}</td>
-              <td />
-            </tr>
-          </tfoot>
-        ) : null}
-      </table>
-      {formula ? <p className="mb-1 break-all text-[0.8em] leading-relaxed text-slate-500 tabular-nums">{formula} 万元</p> : null}
-      {group.difference !== null ? (
-        <p className="pb-3 text-[0.82em] leading-relaxed text-slate-700">
-          表内合计 {group.total.valueText} − 明细合计 {group.itemsSum} = 差额 <strong className="font-semibold">{group.difference} 万元</strong>
-        </p>
-      ) : (
-        <p className="pb-3 text-[0.82em] leading-relaxed text-warning-700">部分金额无法按数字读取，未给出加总；请对照原文逐项核对。</p>
-      )}
-    </details>
-  );
-}
-
 export function IssueCard({
   problem,
+  itemNumber,
   workflowStatus,
   workflowNote,
   workflowInherited,
+  workflowRecord,
+  positionLabel,
+  isReference = false,
+  onCollapse,
   selectedEvidenceRefKey,
   onSelectEvidenceRef,
+  onSelectPage,
   cascadedChecks,
   unfinishedChecksLink,
   readOnly = false,
   submittingUnfinishedGroupId = null,
   onStartUnfinishedGroupDecision,
   onUndoUnfinishedGroupDecision,
-  onConfirmUnit,
-  confirmUnitBusy = false,
+  relatedRootCauses,
+  onSelectRelatedProblem,
 }: IssueCardProps) {
-  const severityCode = normalizeSeverityCode(problem.severity);
-  const severityMeta = getSeverityMeta(problem.severity, problem.severityLabel);
+  const [showAllEvidenceRefs, setShowAllEvidenceRefs] = useState(false);
+  const isAiCandidate = isAiCandidateProblem(problem);
+  const displaySev = effectiveDisplaySeverity(problem);
+  const isManual =
+    displaySev === "manual_review"
+    || (!isAiCandidate && problem.reviewKind === "manual_review")
+    || isObligationProblem(problem);
+  const sevStyle = getReviewSeverityStyle(displaySev, { isManualReviewKind: isManual, isReference });
+  const sourceBadge = sourceBadgeInfo(problem);
   const degraded = isProblemDegraded(problem);
   const sources = sourceLabel(problem);
-  const unlocatedReasonLabels = Array.from(new Set([
-    ...(problem.evidenceMissing ?? []),
-    ...(problem.evidenceVerificationReasons ?? []),
-  ])).flatMap((reason) => {
-    if (reason.includes("text_not_found_on_page")) return ["AI 引用原文未在对应页找到"];
-    if (reason.includes("missing_or_invalid_source_identity")) return ["证据未绑定到当前 PDF 原件"];
-    if (reason.includes("missing_bbox")) return ["没有可核验的精确坐标"];
-    if (reason.includes("page_out_of_range")) return ["引用页码超出 PDF 页数"];
-    return [];
-  });
   const groups = buildCalculationGroups(problem);
+  const horizontalGroups = groups.filter((group) => group.direction === "horizontal");
+  const verticalGroups = groups.filter((group) => group.direction !== "horizontal");
+  const structuredBreakdown = !problem.expenditureContext && groups.length === 0
+    ? buildStructuredIssueBreakdown(problem)
+    : null;
   const comparison = buildAmountComparison(problem, groups);
-  const calcKeys = new Set([
-    ...groups.flatMap((group) => [group.total.key, ...group.items.map((item) => item.key)]),
-    ...(problem.expenditureContext?.rows.flatMap((row) => row.cells.map((cell) => cell.key)) ?? []),
-  ]);
-  const evidenceRefs = dedupeEvidenceRefsForDisplay(problem.evidenceRefs ?? []).filter((ref) =>
-    !calcKeys.has(ref.key));
-  // 取整说明没有对上计算明细时仍要展示，不能因为改版丢掉。
-  const looseRoundingCases = (problem.roundingCases ?? []).filter((item) => !groups.some((group) => group.relationId === item.relationId));
-  const summary = detailSummary(problem.title, problem.description);
+  const showTopComparisonBox = Boolean(
+    comparison
+      && structuredBreakdown?.kind !== "narrative_sum"
+      && (
+        (problem.actual && problem.expected)
+        || (!structuredBreakdown && (problem.actual || problem.expected || problem.difference))
+        || (!problem.expenditureContext && groups.length === 0 && !structuredBreakdown)
+      ),
+  );
+  const evidenceRefs = selectCardEvidenceRefs(problem);
+  const hasCalculationDetails = Boolean(problem.expenditureContext) || groups.length > 0 || Boolean(structuredBreakdown);
+  const visibleEvidenceRefs = !showAllEvidenceRefs && evidenceRefs.length > 6 ? evidenceRefs.slice(0, 4) : evidenceRefs;
+  const summary = detailSummary(problem.title, problem.description, isBudgetProblem(problem));
+  const { mainText: summaryMain, blankNotes } = splitBlankZeroSummary(summary);
+  const displayLeadText = structuredBreakdown?.leadSummary ?? summaryMain;
   const { ignoreReason, userNote } = parseDecisionNote(workflowNote);
-  const isSystemNotice = problem.reviewKind === "review_notice"
-    || problem.source === "manual_review"
-    || problem.source === "structured_ingest";
-  const missingOperands = !isSystemNotice
-    && groups.length === 0
-    && /合计|加总|之和|分项/.test(`${problem.title}${problem.description}`);
-  const hasBasis = Boolean(problem.check || problem.tableOrSection || problem.amountsProvenance);
   const compactComparison = comparison?.values.every(isCompactValue) ?? false;
   const quote = problem.snippet ? (problem.sourceIdentityVerified ? `“${problem.snippet}”` : problem.snippet) : "";
+  const verified = problem.sourceIdentityVerified === true;
+
+  const unlocatedReasonLabels = Array.from(
+    new Set([...(problem.evidenceMissing ?? []), ...(problem.evidenceVerificationReasons ?? [])]),
+  ).flatMap((reason) => {
+    if (reason.includes("text_not_found_on_page")) return ["引用原文未在对应页找到"];
+    if (reason.includes("missing_or_invalid_source_identity")) return ["证据未绑定当前 PDF 原件"];
+    if (reason.includes("missing_bbox")) return ["缺少精确坐标"];
+    if (reason.includes("page_out_of_range")) return ["页码超出范围"];
+    return [];
+  });
+
   const linkedGroups = unfinishedChecksLink?.groups ?? [];
   const manualLinkedGroups = linkedGroups.filter((ctx) => ctx.mode === "manual_required");
   const resolvedManualGroups = manualLinkedGroups.filter(
@@ -292,74 +309,108 @@ export function IssueCard({
   const pendingManualGroups = manualLinkedGroups.filter(
     (ctx) => !(ctx.records.length > 0 && ctx.unhandledRecords.length === 0 && Boolean(ctx.handledLabel)),
   );
-  const allLinkedManualResolved =
-    linkedGroups.length > 0
-    && manualLinkedGroups.length > 0
-    && pendingManualGroups.length === 0;
-  const hasPartialManualResolved =
-    linkedGroups.length > 0
-    && manualLinkedGroups.length > 0
-    && resolvedManualGroups.length > 0
-    && pendingManualGroups.length > 0;
+  const allLinkedManualResolved = linkedGroups.length > 0 && manualLinkedGroups.length > 0 && pendingManualGroups.length === 0;
   const resolvedDecisionSummary = Array.from(
-    new Set(resolvedManualGroups.map((ctx) => ctx.handledLabel).filter((label): label is string => Boolean(label))),
-  ).join(" / ");
+    new Set(resolvedManualGroups.map((ctx) => ctx.handledLabel).filter(Boolean)),
+  ).join("、");
+  const hasPartialManualResolved = linkedGroups.length > 0 && manualLinkedGroups.length > 0 && resolvedManualGroups.length > 0 && pendingManualGroups.length > 0;
+
+  const isConfirmed = workflowStatus === "confirmed" || workflowStatus === "in_package";
+  const isIgnored = workflowStatus === "no_issue";
 
   return (
     <article
       data-testid="gbc-review-issue-detail"
       data-detail-problem-id={problem.id}
       data-workflow-status={workflowStatus ?? "pending"}
-      className="px-4 py-4 text-slate-800 sm:px-5"
+      className="min-w-0 text-slate-800"
     >
-      {/* 一行说清“多严重、谁发现、哪条规则、在哪页”；所属队列看页签，定位看证据。 */}
-      <div className="mb-2.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[0.75em] text-slate-500">
-        <span className={`rounded-full px-2 py-0.5 font-medium ${SEVERITY_TONE_CLASSES[severityCode]}`}>
-          {severityMeta.riskLabel}
+      {/* 手风琴专属顶栏：自带当前题号圆形徽章（如 ②），与上方闭合行明确区隔 */}
+      <header className="flex items-start gap-2.5 border-b border-primary-200 bg-primary-50/90 px-3.5 py-2.5">
+        <span
+          className={`mt-0.5 grid h-6 w-6 shrink-0 place-items-center rounded-full text-xs font-bold shadow-sm ${
+            isConfirmed ? "bg-success-600 text-white" : isIgnored ? "bg-slate-400 text-white" : sevStyle.circleClass
+          }`}
+        >
+          {isConfirmed ? "✓" : isIgnored ? "✗" : itemNumber ?? "•"}
         </span>
-        <span title={problem.relatedRuleIds?.length ? `同一原文缺陷：${problem.relatedRuleIds.join("、")}` : undefined}>
-          {[sources, problem.ruleId, problem.relatedRuleIds?.length && problem.relatedRuleIds.length > 1
-            ? `同源规则 ${problem.relatedRuleIds.join("、")}` : "", problem.page ? `第 ${problem.page} 页` : ""]
-            .filter(Boolean).join(" · ")}
-        </span>
-        {problem.usesManualFill ? (
-          <span className="rounded-full bg-warning-100 px-2 py-0.5 font-medium text-warning-700" title="该结论用到了审核员对照原页补录的数据，可在「读取校正」页签查看记录">
-            含人工补录数据
-          </span>
+        <div className="min-w-0 flex-1">
+          <h2 className="gbc-d-title break-words text-[16px] font-bold leading-[1.35] text-slate-900">
+            {problem.title}
+          </h2>
+          <div className="gbc-d-meta mt-1 flex flex-wrap items-center gap-1.5 text-xs text-slate-500">
+            <span className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-semibold ${sevStyle.pillClass}`}>
+              {sevStyle.label}
+            </span>
+            {sourceBadge ? (
+              <span
+                data-testid="gbc-review-card-source-badge"
+                title={sourceBadge.fullLabel}
+                className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium ${sourceBadge.pillClass}`}
+              >
+                {sourceBadge.shortLabel === "双源" ? "大模型 + 本地规则" : sourceBadge.shortLabel === "AI" ? "大模型" : "本地规则"}
+                {problem.sourceRelationLabel ? ` · ${problem.sourceRelationLabel}` : ""}
+              </span>
+            ) : null}
+            {isAiCandidate ? (
+              <span className="inline-flex items-center rounded-full border border-info-200 bg-info-50 px-2 py-0.5 text-[11px] font-medium text-info-700">
+                AI 复核 · 不阻断完成
+              </span>
+            ) : null}
+            <span data-testid="gbc-review-issue-position" className="tabular-nums">
+              {[positionLabel, problem.page ? `第 ${problem.page} 页` : ""].filter(Boolean).join(" · ")}
+            </span>
+            {problem.usesManualFill ? (
+              <span className="rounded-full bg-warning-100 px-2 py-0.5 text-[11px] font-medium text-warning-800">含人工补录</span>
+            ) : null}
+            {degraded ? (
+              <span
+                className="rounded-full bg-warning-100 px-2 py-0.5 text-[11px] font-medium text-warning-800"
+                data-testid={`gbc-review-issue-degraded-badge-${problem.id}`}
+              >
+                证据不足待复核
+              </span>
+            ) : null}
+            <WorkflowStatusBadge workflowStatus={workflowStatus} />
+          </div>
+        </div>
+        {onCollapse ? (
+          <button
+            type="button"
+            onClick={onCollapse}
+            data-testid="gbc-review-collapse-card"
+            className="shrink-0 inline-flex items-center gap-0.5 rounded border border-primary-200 bg-white px-2 py-0.5 text-xs font-medium text-slate-600 hover:bg-primary-100/60 hover:text-slate-900"
+          >
+            收起 <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
         ) : null}
-        {problem.sourceRelationLabel ? (
-          <span className="rounded-full bg-slate-100 px-2 py-0.5 font-medium text-slate-600">
-            {problem.sourceRelationLabel}
-          </span>
-        ) : null}
-        <WorkflowStatusBadge workflowStatus={workflowStatus} />
-      </div>
-      {problem.claimedPage && problem.page && problem.claimedPage !== problem.page ? (
-        <details className="mb-2 text-[0.8em] text-info-700">
-          <summary className="cursor-pointer">按 PDF 原文校正页码 · 查看定位记录</summary>
-          分析时标注第 {problem.claimedPage} 页，原文在 PDF 第 {problem.page} 页。定位通过仍需核实 AI 判断。
+      </header>
+
+      <div className={`min-w-0 border-l-4 p-3.5 ${sevStyle.cardBorderLeftClass}`}>
+
+      {displayLeadText ? (
+        <p className="gbc-d-brief mb-2 whitespace-pre-line break-words text-[14px] leading-[1.65] text-slate-700">
+          {displayLeadText}
+        </p>
+      ) : null}
+      {blankNotes.length > 0 ? (
+        <details className="mb-3 rounded-md border border-border bg-surface-50 px-2.5 py-1.5 text-xs text-slate-600">
+          <summary className="cursor-pointer font-medium text-slate-700">
+            含 {blankNotes.length} 处原件空白格（按 0 参与核对）
+          </summary>
+          <ul className="mt-1.5 list-disc space-y-0.5 pl-4 text-[11.5px] text-slate-600">
+            {blankNotes.map((note, idx) => (
+              <li key={idx}>{note}</li>
+            ))}
+          </ul>
         </details>
       ) : null}
 
-      {degraded ? (
-        <div
-          className="mb-3 rounded-md bg-warning-50 px-2.5 py-1.5 text-[0.8em] font-medium leading-relaxed text-warning-700"
-          data-testid={`gbc-review-issue-degraded-badge-${problem.id}`}
-        >
-          <div>证据不足待复核：本条为 AI 分析结果，因证据不完整已降级，未计入正式问题数</div>
-          {unlocatedReasonLabels.length > 0 ? (
-            <div className="mt-0.5 font-normal">未绘制定位框：{unlocatedReasonLabels.join("；")}</div>
-          ) : null}
-        </div>
-      ) : null}
-
-      <h2 className="mb-2 break-words text-[1.25em] font-semibold leading-snug text-slate-900">{problem.title}</h2>
-      {summary ? <p className="mb-3 whitespace-pre-line text-[0.92em] leading-relaxed text-slate-600">{summary}</p> : null}
       {problem.ruleId === "V33-227" ? (
         unfinishedChecksLink ? (
           allLinkedManualResolved ? (
             <section
-              className="mb-4 rounded-md border border-border bg-surface-50 px-3.5 py-2.5 text-[0.84em] leading-relaxed text-slate-700"
+              className="mb-3 rounded-md border border-border bg-surface-50 px-3 py-2 text-xs leading-relaxed text-slate-700"
               data-testid="gbc-review-amount-check-status"
               data-amount-check-state="resolved"
             >
@@ -367,25 +418,13 @@ export function IssueCard({
                 影响金额自动核对 · 已人工表态
               </span>
               <span>
-                因说明与表格的科目名称存在实质差异，系统此前未能自动核对；受影响的 {resolvedManualGroups.length} 项表文金额核对已完成人工表态（{resolvedDecisionSummary}），可在下方查看记录或撤销。
-              </span>
-            </section>
-          ) : hasPartialManualResolved ? (
-            <section
-              className="mb-4 rounded-md border border-warning-200 bg-warning-50 px-3.5 py-2.5 text-[0.84em] leading-relaxed text-slate-700"
-              data-testid="gbc-review-amount-check-status"
-              data-amount-check-state="pending"
-            >
-              <span className="mr-1.5 inline-block rounded bg-warning-100 px-1.5 py-0.5 font-medium text-warning-700">
-                影响金额自动核对
-              </span>
-              <span>
-                因说明与表格的科目名称存在实质差异，系统拒绝按相似名称猜测对应表行，受影响的 {manualLinkedGroups.length} 项表文金额核对中还有 {pendingManualGroups.length} 项尚未完成（已完成 {resolvedManualGroups.length} 项，可在下方继续核对表态）。
+                因说明与表格的科目名称存在实质差异，受影响的 {resolvedManualGroups.length} 项表文金额核对已完成人工表态
+                {resolvedDecisionSummary ? `（${resolvedDecisionSummary}）` : ""}。
               </span>
             </section>
           ) : (
             <section
-              className="mb-4 rounded-md border border-warning-200 bg-warning-50 px-3.5 py-2.5 text-[0.84em] leading-relaxed text-slate-700"
+              className="mb-3 rounded-md border border-warning-200 bg-warning-50 px-3 py-2 text-xs leading-relaxed text-slate-700"
               data-testid="gbc-review-amount-check-status"
               data-amount-check-state="pending"
             >
@@ -393,276 +432,280 @@ export function IssueCard({
                 影响金额自动核对
               </span>
               <span>
-                因说明与表格的科目名称存在实质差异，系统拒绝按相似名称猜测对应表行，受影响的 {unfinishedChecksLink.count} 项表文金额核对尚未完成（可在下方直接核对表态，无需切换页签）。
+                因说明与表格的科目名称存在实质差异，受影响的{" "}
+                {hasPartialManualResolved ? pendingManualGroups.length : unfinishedChecksLink.count}{" "}
+                项表文金额核对尚未完成（可在下方直接核对表态）。
               </span>
             </section>
           )
         ) : !(cascadedChecks && cascadedChecks.length > 0) ? (
           <section
-            className="mb-4 rounded-md border border-border bg-surface-50 px-3.5 py-2.5 text-[0.84em] leading-relaxed text-slate-700"
+            className="mb-3 rounded-md border border-border bg-surface-50 px-3 py-2 text-xs leading-relaxed text-slate-700"
             data-testid="gbc-review-amount-check-status"
             data-amount-check-state="auto_verified"
           >
             <span className="mr-1.5 inline-block rounded bg-success-50 px-1.5 py-0.5 font-medium text-success-700">
               仅文字规范 · 金额已自动核对
             </span>
-            <span>
-              系统已唯一匹配对应表格科目并完成金额比对，此处仅涉及科目名称写法规范，无需人工补核金额。
-            </span>
+            <span>系统已唯一匹配对应表格科目并完成金额比对，此处仅涉及科目名称写法规范，无需人工补核金额。</span>
           </section>
         ) : null
       ) : null}
 
-      {comparison || hasBasis ? (
-        <div className="mb-5" data-testid={`gbc-review-issue-explanation-${problem.id}`}>
-          {comparison && compactComparison ? (
-            <div className="grid grid-cols-3 gap-1 rounded-md bg-surface-50 px-2 py-3" aria-label="金额对照">
-              {comparison.labels.map((label, index) => (
-                <div key={label} className={`flex min-w-0 flex-col px-2 ${index > 0 ? "border-l border-border" : ""}`}>
-                  <span className="mb-1 text-[0.72em] text-slate-500">{label}</span>
-                  <span className={`break-all text-[1.2em] font-semibold tabular-nums ${index === 2 ? "text-danger-700" : "text-slate-900"}`}>{comparison.values[index]}</span>
-                </div>
-              ))}
-            </div>
-          ) : comparison ? (
-            <div className="space-y-1 rounded-md bg-surface-50 px-3 py-2 text-[0.88em] leading-relaxed text-slate-700">
-              {comparison.labels.map((label, index) => <div key={label}>{label}：{comparison.values[index]}</div>)}
-            </div>
+      {degraded && unlocatedReasonLabels.length > 0 ? (
+        <p className="mb-2.5 rounded-md bg-warning-50 px-2.5 py-1.5 text-xs text-warning-800">
+          未绘制定位框：{unlocatedReasonLabels.join("；")}
+        </p>
+      ) : null}
+
+      {/* 第一视觉焦点：所有能出对账表的问题直接在最上方展示结构化对账表 */}
+      {problem.expenditureContext ? (
+        <div className="mt-1">
+          <ExpenditureContextTable context={problem.expenditureContext} selectedKey={selectedEvidenceRefKey} onSelect={onSelectEvidenceRef} />
+        </div>
+      ) : groups.length > 0 ? (
+        <div className="mt-1">
+          {horizontalGroups.length > 0 ? (
+            <HorizontalReconciliationTable
+              problem={problem}
+              groups={horizontalGroups}
+              selectedKey={selectedEvidenceRefKey}
+              onSelect={onSelectEvidenceRef}
+              defaultOpen={!isReference}
+              attachTestId
+            />
           ) : null}
-          {hasBasis ? (
-            <div className="mt-2 space-y-0.5 text-[0.8em] leading-relaxed text-slate-600">
-              {problem.check ? <div>检查项：{problem.check}</div> : null}
-              {problem.tableOrSection ? <div>表/章节：{problem.tableOrSection}</div> : null}
-              {problem.amountsProvenance === "model_claimed_not_verified" ? (
-                <div className="text-warning-700">数值来源：模型声称，尚未经程序核实。</div>
-              ) : problem.amountsProvenance === "program_calculated" ? (
-                <div className="text-slate-500">
-                  数值来源：程序按已定位事实计算
-                  {problem.calculationBasis && typeof problem.calculationBasis === "object"
-                    ? `（单位：${String(problem.calculationBasis.unit ?? "未记录")}，精度：${String(problem.calculationBasis.precision ?? "未记录")}，规则版本：${String(problem.calculationBasis.rule_version ?? "未记录")}）`
-                    : ""}
-                  。
-                </div>
-              ) : null}
-            </div>
-          ) : null}
+          {verticalGroups.map((group, idx) => (
+            <VerticalCalculationTable
+              key={group.relationId}
+              problem={problem}
+              group={group}
+              selectedKey={selectedEvidenceRefKey}
+              onSelect={onSelectEvidenceRef}
+              defaultOpen={!isReference && (verticalGroups.length === 1 || idx === 0)}
+              attachTestId={horizontalGroups.length === 0 && idx === 0}
+            />
+          ))}
+        </div>
+      ) : structuredBreakdown ? (
+        <div className="mt-1">
+          <StructuredBreakdownPanel problem={problem} onSelect={onSelectEvidenceRef} onSelectPage={onSelectPage} />
         </div>
       ) : null}
 
-      {problem.expenditureContext ? (
-        <ExpenditureContextTable context={problem.expenditureContext} selectedKey={selectedEvidenceRefKey} onSelect={onSelectEvidenceRef} />
-      ) : groups.map((group) => (
-        <CalculationDetails
-          key={group.relationId}
-          problem={problem}
-          group={group}
-          selectedKey={selectedEvidenceRefKey}
-          onSelect={onSelectEvidenceRef}
-        />
-      ))}
-      {missingOperands ? (
-        <p className="mb-4 text-[0.8em] leading-relaxed text-slate-500" data-testid={`gbc-review-calc-missing-${problem.id}`}>
-          本条规则未列出参与计算的各项金额，请在原文{problem.page ? `第 ${problem.page} 页` : ""}逐项核对。
-        </p>
+      {showTopComparisonBox && comparison ? (
+        <div data-testid={`gbc-review-issue-explanation-${problem.id}`}>
+          {compactComparison ? (
+            <div className="gbc-cmp mb-3 grid grid-cols-3 rounded-lg border border-border bg-surface-50" aria-label="金额对照">
+              {comparison.labels.map((label, index) => (
+                <div key={label} className={`gbc-cmp-cell px-3 py-2 ${index > 0 ? "border-l border-border" : ""}`}>
+                  <div className="text-xs text-slate-500">{label}</div>
+                  <div
+                    className={`gbc-cmp-val mt-0.5 break-all text-[20px] font-bold tabular-nums ${
+                      index === 2 ? "text-danger-700" : "text-slate-900"
+                    }`}
+                  >
+                    {comparison.values[index]}
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="mb-3 space-y-1 rounded-lg border border-border bg-surface-50 px-3 py-2 text-[13px] text-slate-700">
+              {comparison.labels.map((label, index) => (
+                <div key={label}>
+                  <span className="text-slate-500">{label}：</span>
+                  <span className={index === 2 ? "font-semibold text-danger-700" : "font-medium"}>{comparison.values[index]}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
       ) : null}
-      {looseRoundingCases.map((roundingCase) => (
-        <p key={roundingCase.relationId} className="mb-3 rounded-md border border-warning-200 bg-warning-50 px-3 py-2 text-[0.85em] leading-relaxed text-slate-700">
-          {roundingCase.summary}
-        </p>
-      ))}
 
-      {problem.snippet || evidenceRefs.length > 0 ? (() => {
-        const verified = problem.sourceIdentityVerified === true;
-        const everyRefHasQuote = evidenceRefs.length > 0 && evidenceRefs.every((ref) => Boolean(ref.quoteText));
-        return (
-          <section className="mb-5">
-            <h3 className={SECTION_TITLE}>{evidenceExcerptLabel(verified)}</h3>
-            {/* 只有一处证据，或每条证据都已经带有各自的原文摘录时，不再在上方重复放一次整段引文。 */}
-            {problem.snippet && evidenceRefs.length !== 1 && !everyRefHasQuote ? (
-              <div className="mb-2 rounded-md bg-surface-100 px-3 py-2 text-[0.9em] leading-relaxed text-slate-700">{quote}</div>
-            ) : null}
-            {evidenceRefs.length > 0 ? (
-              <div className="grid gap-1.5">
-                {evidenceRefs.map((ref, index) => {
-                  const display = buildEvidenceRefDisplay(ref, evidenceRefs.length, quote, verified);
-                  // 位置文字只有页码时不重复显示（下方已有页码）。
-                  const location = /^第 \d+ 页$/.test(ref.locationText) ? "" : ref.locationText.replace(/^第 \d+ 页 · /, "");
-                  const detail = [`第 ${ref.page} 页`, ref.bbox ? "精确定位" : "", location].filter(Boolean).join(" · ");
-                  return (
-                    <button
-                      key={ref.key}
-                      type="button"
-                      onClick={() => onSelectEvidenceRef?.(ref.key)}
-                      aria-pressed={selectedEvidenceRefKey === ref.key}
-                      data-testid={`gbc-review-evidence-ref-${problem.id}-${ref.key}`}
-                      className={`grid w-full grid-cols-[1.6em_minmax(0,1fr)] items-start gap-2 rounded-md border px-2.5 py-2 text-left transition-colors ${
-                        selectedEvidenceRefKey === ref.key ? "border-primary-500 bg-primary-50" : "border-border hover:bg-surface-50"
-                      }`}
-                      title={`定位到原文：${[display.roleLabel, detail].filter(Boolean).join(" · ")}`}
-                    >
-                      <span className="mt-0.5 grid h-[1.6em] w-[1.6em] place-items-center rounded bg-surface-100 text-[0.75em] text-slate-500">{String.fromCharCode(65 + (index % 26))}</span>
-                      <span className="min-w-0">
-                        {display.heading ? (
-                          <span className="block break-words text-[0.76em] font-medium text-slate-600">{display.heading}</span>
-                        ) : null}
-                        <span className="block break-words text-[0.88em] leading-relaxed text-slate-800">{display.body}</span>
-                        <span className="block break-words text-[0.72em] leading-relaxed text-slate-500">{detail} ↖</span>
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            ) : null}
-          </section>
-        );
-      })() : null}
+      {relatedRootCauses && relatedRootCauses.length > 0 ? (
+        <div className="mb-3 space-y-1.5 rounded-lg border border-warning-200 bg-warning-50 px-3 py-2 text-xs text-warning-900" data-testid="gbc-review-root-cause-links">
+          {relatedRootCauses.map((link) => (
+            <div key={link.problemId} className="flex flex-wrap items-center justify-between gap-2">
+              <span className="min-w-0 flex-1 leading-relaxed">
+                <strong className="font-semibold">{link.relation === "cause" ? "关联根因线索：" : "关联影响线索："}</strong>
+                {link.summary}
+              </span>
+              {onSelectRelatedProblem ? (
+                <button
+                  type="button"
+                  onClick={() => onSelectRelatedProblem(link.problemId)}
+                  className="shrink-0 rounded border border-warning-300 bg-white px-2 py-0.5 font-medium text-warning-800 hover:bg-warning-100"
+                >
+                  查看第 {link.num} 条 →
+                </button>
+              ) : null}
+            </div>
+          ))}
+        </div>
+      ) : null}
 
-      {problem.suggestion ? (
-        <section className="mb-5 rounded-md bg-primary-50 px-3.5 py-3">
-          <h3 className="mb-1 text-[0.8em] font-semibold text-primary-700">处理建议</h3>
-          <p className="whitespace-pre-line text-[0.88em] leading-relaxed text-slate-700">{problem.suggestion}</p>
+      {/* 第二段：可点击原文证据 A/B/C（仅在有非计算明细的独立证据，或没有计算明细时显示，避免孤立 A 框重复） */}
+      {evidenceRefs.length > 0 || (!hasCalculationDetails && problem.snippet) ? (
+        <section className="mb-3">
+          <div className="mb-1.5 text-xs font-bold tracking-wide text-slate-500">
+            原文证据（点击在左侧原文定位）
+          </div>
+          {evidenceRefs.length > 0 ? (
+            <div className="space-y-1.5">
+              {visibleEvidenceRefs.map((ref, index) => {
+                const display = buildEvidenceRefDisplay(ref, evidenceRefs.length, quote, verified);
+                const location = /^第 \d+ 页$/.test(ref.locationText) ? "" : ref.locationText.replace(/^第 \d+ 页 · /, "");
+                const locText = [`第 ${ref.page} 页`, location].filter(Boolean).join(" · ");
+                const letter = formatEvidenceBadgeLabel(index, evidenceRefs.length);
+                const isSelected = selectedEvidenceRefKey === ref.key;
+                return (
+                  <button
+                    key={ref.key}
+                    type="button"
+                    onClick={() => onSelectEvidenceRef?.(ref.key)}
+                    aria-pressed={isSelected}
+                    data-testid={`gbc-review-evidence-ref-${problem.id}-${ref.key}`}
+                    className={`gbc-ev-btn grid w-full grid-cols-[22px_1fr] items-start gap-2 rounded-md border px-2.5 py-1.5 text-left text-[13px] transition-colors ${
+                      isSelected
+                        ? "border-info-600 bg-info-50"
+                        : "border-border bg-white hover:border-info-600 hover:bg-info-50"
+                    }`}
+                  >
+                    <span className="mt-0.5 grid h-5 min-w-[20px] place-items-center rounded bg-info-600 px-1 text-[11px] font-bold text-white">
+                      {letter}
+                    </span>
+                    <span className="min-w-0">
+                      {display.heading ? (
+                        <span className="block text-[11.5px] font-medium text-slate-600">{display.heading}</span>
+                      ) : null}
+                      <span className="block break-words font-serif leading-relaxed text-slate-800">{display.body}</span>
+                      <span className="block text-[11px] text-slate-500">{locText} ↗</span>
+                    </span>
+                  </button>
+                );
+              })}
+              {evidenceRefs.length > 6 ? (
+                <button
+                  type="button"
+                  onClick={() => setShowAllEvidenceRefs((prev) => !prev)}
+                  className="inline-flex items-center gap-1 rounded border border-border bg-surface-50 px-2.5 py-1 text-xs font-medium text-primary-700 hover:bg-primary-50"
+                >
+                  {showAllEvidenceRefs ? (
+                    <>收起部分证据 <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" /></>
+                  ) : (
+                    <>展开其余 {evidenceRefs.length - 4} 处证据（共 {evidenceRefs.length} 处） <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" /></>
+                  )}
+                </button>
+              ) : null}
+            </div>
+          ) : (
+            <div className="grid grid-cols-[22px_1fr] items-start gap-2 rounded-md border border-border bg-white px-2.5 py-1.5 text-[13px] text-slate-700">
+              <span className="mt-0.5 grid h-5 w-5 place-items-center rounded bg-info-600 text-[11px] font-bold text-white">
+                A
+              </span>
+              <span className="min-w-0">
+                <span className="block break-words font-serif leading-relaxed text-slate-800">{quote}</span>
+                {problem.page ? <span className="block text-[11px] text-slate-500">第 {problem.page} 页 ↗</span> : null}
+              </span>
+            </div>
+          )}
         </section>
       ) : null}
 
+      <section className="gbc-sugg my-3 rounded-lg bg-primary-50 px-3 py-2.5 text-[13.5px] leading-[1.6]">
+        <b className="mb-0.5 block text-xs text-primary-700">修改建议</b>
+        <p className="whitespace-pre-line text-slate-700">{humanizeSuggestion(problem)}</p>
+      </section>
+
+      {/* 科目名称不一致导致的金额人工补核（仅存在关联核对时显示） */}
       {unfinishedChecksLink ? (
         <section
-          className="mb-5 rounded-md border border-border bg-surface-50 px-3.5 py-3 text-[0.86em]"
+          className="mb-3 rounded-lg border border-border bg-surface-50 px-3 py-2.5 text-xs"
           data-testid="gbc-review-linked-unfinished"
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="font-semibold text-slate-800">
+            <span
+              className="font-semibold text-slate-800"
+              data-testid={problem.ruleId === "V33-227" ? undefined : "gbc-review-amount-check-status"}
+              data-amount-check-state={allLinkedManualResolved ? "resolved" : "pending"}
+            >
               {allLinkedManualResolved
-                ? (problem.ruleId === "V33-227"
-                    ? `影响金额自动核对 · 已完成 ${resolvedManualGroups.length} 项人工核对`
-                    : `受此问题影响的 ${resolvedManualGroups.length} 项核对已完成人工表态`)
+                ? `已完成 ${resolvedManualGroups.length} 项人工核对`
                 : hasPartialManualResolved
-                  ? (problem.ruleId === "V33-227"
-                      ? `影响金额自动核对 · 还有 ${pendingManualGroups.length} 项核对未完成（已完成 ${resolvedManualGroups.length} 项）`
-                      : `受此问题影响，还有 ${pendingManualGroups.length} 项核对未完成（已完成 ${resolvedManualGroups.length} 项）`)
-                  : (problem.ruleId === "V33-227"
-                      ? `影响金额自动核对 · 有 ${unfinishedChecksLink.count} 项核对未完成`
-                      : `受此问题影响，有 ${unfinishedChecksLink.count} 项核对未完成`)}
-            </h3>
+                  ? `还有 ${pendingManualGroups.length} 项核对未完成`
+                  : `有 ${unfinishedChecksLink.count} 项核对未完成`}
+            </span>
+            <button type="button" onClick={unfinishedChecksLink.open} className="font-medium text-primary-700 hover:underline">
+              查看受影响的 {unfinishedChecksLink.count} 项核对 →
+            </button>
           </div>
-          {problem.ruleId === "V33-227" ? (
-            <p className="mt-1 text-[0.9em] leading-relaxed text-slate-600">
-              {allLinkedManualResolved
-                ? "因说明与表格的科目名称存在实质差异，系统此前未自动绑定核对；涉及条目的表文金额已完成人工表态，可在下方查看记录或撤销。"
-                : hasPartialManualResolved
-                  ? `因说明与表格的科目名称存在实质差异，系统拒绝按相似名称猜测对应表行，仍有 ${pendingManualGroups.length} 项表文金额待人工核对。`
-                  : "因说明与表格的科目名称存在实质差异，系统拒绝按相似名称猜测对应表行，涉及条目的表文金额尚未自动核对。"}
-            </p>
-          ) : null}
           {unfinishedChecksLink.groups && unfinishedChecksLink.groups.length > 0 ? (
-            <div className="mt-2.5 space-y-2">
+            <div className="mt-2 space-y-1.5">
               {unfinishedChecksLink.groups.map((ctx) => {
-                const { group, mode, records, unhandledRecords, handledLabel, handledNote } = ctx;
+                const { group, mode, records, handledLabel, handledNote } = ctx;
                 const isBusy = submittingUnfinishedGroupId === group.id;
-                const titleLabel = [group.page ? `第 ${group.page} 页` : null, group.subject || group.title]
-                  .filter(Boolean)
-                  .join(" · ");
                 return (
                   <div
                     key={group.id}
-                    className="rounded-md border border-border bg-white px-3 py-2.5 text-slate-700"
+                    className="rounded border border-border bg-white px-2.5 py-2 text-slate-700"
                     data-testid={`gbc-review-linked-group-${group.id}`}
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="font-medium text-slate-900">{titleLabel}</span>
+                      <span className="font-medium text-slate-800">
+                        {group.page ? `第 ${group.page} 页 · ` : ""}{group.subject || group.title}
+                      </span>
                       {handledLabel ? (
-                        <span className="rounded bg-success-50 px-1.5 py-0.5 text-[0.85em] font-medium text-success-700">
-                          已核对 · {handledLabel}
+                        <span className="rounded bg-success-50 px-1.5 py-0.5 text-[11px] text-success-700">
+                          已完成金额核对（{handledLabel}）{handledNote ? ` · ${handledNote}` : ""}
                         </span>
-                      ) : mode === "manual_required" ? (
-                        <span className="rounded bg-warning-50 px-1.5 py-0.5 text-[0.85em] font-medium text-warning-700">
-                          需同步人工核对
-                        </span>
-                      ) : mode === "covered_by_issue" ? (
-                        <span className="rounded bg-info-50 px-1.5 py-0.5 text-[0.85em] font-medium text-info-700">
-                          已并入本问题
-                        </span>
-                      ) : (
-                        <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[0.85em] text-slate-600">
-                          参考提示
-                        </span>
-                      )}
+                      ) : null}
                     </div>
                     {group.plainReason ? (
-                      <p className="mt-1 text-[0.9em] leading-relaxed text-slate-600">{group.plainReason}</p>
+                      <p className="mt-1 text-[11.5px] leading-relaxed text-slate-500">{group.plainReason}</p>
                     ) : null}
-                    {mode === "covered_by_issue" ? (
-                      <p className="mt-2 rounded bg-info-50 px-2.5 py-1.5 text-[0.88em] text-info-700">
-                        无需重复确认：处理完本问题后，该项核对将自动办结。
-                      </p>
-                    ) : mode === "manual_required" && records.length > 0 ? (
-                      <div className="mt-2 space-y-1.5 border-t border-border pt-2">
-                        {handledLabel ? (
-                          <div className="flex flex-wrap items-center justify-between gap-2 text-[0.9em]">
-                            <span className="text-success-700">
-                              已完成金额核对（{handledLabel}）{handledNote ? `：${handledNote}` : ""}
-                            </span>
-                            {!readOnly && onUndoUnfinishedGroupDecision ? (
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                data-testid={`gbc-inline-unfinished-undo-${group.id}`}
-                                onClick={() => onUndoUnfinishedGroupDecision(ctx)}
-                                className="text-[0.92em] text-slate-500 hover:text-slate-800 hover:underline disabled:opacity-50"
-                              >
-                                {isBusy ? "处理中…" : "撤销表态"}
-                              </button>
-                            ) : null}
-                          </div>
-                        ) : !readOnly && onStartUnfinishedGroupDecision ? (
+                    {mode === "manual_required" && records.length > 0 && !readOnly ? (
+                      <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                        {handledLabel && onUndoUnfinishedGroupDecision ? (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            data-testid={`gbc-inline-unfinished-undo-${group.id}`}
+                            onClick={() => onUndoUnfinishedGroupDecision(ctx)}
+                            className="text-slate-500 hover:underline"
+                          >
+                            撤销表态
+                          </button>
+                        ) : onStartUnfinishedGroupDecision ? (
                           <>
-                            <p className="text-[0.88em] leading-relaxed text-slate-500">
-                              对照左侧原页核对对应金额后，可在此直接表态（与「核对未完成」同步生效，无需切页重复确认）：
-                            </p>
-                            <div className="flex flex-wrap items-center gap-2">
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                data-testid={`gbc-inline-unfinished-decide-ok-${group.id}`}
-                                onClick={() => onStartUnfinishedGroupDecision(ctx, "verified_ok")}
-                                className="rounded border border-primary-600 bg-primary-600 px-2.5 py-1 text-[0.88em] font-medium text-white hover:bg-primary-700 disabled:cursor-not-allowed disabled:opacity-50"
-                              >
-                                核对无误
-                              </button>
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                data-testid={`gbc-inline-unfinished-decide-issue-${group.id}`}
-                                onClick={() => onStartUnfinishedGroupDecision(ctx, "verified_issue")}
-                                className="rounded border border-border bg-white px-2.5 py-1 text-[0.88em] font-medium text-slate-700 hover:bg-surface-100 disabled:cursor-not-allowed disabled:opacity-50"
-                              >
-                                确认有问题
-                              </button>
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                data-testid={`gbc-inline-unfinished-decide-na-${group.id}`}
-                                onClick={() => onStartUnfinishedGroupDecision(ctx, "not_applicable")}
-                                className="rounded border border-border bg-white px-2.5 py-1 text-[0.88em] font-medium text-slate-700 hover:bg-surface-100 disabled:cursor-not-allowed disabled:opacity-50"
-                              >
-                                不适用
-                              </button>
-                              {group.page ? (
-                                <button
-                                  type="button"
-                                  onClick={ctx.locate}
-                                  className="ml-auto text-[0.88em] text-primary-700 hover:underline"
-                                >
-                                  定位第 {group.page} 页原文 ↖
-                                </button>
-                              ) : null}
-                            </div>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              data-testid={`gbc-inline-unfinished-decide-ok-${group.id}`}
+                              onClick={() => onStartUnfinishedGroupDecision(ctx, "verified_ok")}
+                              className="rounded bg-primary-600 px-2 py-0.5 text-white hover:bg-primary-700"
+                            >
+                              核对无误
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              data-testid={`gbc-inline-unfinished-decide-issue-${group.id}`}
+                              onClick={() => onStartUnfinishedGroupDecision(ctx, "verified_issue")}
+                              className="rounded border border-border px-2 py-0.5 hover:bg-surface-100"
+                            >
+                              确认有问题
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              data-testid={`gbc-inline-unfinished-decide-na-${group.id}`}
+                              onClick={() => onStartUnfinishedGroupDecision(ctx, "not_applicable")}
+                              className="rounded border border-border px-2 py-0.5 hover:bg-surface-100"
+                            >
+                              不适用
+                            </button>
                           </>
-                        ) : readOnly ? (
-                          <p className="text-[0.88em] text-slate-500">
-                            {unhandledRecords.length > 0
-                              ? "历史版本或未开始复核状态下仅供查看，开始复核后可在此直接表态。"
-                              : "当前为只读状态。"}
-                          </p>
                         ) : null}
                       </div>
                     ) : null}
@@ -671,50 +714,82 @@ export function IssueCard({
               })}
             </div>
           ) : null}
-          <button
-            type="button"
-            className="mt-2.5 text-sm font-medium text-primary-700 hover:underline"
-            onClick={unfinishedChecksLink.open}
-          >
-            {allLinkedManualResolved
-              ? `查看关联的 ${unfinishedChecksLink.count} 项核对记录 →`
-              : `查看受影响的 ${unfinishedChecksLink.count} 项核对 →`}
-          </button>
-        </section>
-      ) : cascadedChecks && cascadedChecks.length > 0 ? (
-        <section className="mb-5 border-t border-border pt-3" data-testid="gbc-review-cascaded-checks">
-          <h3 className={SECTION_TITLE}>受此问题影响，以下 {cascadedChecks.length} 项核对未能自动进行</h3>
-          <p className="mb-1.5 text-[0.82em] text-slate-500">无需单独处理：补齐或更正本问题涉及的表格或说明内容后重新检查即可。</p>
-          <ul className="list-disc space-y-0.5 pl-5 text-[0.88em] leading-relaxed text-slate-700">
-            {cascadedChecks.map((check) => (
-              <li key={check.obligation_id}>
-                <span>{check.title}</span>
-                {problem.ruleId === "V33-227" ? (
-                  <span className="mt-0.5 block text-[0.9em] text-slate-500">
-                    因科目名称不一致，该条目对应金额尚未自动绑定核对；修正名称时请同步复核说明与表格金额。
-                  </span>
-                ) : null}
-              </li>
-            ))}
-          </ul>
         </section>
       ) : null}
 
-      {workflowInherited ? <p className="mb-4 border-t border-border pt-3 text-[0.85em] text-slate-600" data-testid="gbc-inherited-decision">已沿用历史复核决定：原件和核对依据未变。</p> : null}
-      {ignoreReason && workflowStatus === "no_issue" ? (
-        <section className="mb-4 border-t border-border pt-3" data-testid="gbc-review-ignore-record">
-          <h3 className={SECTION_TITLE}>忽略记录</h3>
-          <p className="whitespace-pre-line break-words text-[0.88em] leading-relaxed text-slate-700">
-            理由：{ignoreReason.label}{ignoreReason.detail ? `\n说明：${ignoreReason.detail}` : ""}
-          </p>
-        </section>
+      <details className="gbc-fold border-t border-border py-2 text-[13px]" data-testid={`gbc-review-basis-${problem.id}`}>
+        <summary className="cursor-pointer font-semibold text-slate-600 hover:text-slate-900">检查依据</summary>
+        <div className="mt-2 grid grid-cols-[76px_1fr] gap-x-2 gap-y-1 text-[12.5px] text-slate-600">
+          <div className="text-slate-400">检查规则</div>
+          <div>
+            {problem.check || problem.ruleId || "未记录"}
+            {problem.ruleId && problem.check !== problem.ruleId ? `（${problem.ruleId}）` : ""}
+            {problem.relatedRuleIds && problem.relatedRuleIds.length > 1
+              ? ` · 同源：${problem.relatedRuleIds.join("、")}`
+              : ""}
+          </div>
+          <div className="text-slate-400">发现方式</div>
+          <div>{sources}</div>
+          {problem.tableOrSection ? (
+            <>
+              <div className="text-slate-400">表/章节</div>
+              <div>{problem.tableOrSection}</div>
+            </>
+          ) : null}
+          <div className="text-slate-400">判定口径</div>
+          <div>
+            {problem.amountsProvenance === "model_claimed_not_verified"
+              ? "模型声称，尚未经程序核实，请人工对照原页核对。"
+              : `${problem.amountsProvenance === "program_calculated" ? "程序按已定位事实计算 · " : ""}${
+                  problem.calculationBasis && typeof problem.calculationBasis === "object"
+                    ? `单位：${String(problem.calculationBasis.unit ?? "万元")}，精度：${String(problem.calculationBasis.precision ?? "两位小数")}，规则版本：${String(problem.calculationBasis.rule_version ?? "v3_3_portable")}`
+                    : "金额统一换算为万元后比较，默认容差 0.01 万元。"
+                }`}
+          </div>
+        </div>
+        {cascadedChecks && cascadedChecks.length > 0 ? (
+          <div className="mt-2 border-t border-border pt-2 text-xs text-slate-500" data-testid="gbc-review-cascaded-checks">
+            受此问题影响未自动进行的核对（{cascadedChecks.length} 项）：
+            {cascadedChecks.map((c) => c.title).join("；")}
+          </div>
+        ) : null}
+      </details>
+
+      {/* 处理记录 */}
+      {isConfirmed ? (
+        <div className="mt-2.5 rounded-lg bg-success-50 px-3 py-2 text-[13px] text-success-700">
+          ✓ {workflowStatus === "in_package" ? "已确认并加入整改包" : "已确认是问题"}
+          {workflowRecord?.decision_actor ? ` · ${workflowRecord.decision_actor}` : ""}
+          {workflowInherited ? "（沿用同源历史判定）" : ""}
+        </div>
       ) : null}
+
+      {isIgnored ? (
+        <div className="mt-2.5 rounded-lg bg-surface-100 px-3 py-2 text-[13px] text-slate-600" data-testid="gbc-review-ignore-record">
+          {workflowRecord?.batch_id ? (
+            <div>
+              已由 {workflowRecord.decision_actor || "复核人"} 批量判为误报
+              {workflowRecord.batch_size ? `（同类 ${workflowRecord.batch_size} 条一起判定）` : ""}
+              {workflowRecord.reason_code ? ` · 理由：${ignoreReasonLabel(workflowRecord.reason_code)}` : ""}
+            </div>
+          ) : (
+            <div>
+              ✗ 已判为误报
+              {workflowRecord?.decision_actor ? ` · ${workflowRecord.decision_actor}` : ""}
+              {ignoreReason ? ` · 理由：${ignoreReason.label}` : workflowRecord?.reason_code ? ` · 理由：${ignoreReasonLabel(workflowRecord.reason_code)}` : ""}
+            </div>
+          )}
+          {ignoreReason?.detail ? <div className="mt-0.5 text-xs text-slate-500">说明：{ignoreReason.detail}</div> : null}
+        </div>
+      ) : null}
+
       {userNote ? (
-        <section className="mb-4 border-t border-border pt-3" data-testid="gbc-review-note-record">
-          <h3 className={SECTION_TITLE}>补充意见</h3>
-          <p className="whitespace-pre-line break-words text-[0.88em] leading-relaxed text-slate-700">{userNote}</p>
-        </section>
+        <div className="mt-2 rounded-lg border border-border bg-surface-50 px-3 py-2 text-[12.5px] text-slate-700" data-testid="gbc-review-note-record">
+          <span className="font-semibold text-slate-500">备注：</span>
+          <span className="whitespace-pre-line">{userNote}</span>
+        </div>
       ) : null}
+      </div>
     </article>
   );
 }
@@ -726,28 +801,31 @@ export interface IssueDecisionNoticeView {
 }
 
 export interface IssueDecisionFooterProps {
-  /** 队列已空时为 null：只留下撤销提示与下一步引导。 */
   problem: Problem | null;
   workflowStatus: string | null;
   showActions: boolean;
-  /** 不能提交判定时的说明（预览、失效、历史、已完成）。 */
+  isReference?: boolean;
   readOnlyHint?: { text: string; invalidatedReason: string | null; completed?: boolean } | null;
   savedAtText?: string | null;
   isSubmitting: boolean;
   onAction: (action: IssueWorkflowAction) => void;
-  /** 「未能自动核对」条目的三个结论（及置回待处理），提交到补核接口。 */
   onObligationDecision?: (decision: ObligationDecision) => void;
   onConfirmUnit?: (problem: Problem) => void;
   confirmUnitBusy?: boolean;
   notice: IssueDecisionNoticeView | null;
   nextStep?: { label: string; onClick: () => void } | null;
+  canMovePrev?: boolean;
+  canMoveNext?: boolean;
+  onMovePrev?: () => void;
+  onMoveNext?: () => void;
 }
 
-/** 操作栏固定在解释区底部：长解释滚动时按钮不会被推出视野；不能操作时说明原因。 */
+/** 右栏底部固定两行操作栏（对齐 Plan A Demo）。 */
 export function IssueDecisionFooter({
   problem,
   workflowStatus,
   showActions,
+  isReference = false,
   readOnlyHint,
   savedAtText,
   isSubmitting,
@@ -755,124 +833,193 @@ export function IssueDecisionFooter({
   onObligationDecision,
   onConfirmUnit,
   confirmUnitBusy = false,
-  notice,
-  nextStep,
+  canMovePrev = false,
+  canMoveNext = false,
+  onMovePrev,
+  onMoveNext,
 }: IssueDecisionFooterProps) {
-  const isConfirmed = workflowStatus === "confirmed";
+  const isConfirmed = workflowStatus === "confirmed" || workflowStatus === "in_package";
   const isIgnored = workflowStatus === "no_issue";
-  const actions = problem && showActions;
-  const obligation = isObligationProblem(problem);
-  if (!actions && !readOnlyHint && !notice && !nextStep && !savedAtText) return null;
+  const isDecided = isConfirmed || isIgnored;
+  const obligation = problem ? isObligationProblem(problem) : false;
+  const isAiCandidate = problem ? isAiCandidateProblem(problem) : false;
+  const displaySev = problem ? effectiveDisplaySeverity(problem) : "manual_review";
+  const isManualReview = isAiCandidate
+    ? displaySev === "manual_review"
+    : problem?.reviewKind === "manual_review";
+  const effectiveIsReference = Boolean(isReference && !(problem && canReviewProblem(problem)));
+  const actions = Boolean(problem && showActions);
+
   return (
-    <footer className="shrink-0 space-y-1.5 border-t border-border bg-white px-4 py-2" data-testid="gbc-review-decision-footer">
+    <footer
+      className="gbc-actionbar shrink-0 border-t border-border bg-white px-3.5 py-2.5"
+      data-testid="gbc-review-decision-footer"
+    >
       {readOnlyHint ? (
-        <p className="text-xs leading-relaxed text-slate-600" data-testid={readOnlyHint.completed ? "gbc-review-readonly-hint" : "gbc-review-preview-notice"}>
+        <p
+          className="mb-2 text-xs leading-relaxed text-slate-600"
+          data-testid={readOnlyHint.completed ? "gbc-review-readonly-hint" : "gbc-review-preview-notice"}
+        >
           {readOnlyHint.invalidatedReason ? (
-            <span className="font-medium text-warning-700" data-testid="gbc-review-invalidated-notice">{readOnlyHint.invalidatedReason}。</span>
+            <span className="font-medium text-warning-700" data-testid="gbc-review-invalidated-notice">
+              {readOnlyHint.invalidatedReason}。
+            </span>
           ) : null}
           {readOnlyHint.text}
         </p>
       ) : null}
-      {notice || nextStep || (!actions && savedAtText) ? (
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]">
-          {notice ? (
-            <span role="status" className="flex min-w-0 items-center gap-1.5 text-success-700" data-testid="gbc-review-decision-notice">
-              <span className="min-w-0 truncate" title={notice.text}>{notice.text}</span>
-              {notice.canUndo ? (
-                <button type="button" onClick={notice.onUndo} disabled={isSubmitting} data-testid="gbc-review-undo" className="shrink-0 font-medium underline disabled:cursor-not-allowed disabled:opacity-50">撤销</button>
-              ) : null}
-            </span>
-          ) : null}
-          {nextStep ? (
-            <button type="button" onClick={nextStep.onClick} className="font-medium text-primary-700 hover:underline" data-testid="gbc-review-next-step">{nextStep.label}</button>
-          ) : null}
-          {/* 队列处理完没有按钮行时，保存时间放在这一行。 */}
-          {!actions && savedAtText ? <span className="ml-auto text-slate-400" data-testid="gbc-review-status-bar-saved-at">{savedAtText}</span> : null}
-        </div>
-      ) : null}
-      {actions && obligation ? (
-        <div className="flex flex-wrap items-center gap-2" data-testid="gbc-review-obligation-actions">
-          {(Object.keys(OBLIGATION_DECISION_LABELS) as Array<keyof typeof OBLIGATION_DECISION_LABELS>).map((decision, index) => (
-            <button
-              key={decision}
-              type="button"
-              onClick={() => onObligationDecision?.(decision)}
-              disabled={isSubmitting || workflowStatus === decision}
-              data-testid={`gbc-review-obligation-${decision}-${problem.id}`}
-              className={index === 0
-                ? "rounded-md border border-primary-600 bg-primary-600 px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-primary-700 disabled:cursor-not-allowed disabled:opacity-50"
-                : "rounded-md border border-border bg-white px-3.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-surface-100 disabled:cursor-not-allowed disabled:opacity-50"}
-            >
-              {OBLIGATION_DECISION_LABELS[decision]}
-            </button>
-          ))}
-          {workflowStatus ? (
-            <button
-              type="button"
-              onClick={() => onObligationDecision?.("pending")}
-              disabled={isSubmitting}
-              data-testid={`gbc-review-obligation-pending-${problem.id}`}
-              className="rounded-md border border-border px-3 py-1.5 text-xs text-slate-600 hover:bg-surface-100 disabled:cursor-not-allowed disabled:opacity-60"
-            >恢复待处理</button>
-          ) : null}
-          {savedAtText ? <span className="ml-auto text-[11px] text-slate-400" data-testid="gbc-review-status-bar-saved-at">{savedAtText}</span> : null}
-        </div>
-      ) : actions ? (
-        <div className="flex flex-wrap items-center gap-2">
-          {problem.ruleId === "CMM-011"
-            && `${problem.title} ${problem.description}`.includes("缺少单位")
-            && onConfirmUnit ? (
-            <button
-              type="button"
-              onClick={() => onConfirmUnit(problem)}
-              disabled={isSubmitting || confirmUnitBusy}
-              data-testid={`gbc-review-confirm-unit-${problem.id}`}
-              className="rounded-md border border-info-300 bg-info-50 px-3.5 py-1.5 text-xs font-medium text-info-700 transition-colors hover:bg-info-100 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              {confirmUnitBusy ? "提交中…" : "校正正文读数/单位并重算"}
-            </button>
-          ) : null}
-          <button
-            type="button"
-            onClick={() => onAction("confirm")}
-            disabled={isSubmitting || isConfirmed}
-            data-testid={`gbc-review-issue-confirm-${problem.id}`}
-            className="rounded-md border border-primary-600 bg-primary-600 px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-primary-700 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            确认问题
-          </button>
-          <button
-            type="button"
-            onClick={() => onAction("ignore")}
-            disabled={isSubmitting || isIgnored}
-            data-testid={`gbc-review-issue-ignore-${problem.id}`}
-            className="rounded-md border border-border bg-white px-3.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-surface-100 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            忽略
-          </button>
-          <button
-            type="button"
-            onClick={() => onAction("note")}
-            disabled={isSubmitting}
-            data-testid={`gbc-review-issue-note-${problem.id}`}
-            className="rounded-md border border-border bg-white px-3.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-surface-100 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            补充意见
-          </button>
-          {isConfirmed || isIgnored ? (
+
+      {/* 第一行：主判定按钮 */}
+      {actions && problem ? (
+        obligation ? (
+          <div className="grid grid-cols-3 gap-2" data-testid="gbc-review-obligation-actions">
+            {(Object.keys(OBLIGATION_DECISION_LABELS) as Array<keyof typeof OBLIGATION_DECISION_LABELS>).map((decision, index) => (
+              <button
+                key={decision}
+                type="button"
+                onClick={() => onObligationDecision?.(decision)}
+                disabled={isSubmitting || workflowStatus === decision}
+                data-testid={`gbc-review-obligation-${decision}-${problem.id}`}
+                className={
+                  index === 0
+                    ? "rounded-md border border-primary-600 bg-primary-600 px-2.5 py-2 text-xs font-semibold text-white hover:bg-primary-700 disabled:opacity-50"
+                    : "rounded-md border border-border bg-white px-2.5 py-2 text-xs font-medium text-slate-700 hover:bg-surface-100 disabled:opacity-50"
+                }
+              >
+                {OBLIGATION_DECISION_LABELS[decision]}
+              </button>
+            ))}
+          </div>
+        ) : effectiveIsReference ? (
+          <div className="flex items-center justify-between text-xs text-slate-500">
+            <span>仅供参考，无需判定（不计入完成条件）</span>
+            {savedAtText ? <span data-testid="gbc-review-status-bar-saved-at">{savedAtText}</span> : null}
+          </div>
+        ) : isDecided ? (
+          <div className="grid grid-cols-2 gap-2">
             <button
               type="button"
               onClick={() => onAction("restore")}
               disabled={isSubmitting}
               data-testid={`gbc-review-issue-restore-${problem.id}`}
-              className="rounded-md border border-border px-3 py-1.5 text-xs text-slate-600 hover:bg-surface-100 disabled:cursor-not-allowed disabled:opacity-60"
-            >恢复待处理</button>
-          ) : null}
-          {savedAtText ? <span className="ml-auto text-[11px] text-slate-400" data-testid="gbc-review-status-bar-saved-at">{savedAtText}</span> : null}
+              className="rounded-md border border-border bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-surface-100 disabled:opacity-50"
+            >
+              改回待判定
+            </button>
+            {workflowStatus === "confirmed" || workflowStatus === "in_package" ? (
+              <button
+                type="button"
+                onClick={() => onAction("ignore")}
+                disabled={isSubmitting}
+                data-testid={`gbc-review-issue-ignore-${problem.id}`}
+                className="rounded-md border border-border bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-surface-100 disabled:opacity-50"
+              >
+                ✗ 误报，忽略
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => onAction("confirm")}
+                disabled={isSubmitting}
+                data-testid={`gbc-review-issue-confirm-${problem.id}`}
+                className="rounded-md border border-danger-600 bg-danger-600 px-3 py-2 text-xs font-semibold text-white hover:bg-danger-700 disabled:opacity-50"
+              >
+                ✓ 确认是问题
+              </button>
+            )}
+          </div>
+        ) : (
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => onAction("confirm")}
+              disabled={isSubmitting}
+              data-testid={`gbc-review-issue-confirm-${problem.id}`}
+              className="flex items-center justify-center gap-1.5 rounded-md border border-danger-600 bg-danger-600 px-3 py-2 text-[13.5px] font-semibold text-white transition-colors hover:bg-danger-700 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <span>✓ {isManualReview ? "核实有问题" : "确认是问题"}</span>
+              <kbd className="rounded border border-white/50 px-1 font-mono text-[11px] leading-4">C</kbd>
+            </button>
+            <button
+              type="button"
+              onClick={() => onAction("ignore")}
+              disabled={isSubmitting}
+              data-testid={`gbc-review-issue-ignore-${problem.id}`}
+              className="flex items-center justify-center gap-1.5 rounded-md border border-border bg-white px-3 py-2 text-[13.5px] font-semibold text-slate-700 transition-colors hover:bg-surface-100 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <span>✗ {isManualReview ? "核实无误" : "误报，忽略"}</span>
+              <kbd className="rounded border border-slate-300 px-1 font-mono text-[11px] leading-4 text-slate-500">I</kbd>
+            </button>
+          </div>
+        )
+      ) : !readOnlyHint ? (
+        <div className="text-xs text-slate-400">
+          {problem ? "当前为只读模式" : "请点击上方问题查看详情"}
         </div>
       ) : null}
+
+      {/* 第二行：备注 / 读数校正 / 上一条 · 下一条 */}
+      <div className="mt-2 flex items-center gap-2 text-xs">
+        {actions && problem && !obligation && !effectiveIsReference ? (
+          <button
+            type="button"
+            onClick={() => onAction("note")}
+            disabled={isSubmitting}
+            data-testid={`gbc-review-issue-note-${problem.id}`}
+            className="inline-flex items-center gap-1 rounded-md border border-border bg-white px-2.5 py-1 text-slate-700 hover:bg-surface-100 disabled:opacity-50"
+          >
+            <span>备注</span>
+            <kbd className="rounded border border-slate-300 px-1 font-mono text-[10px] leading-4 text-slate-400">N</kbd>
+          </button>
+        ) : null}
+
+        {actions && problem && problem.ruleId === "CMM-011"
+          && `${problem.title} ${problem.description}`.includes("缺少单位")
+          && onConfirmUnit ? (
+          <button
+            type="button"
+            onClick={() => onConfirmUnit(problem)}
+            disabled={isSubmitting || confirmUnitBusy}
+            data-testid={`gbc-review-confirm-unit-${problem.id}`}
+            className="rounded-md border border-info-200 bg-info-50 px-2.5 py-1 font-medium text-info-700 hover:bg-info-100 disabled:opacity-50"
+          >
+            {confirmUnitBusy ? "提交中…" : "校正正文单位"}
+          </button>
+        ) : null}
+
+        {savedAtText ? (
+          <span className="hidden truncate text-[11px] text-slate-400 xl:inline" data-testid="gbc-review-status-bar-saved-at">
+            {savedAtText}
+          </span>
+        ) : null}
+
+        <div className="ml-auto flex items-center gap-1">
+          <button
+            type="button"
+            onClick={onMovePrev}
+            disabled={!canMovePrev}
+            data-testid="gbc-review-issue-prev"
+            className="inline-flex items-center gap-1 rounded-md border border-border bg-white px-2.5 py-1 text-slate-700 hover:bg-surface-100 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            <span>‹ 上一条</span>
+            <kbd className="rounded border border-slate-300 px-1 font-mono text-[10px] leading-4 text-slate-400">K</kbd>
+          </button>
+          <button
+            type="button"
+            onClick={onMoveNext}
+            disabled={!canMoveNext}
+            data-testid="gbc-review-issue-next"
+            className="inline-flex items-center gap-1 rounded-md border border-border bg-white px-2.5 py-1 text-slate-700 hover:bg-surface-100 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            <span>下一条 ›</span>
+            <kbd className="rounded border border-slate-300 px-1 font-mono text-[10px] leading-4 text-slate-400">J</kbd>
+          </button>
+        </div>
+      </div>
     </footer>
   );
 }
 
+// Re-export unused imports guard
+export { getSeverityMeta, normalizeSeverityCode, type SeverityCode };
 export default IssueCard;

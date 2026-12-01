@@ -5,6 +5,7 @@ import time
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import ValidationError
 from api.auth_utils import require_admin, require_login
+from src.providers.base import LLMError
 from src.services import ai_model_settings as settings
 from src.services.audit_log import append_audit_event
 
@@ -64,11 +65,24 @@ async def test_ai_model(request: Request):
             timeout=test_timeout), timeout=test_timeout + 3)
         if not str(response.get("content") or "").strip():
             raise ValueError("empty_response")
-        return {"ok": True, "model": response.get("model"), "latency_ms": round((time.monotonic()-started)*1000), "message": "连接成功，已收到模型响应"}
+        return {"ok": True, "model": runtime["model"], "latency_ms": round((time.monotonic()-started)*1000), "message": "连接成功，已收到模型响应"}
     except asyncio.TimeoutError:
         return {"ok": False, "error_code": "timeout", "message": f"模型在 {runtime['timeout_s']} 秒内未返回响应，请提高超时设置或确认服务商状态。"}
     except Exception as exc:
-        code = str(getattr(getattr(exc, "error_type", None), "value", "connection_failed"))
-        messages = {"authentication": "密钥无效或没有访问权限", "model_not_found": "模型名称不存在或没有调用权限", "rate_limit": "服务限流，请稍后重试", "timeout": "连接超时", "quota_exceeded": "服务额度不足"}
-        # Remote errors can echo request headers. Expose a fixed message only.
-        return {"ok": False, "error_code": code, "message": messages.get(code, "连接失败，请检查 API 地址、密钥、模型名称与网络")}
+        messages = {
+            "authentication": "密钥无效或没有访问权限",
+            "model_not_found": "模型名称不存在或没有调用权限",
+            "rate_limit": "服务限流，请稍后重试",
+            "timeout": "连接超时",
+            "quota_exceeded": "服务额度不足",
+            "invalid_request": "请求参数不被该模型接受，请检查推理强度与最大输出设置",
+            "server_error": "模型服务返回服务端错误，请稍后重试",
+            "network_error": "无法连接模型服务，请检查 API 地址与网络",
+        }
+        # 上游响应可能回显请求密钥。浏览器只接收本地定义的诊断和数字状态码。
+        code = exc.error_type.value if isinstance(exc, LLMError) else "connection_failed"
+        status_code = exc.status_code if isinstance(exc, LLMError) else None
+        body = {"ok": False, "error_code": code, "message": messages.get(code, "连接失败，请检查 API 地址、密钥、模型名称与网络")}
+        if type(status_code) is int and 400 <= status_code < 600:
+            body["status"] = status_code
+        return body

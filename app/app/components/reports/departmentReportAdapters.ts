@@ -1,4 +1,5 @@
 import { countsFromJobs, type JobPageQuery, type JobPageView } from "../../../lib/jobListViews";
+import { matchesReportingYearFilter, reportingYearBucket, toReportingYear } from "../../../lib/reportingYear";
 import type { JobSummaryRecord } from "@/lib/uiAdapters";
 import type { OrganizationFilterOption } from "../workspace/OrganizationFilterSelect";
 import { organizationReportCountsFromJobs } from "./departmentDirectory";
@@ -85,9 +86,7 @@ export function filterDepartmentReports(
     const orgId = String(job.organization_id ?? "");
     if (filters.organizationId === "unassigned" ? Boolean(orgId)
       : filters.organizationId && !ids.has(orgId)) return false;
-    const year = typeof job.report_year === "number" && Number.isInteger(job.report_year) && job.report_year > 0
-      ? String(job.report_year) : "unknown";
-    if (filters.year && filters.year !== year) return false;
+    if (!matchesReportingYearFilter(job.report_year, job.report_kind, filters.year)) return false;
     const kind = job.report_kind === "budget" || job.report_kind === "final" ? job.report_kind : "unknown";
     if (filters.kind !== "all" && filters.kind !== kind) return false;
     return !keyword || [job.filename, job.organization_name, job.job_id]
@@ -95,14 +94,23 @@ export function filterDepartmentReports(
   });
 }
 
-export function groupReportsByFiscalYear<T extends { report_year?: number | null }>(jobs: T[]) {
+export function groupReportsByFiscalYear<T extends {
+  report_year?: number | null;
+  fiscal_year?: number | null;
+  reporting_year?: number | null;
+  report_kind?: string | null;
+}>(jobs: T[]) {
   const groups = new Map<string, T[]>();
   for (const job of jobs) {
-    const year = typeof job.report_year === "number" && Number.isInteger(job.report_year) && job.report_year > 0
-      ? String(job.report_year) : "unknown";
+    const ry = typeof job.reporting_year === "number" && Number.isInteger(job.reporting_year) && job.reporting_year > 0
+      ? job.reporting_year
+      : toReportingYear(job.fiscal_year ?? job.report_year, job.report_kind);
+    const year = ry !== null ? String(ry) : reportingYearBucket(job.fiscal_year ?? job.report_year, job.report_kind);
     const reports = groups.get(year) ?? [];
     reports.push(job);
     groups.set(year, reports);
   }
   return Array.from(groups.entries()).sort(([a], [b]) => a === "unknown" ? 1 : b === "unknown" ? -1 : Number(b) - Number(a));
 }
+
+export const groupReportsByReportingYear = groupReportsByFiscalYear;

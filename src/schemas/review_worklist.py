@@ -15,11 +15,16 @@ class ReviewWorklistItem(BaseModel):
     organization_name: Optional[str] = None
     department_name: Optional[str] = None
     fiscal_year: Optional[int] = None
+    reporting_year: Optional[int] = None
     report_kind: str = "unknown"
     review_status: str
     signoff_only: bool = False
     pending_findings: Optional[int] = None
     pending_checks: Optional[int] = None
+    total_findings: Optional[int] = None
+    decided_findings: Optional[int] = None
+    pending_by_severity: Dict[str, int] = Field(default_factory=dict)
+    pages: Optional[int] = None
     reviewer: Optional[str] = None
     reviewed_at: Optional[str] = None
     updated_at: Optional[str] = None

@@ -12,22 +12,26 @@
 from __future__ import annotations
 
 import re
+import unicodedata
+from bisect import bisect_left
 from collections import Counter, defaultdict
 from decimal import Decimal, InvalidOperation
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .annual_template_facts import normative_three_public_table_name
 from .checklist_support import (
     CJK,
+    _normalize_for_binding,
     compact,
-    display_envelope,
     display_half_unit,
     flat_span,
     is_toc_page,
     issue_at,
     iter_pages,
+    narrative_lines,
     page_flat,
     page_has_table,
+    page_narrative,
     report_kind,
     report_year,
     subject_scope,
@@ -36,6 +40,7 @@ from .checklist_support import (
 from .checklist_identity_rules import body_scope
 from .rule_outcome import RuleDeferred, RuleNotApplicable
 from src.services.fiscal_table_rules import ECONOMIC_CODES
+from src.services.pdf_page_extract import TablePageBody, extract_table_page_body
 from src.utils.narration import normalize_amount_punctuation
 from .rules_v33 import Document, Issue, Rule
 
@@ -44,7 +49,7 @@ _AMOUNT = r"(\d[\d,]*(?:\.\d+)?)"
 
 def _dec(text: str) -> Optional[Decimal]:
     try:
-        return Decimal(str(text).replace(",", ""))
+        return Decimal(unicodedata.normalize("NFKC", str(text)).replace(",", "").replace("−", "-"))
     except (InvalidOperation, ValueError):
         return None
 
@@ -59,14 +64,418 @@ def _envelope(count: int) -> Decimal:
 # ---------------------------------------------------------------------------
 
 _LIST_INTRO_RE = re.compile(r"(?:主要用于以下方面|主要用于以下几个方面|结构情况|构成情况|其中|包括)[:：]")
-_SHARE_RE = re.compile(r"占[^，,；;。%％\d]{0,14}?(\d+(?:\.\d+)?)\s*[%％]")
-_SHARE_NO_PERCENT_RE = re.compile(r"占[^，,；;。%％\d]{0,14}?\d+(?:\.\d+)?(?![\d.]|\s*[%％])")
+_SHARE_VALUE_LEAD = r"(?:为|是)?[:：]?"
+_OTHER_SHARE_BASE = r"(?:上年(?:度)?|去年(?:度)?|(?:年初|全年|调整后)?预算)(?:同期|数|额)?的?"
+_IMPLICIT_SHARE_ITEM = (
+    r"(?:^|(?<=[，,；;、]))(?!(?:同比|上年|去年|比上年|较上年|与上年))[\u3400-\u9fff]{0,22}?(?:支出|收入|经费|费用)"
+    rf"(?={_SHARE_VALUE_LEAD}(?:比例|比重|百分之|同比|未披露|未列示|待核|[—–－…]|[，,；;、](?!占)|$"
+    r"|[\d.,]+(?:万元|亿元|元)(?=[，,；;、](?!占)|$)"
+    rf"|{_OTHER_SHARE_BASE}[\d.]+[%％](?=[，,；;、](?!占)|$)"
+    r"|[\d.．+\-−＋－][^\u3400-\u9fff，,；;、。]{0,32}(?:[%％]|(?=[，,](?!\d)|[；;、]|$))))"
+)
+_EXPLICIT_SHARE_MARKER = r"占(?!用|有|地|领|位|压)"
+_SHARE_MARKER_RE = re.compile(rf"{_EXPLICIT_SHARE_MARKER}|{_IMPLICIT_SHARE_ITEM}")
+_SHARE_CANDIDATE_RE = re.compile(
+    rf"(?:{_EXPLICIT_SHARE_MARKER}[^占，,；;。%.％．\d+\-−＋－]{{0,14}}?"
+    rf"|{_IMPLICIT_SHARE_ITEM}(?:比例|比重)?{_SHARE_VALUE_LEAD})"
+    r"(?:百分之(?P<chinese>[零〇一二三四五六七八九十百]+)(?=[，,；;、（(]|$)"
+    r"|(?P<number>(?:[\dA-Za-z.．+\-−＋－—–][^\u3400-\u9fff；;。%％]{0,30})?)\s*[%％])"
+)
+_SHARE_AGAINST_OTHER_BASE = re.compile(rf"^占(?:该项)?{_OTHER_SHARE_BASE}(?=[\d百分之])")
+_VALID_SHARE_RE = re.compile(r"\d+(?:\.\d+)?")
+_CN_SHARE_DIGITS = dict(zip("零〇一二三四五六七八九", (0, 0, *range(1, 10)), strict=True))
+_CN_SHARE_TENS_RE = re.compile(r"(?P<tens>[一二三四五六七八九])?十(?P<ones>[一二三四五六七八九])?")
+
+
+def _share_value(match: re.Match[str]) -> Optional[Decimal]:
+    raw = match["number"]
+    if raw is not None:
+        return _dec(raw) if _VALID_SHARE_RE.fullmatch(raw) else None
+    chinese = match["chinese"]
+    hundreds, sep, rest = chinese.partition("百")
+    if sep:
+        leading = _CN_SHARE_DIGITS.get(hundreds, 1 if not hundreds else 0)
+        if not leading:
+            return None
+        if not rest:
+            return Decimal(100 * leading)
+        if len(rest) == 2 and rest[0] in "零〇" and rest[1] in "一二三四五六七八九":
+            return Decimal(100 * leading + _CN_SHARE_DIGITS[rest[1]])
+    else:
+        leading, rest = 0, chinese
+        if rest in _CN_SHARE_DIGITS:
+            return Decimal(_CN_SHARE_DIGITS[rest])
+    tens = _CN_SHARE_TENS_RE.fullmatch(rest)
+    if tens is None or (leading and not tens["tens"]):
+        return None
+    return Decimal(100 * leading + 10 * _CN_SHARE_DIGITS.get(tens["tens"], 1) + _CN_SHARE_DIGITS.get(tens["ones"], 0))
+
+
+_PRINTED_PAGE_ONLY_RE = re.compile(r"第\d+页(?:[/／,，]?共\d+页)?")
+_LIST_DATA_LINE_RE = re.compile(r"[%％]|\d[\d.,，]*(?:万元|亿元|元)")
+_LIST_NUMBER_FRAGMENT_RE = re.compile(
+    r"(?:[+\-−＋－]?[\d.．][^\u3400-\u9fff；;。%％]{0,30})[%％]?|[%％]|[—–\-－…]+"
+)
+_LIST_UNIT_START_RE = re.compile(r"万元|亿元|元|[%％]")
+_BARE_NUMBER_RE = re.compile(r"\d+")
+_PAGE_NUMBER_LABEL_RE = re.compile(r"(?:\d{1,5}|\(\d{1,5}\)|[-—–−]\d{1,5}[-—–−])")
 
 
 #: 分项金额 + 占比（“基本支出3,962.80万元，占5.28%”）。
 _AMOUNT_SHARE_RE = re.compile(
     r"([\u4e00-\u9fa5（）()]{2,24}?)(\d[\d,]*(?:\.\d+)?)\s*万元[，,]?\s*占\s*(\d+(?:\.\d+)?)\s*[%％]")
-_BAD_GROUPING_RE = re.compile(r"\d{1,3}(?:,\d{3})*,\d{4,}")
+_BAD_GROUPING_RE = re.compile(
+    r"(?:^|(?<![\d,]))(?:\d{1,3}(?:,\d{3})*,(?:\d{1,2}|\d{4,})|\d{4,}(?:,\d{3})+)(?:\.\d+)?$"
+)
+
+
+def _numeric_edge_roles(doc: Document, candidates: Sequence[Tuple[int, bool, str]]) -> Dict[Tuple[int, bool], str]:
+    """页码须与正文隔开且横向位置也符合页眉页脚；保留沿正文对齐的金额行。"""
+    if not candidates or not doc.path:
+        return {}
+    roles = {}
+    try:
+        import pymupdf
+
+        with pymupdf.open(doc.path) as pdf:
+            for number, first, digits in candidates:
+                if not 0 < number <= len(pdf):
+                    continue
+                page = pdf[number - 1]
+                blocks = page.get_text("dict", flags=pymupdf.TEXTFLAGS_TEXT)["blocks"]
+                lines = sorted(
+                    (line for block in blocks for line in block.get("lines", ())),
+                    key=lambda line: (line["bbox"][1], line["bbox"][0]),
+                    reverse=not first,
+                )
+                if len(lines) < 2:
+                    continue
+                source = compact("".join(span["text"] for span in lines[0]["spans"]))
+                if unicodedata.normalize("NFKC", source) != digits:
+                    continue
+                x0, top, x1, bottom = lines[0]["bbox"]
+                width, height = page.cropbox.width, page.cropbox.height
+                gap = lines[1]["bbox"][1] - bottom if first else top - lines[1]["bbox"][3]
+                at_margin = top < height * 0.08 if first else bottom > height * 0.92
+                aligned = abs(x0 - lines[1]["bbox"][0]) <= 4
+                centered_or_right = abs((x0 + x1) / 2 - width / 2) < width * 0.08 or x0 > width * 0.75
+                ordinal = int(re.search(r"\d+", digits)[0])
+                if (0 <= ordinal <= len(pdf) and at_margin and gap > max(12, 2 * (bottom - top))
+                        and not aligned and centered_or_right):
+                    roles[number, first] = "page_number"
+                elif aligned and _BARE_NUMBER_RE.fullmatch(digits) and int(digits) not in (number, number - 1):
+                    roles[number, first] = "body"
+    except (ImportError, OSError, RuntimeError, ValueError):
+        # 旧解析快照或 OCR 可能无法读取原页坐标，保留疑似数字供后续判断。
+        pass
+    return roles
+
+
+def _list_body_pages(
+    doc: Document,
+    edge_numbers: Dict[int, List[Tuple[int, int]]],
+    *,
+    additional_body_patterns: Sequence[re.Pattern[str]] = (),
+    continuation_patterns: Sequence[re.Pattern[str]] = (),
+    table_bodies: Optional[Mapping[int, TablePageBody]] = None,
+) -> List[Tuple[int, str, str, List[int]]]:
+    """提取跨页列表正文。去掉重复边缘行，同时保留每个正文字符在原页的偏移。"""
+    pages = []
+    headers: Counter[str] = Counter()
+    footers: Counter[str] = Counter()
+    readable_pages = list(iter_pages(doc))
+    source_lines = {}
+    margin_candidates = []
+    for page, text in readable_pages:
+        table_body = (table_bodies or {}).get(page)
+        lines = []
+        offset = 0
+        for line in (table_body.text if table_body else text).split("\n"):
+            key = compact(line)
+            if key and not _PRINTED_PAGE_ONLY_RE.fullmatch(key.strip("()（）-—–")):
+                lines.append((offset, line, key))
+            offset += len(line) + 1
+        source_lines[page] = lines
+        if len(lines) > 1 and (table_body or not page_has_table(doc, page - 1)):
+            for first, (_, _, key) in ((True, lines[0]), (False, lines[-1])):
+                normalized = unicodedata.normalize("NFKC", key)
+                if _PAGE_NUMBER_LABEL_RE.fullmatch(normalized):
+                    margin_candidates.append((page, first, normalized))
+    edge_roles = _numeric_edge_roles(doc, margin_candidates)
+
+    # 从后向前传递相邻单位，使跨页单位也能带回独占一行的正文数字。
+    next_page, next_prefix = 0, ""
+    for page, text in reversed(readable_pages):
+        table_body = (table_bodies or {}).get(page)
+        has_table = page_has_table(doc, page - 1)
+        narrative = dict(narrative_lines(table_body.text) if table_body else page_narrative(doc, page, text))
+        raw_lines = source_lines[page]
+        prefix = next_prefix if next_page == page + 1 and not has_table else ""
+        numeric_offsets = set()
+        if table_body or not has_table:
+            last = len(raw_lines) - 1
+            for index in range(last, -1, -1):
+                offset, line, key = raw_lines[index]
+                edge_role = edge_roles.get((page, index == 0)) if index in (0, last) and last > 0 else None
+                if edge_role == "page_number":
+                    narrative.pop(offset, None)
+                    continue
+                follows_unit = bool(_LIST_UNIT_START_RE.match(prefix))
+                if _LIST_NUMBER_FRAGMENT_RE.fullmatch(key):
+                    if follows_unit or any(char in key for char in ".．,，%％—–－…"):
+                        narrative[offset] = line
+                        numeric_offsets.add(offset)
+                    if (follows_unit and index in (0, last) and edge_role != "body"
+                            and _BARE_NUMBER_RE.fullmatch(key)):
+                        edge_numbers.setdefault(page, []).append((offset, offset + len(line)))
+                    if key.startswith(("%", "％")):
+                        prefix = key[:2]
+                else:
+                    prefix = (key + prefix)[:2]
+        next_page = page
+        next_prefix = prefix if raw_lines and not has_table else ""
+        lines = [
+            (start, line, compact(line))
+            for start, line in sorted(narrative.items())
+        ]
+        lines = [line for line in lines if not _PRINTED_PAGE_ONLY_RE.fullmatch(line[2].strip("()（）-—–"))]
+        # 引导词、总额和分项可能折行，保留完整匹配所占的行，包括页尾独占一行的金额单位。
+        flat_body = normalize_amount_punctuation("".join(key for _, _, key in lines))
+        body_spans = [
+            match.span() for pattern in (_LIST_INTRO_RE, *additional_body_patterns)
+            for match in pattern.finditer(flat_body)
+        ]
+        edge_indices = set(range(min(2, len(lines)))) | set(range(max(0, len(lines) - 2), len(lines)))
+        removable_edges = set()
+        offset = 0
+        for index, (start, _, key) in enumerate(lines):
+            end = offset + len(key)
+            if index in edge_indices and start not in numeric_offsets and not _LIST_DATA_LINE_RE.search(key) and not any(
+                offset < span_end and span_start < end for span_start, span_end in body_spans
+            ):
+                removable_edges.add(index)
+            offset = end
+        headers.update({lines[index][2] for index in removable_edges if index < 2})
+        footers.update({lines[index][2] for index in removable_edges if index >= len(lines) - 2})
+        pages.append((page, text, lines, removable_edges))
+
+    pages.reverse()
+    bounds = []
+    for page, text, lines, removable_edges in pages:
+        # 从外缘逐行去除边缘文字，到首行正文后立即停止。
+        lo, hi = 0, len(lines)
+        while lo < min(2, hi) and lo in removable_edges and headers[lines[lo][2]] > 1:
+            lo += 1
+        while hi > max(lo, len(lines) - 2) and hi - 1 in removable_edges and footers[lines[hi - 1][2]] > 1:
+            hi -= 1
+        bounds.append((lo, hi))
+
+    if continuation_patterns:
+        for index, (page, _, lines, _) in enumerate(pages[1:], 1):
+            prev_page, _, prev_lines, _ = pages[index - 1]
+            lo, hi = bounds[index]
+            prev_lo, prev_hi = bounds[index - 1]
+            if (page != prev_page + 1 or page_has_table(doc, page - 1)
+                    or (lo == 0 and prev_hi == len(prev_lines))):
+                continue
+            # 只恢复能与相邻页首尾拼成完整已知分项的边缘行。重复页眉仍按原规则去除。
+            for tail_end in range(prev_hi, len(prev_lines) + 1):
+                tail = "".join(key for _, _, key in prev_lines[max(prev_lo, tail_end - 3):tail_end])[-160:]
+                for head_start in range(lo, -1, -1):
+                    head = "".join(key for _, _, key in lines[head_start:hi])[:160]
+                    joined = normalize_amount_punctuation(tail + head)
+                    if any(m.start() < len(tail) < m.end() for pattern in continuation_patterns for m in pattern.finditer(joined)):
+                        bounds[index - 1] = (prev_lo, tail_end)
+                        bounds[index] = (head_start, hi)
+                        break
+                else:
+                    continue
+                break
+
+    result = []
+    for (page, text, lines, _), (lo, hi) in zip(pages, bounds, strict=True):
+        positions = [
+            start + index
+            for start, line, _ in lines[lo:hi]
+            for index, char in enumerate(line)
+            if not char.isspace()
+        ]
+        result.append((page, text, "".join(text[pos] for pos in positions), positions))
+    return result
+
+
+def _ambiguous_list_number(
+    slices: Sequence[Tuple[int, str, str, List[int]]],
+    span: Tuple[int, int],
+    edge_numbers: Mapping[int, List[Tuple[int, int]]],
+) -> str:
+    """独立整数与另一段数字拼成同一数值时，需要确认它是否来自页码。"""
+    start, end = span
+    offset = 0
+    for page, text, flat, positions in slices:
+        for raw_start, raw_end in edge_numbers.get(page, ()):
+            first = offset + bisect_left(positions, raw_start)
+            last = offset + bisect_left(positions, raw_end)
+            if first < last and start <= first and last <= end:
+                digits = compact(text[raw_start:raw_end])
+                if last - first < end - start or int(digits) in (page, page - 1):
+                    return f"第{page}页独立数字“{digits}”可能为页码，请核对原件"
+        offset += len(flat)
+    return ""
+
+
+def _next_page_continuation_slices(
+    doc: Document,
+    flat_pages: Sequence[Tuple[int, str, str, List[int]]],
+    idx: int,
+    *,
+    normalize_punct: bool = False,
+    stop_re: Optional[re.Pattern[str]] = None,
+    stop_at_by_page: Optional[Mapping[int, int]] = None,
+    max_pages: int = 12,
+) -> Tuple[List[Tuple[int, str, str, List[int]]], bool]:
+    """当当前页列表/构成句未出现句号即到达页尾时，顺接相邻连续文本页直到句末/下一节。
+
+    返回 ``([(page, raw_text, slice_flat, slice_positions), ...], 是否完整结束)``：
+    仅当读到句号、章节标题、下一引出词或文件的物理末页时才视为完整结束。
+    插表、未读到续页正文或提前触达 ``max_pages`` 上限时，交由人工复核。
+    """
+    slices: List[Tuple[int, str, str, List[int]]] = []
+    heading_re = re.compile(r"[一二三四五六七八九十]+、|[（(][一二三四五六七八九十]+[)）]")
+    last_read_page = flat_pages[idx][0]
+    for next_page, next_text, next_flat, next_pos in flat_pages[idx + 1:idx + max_pages + 1]:
+        # 扫描页可能带可选中的印刷页码，页码不能证明已经读到正文。
+        if (
+            next_page != last_read_page + 1
+            or not next_flat
+            or _PRINTED_PAGE_ONLY_RE.fullmatch(next_flat)
+            or page_has_table(doc, next_page - 1)
+        ):
+            return slices, False
+        if normalize_punct:
+            next_flat = normalize_amount_punctuation(next_flat)
+        stop_candidates = [next_flat.find("。")]
+        if stop_at_by_page is not None:
+            stop_candidates.append(stop_at_by_page.get(next_page, -1))
+        heading = heading_re.search(next_flat)
+        if heading:
+            stop_candidates.append(heading.start())
+        if stop_re is not None:
+            extra = stop_re.search(next_flat)
+            if extra:
+                stop_candidates.append(extra.start())
+        valid = [c for c in stop_candidates if c >= 0]
+        if valid:
+            cut = min(valid)
+            if cut:
+                slices.append((next_page, next_text, next_flat[:cut], list(next_pos[:cut])))
+            return slices, True
+        slices.append((next_page, next_text, next_flat, list(next_pos)))
+        last_read_page = next_page
+    # 文本迭代会跳过无文字的扫描页，文本序列结束时还要核对物理页码。
+    physical_pages = max(doc.pages, len(doc.page_tables), getattr(doc.parse_artifact, "page_count", 0))
+    return slices, last_read_page == physical_pages
+
+
+def _slice_ref(
+    page: int,
+    text: str,
+    positions: Sequence[int],
+    m_start: int,
+    m_end: int,
+    *,
+    role: str,
+    short_fragment: bool = False,
+) -> Optional[Dict[str, Any]]:
+    if not positions or m_end <= m_start:
+        return None
+    lo = max(0, min(m_start, len(positions) - 1))
+    hi = max(lo + 1, min(m_end, len(positions)))
+    start, end = flat_span(positions, lo, hi)
+    label_only_fragment = short_fragment and role != "总额句" and re.search(r"\d|元", text[start:end]) is None
+    short_fragment = short_fragment and not label_only_fragment
+    if short_fragment and text[end:end + 1] in {"。", "，", "；"}:
+        end += 1
+    quote = unique_quote(text, start, end, min_len=2 if short_fragment else 10, keep_whole_numbers=True)
+    if not quote:
+        return None
+    ref = {"page": page, "span": quote, "role": role}
+    quote_start = text.find(quote, max(0, end - len(quote)), start + len(quote))
+    if not label_only_fragment and 0 <= quote_start <= start:
+        # 消歧引文可能延伸到另一行，额外标出实际参加计算的字面范围。
+        ref.update(anchor_text=text[start:end], anchor_offset=len(_normalize_for_binding(text[quote_start:start])))
+    return ref
+
+
+def _list_item_refs(
+    slices: Sequence[Tuple[int, str, str, List[int]]],
+    spans: Sequence[Tuple[int, int]],
+    *,
+    role: str,
+    include_single_page: bool = False,
+) -> Tuple[List[int], List[Dict[str, Any]]]:
+    """将每个参与加总的分项映回原页，保留同页的多个分项和跨页拆行。"""
+    pages = [slices[0][0]]
+    refs: List[Dict[str, Any]] = []
+    if len(slices) == 1 and not include_single_page:
+        return pages, refs
+    offset = 0
+    for page, text, flat, positions in slices:
+        next_offset = offset + len(flat)
+        for start, end in spans:
+            local_start = max(start, offset) - offset
+            local_end = min(end, next_offset) - offset
+            if local_start >= local_end:
+                continue
+            if pages[-1] != page:
+                pages.append(page)
+            ref = _slice_ref(page, text, positions, local_start, local_end, role=role,
+                             short_fragment=role == "跨页构成项" and (start < offset or end > next_offset))
+            if ref and ref not in refs:
+                refs.append(ref)
+        offset = next_offset
+    return pages, refs
+
+
+def _next_page_continuation_ex(
+    doc: Document,
+    flat_pages: Sequence[Tuple[int, str, str, List[int]]],
+    idx: int,
+    *,
+    normalize_punct: bool = False,
+    stop_re: Optional[re.Pattern[str]] = None,
+    max_pages: int = 12,
+) -> Tuple[str, bool]:
+    slices, terminated = _next_page_continuation_slices(
+        doc,
+        flat_pages,
+        idx,
+        normalize_punct=normalize_punct,
+        stop_re=stop_re,
+        max_pages=max_pages,
+    )
+    return "".join(sl[2] for sl in slices), terminated
+
+
+def _next_page_continuation(
+    doc: Document,
+    flat_pages: Sequence[Tuple[int, str, str, List[int]]],
+    idx: int,
+    *,
+    normalize_punct: bool = False,
+    stop_re: Optional[re.Pattern[str]] = None,
+    max_pages: int = 12,
+) -> str:
+    """当当前页列表/构成句未出现句号即到达页尾时，顺接相邻下一页的同句续文。"""
+    text, _ = _next_page_continuation_ex(
+        doc,
+        flat_pages,
+        idx,
+        normalize_punct=normalize_punct,
+        stop_re=stop_re,
+        max_pages=max_pages,
+    )
+    return text
 
 
 class CMM020_ShareSum(Rule):
@@ -127,8 +536,13 @@ class CMM020_ShareSum(Rule):
     def apply(self, doc: Document) -> List[Issue]:
         kind = report_kind(doc)
         issues: List[Issue] = []
-        for page, text in iter_pages(doc):
-            flat, positions = page_flat(doc, page, text)
+        deferred_notes: List[str] = []
+        edge_numbers: Dict[int, List[Tuple[int, int]]] = {}
+        flat_pages = _list_body_pages(
+            doc, edge_numbers, additional_body_patterns=(_SHARE_CANDIDATE_RE,),
+            continuation_patterns=(_SHARE_CANDIDATE_RE,),
+        )
+        for idx, (page, text, flat, positions) in enumerate(flat_pages):
             intros = list(_LIST_INTRO_RE.finditer(flat))
             for index, intro in enumerate(intros):
                 stop_candidates = [flat.find("。", intro.end())]
@@ -137,28 +551,87 @@ class CMM020_ShareSum(Rule):
                 heading = re.search(rf"[{'一二三四五六七八九十'}]、|[（(][一二三四五六七八九十][)）]", flat[intro.end():])
                 if heading:
                     stop_candidates.append(intro.end() + heading.start())
-                stop = min(c for c in stop_candidates if c >= 0) if any(c >= 0 for c in stop_candidates) else len(flat)
-                segment = flat[intro.end():stop]
-                if _SHARE_NO_PERCENT_RE.search(segment):
-                    continue  # 有占比漏写百分号，由 V33-DISCLOSURE-PERCENT-UNIT 报告，不再连带报合计
-                raw_shares = [m.group(1) for m in _SHARE_RE.finditer(segment)]
-                shares = [s for s in (_dec(r) for r in raw_shares) if s is not None]
+                has_stop = any(c >= 0 for c in stop_candidates)
+                stop = min(c for c in stop_candidates if c >= 0) if has_stop else len(flat)
+                slices: List[Tuple[int, str, str, List[int]]] = [
+                    (page, text, flat[intro.end():stop], list(positions[intro.end():stop]))
+                ]
+                terminated = has_stop
+                if not has_stop:
+                    cont_slices, terminated = _next_page_continuation_slices(
+                        doc, flat_pages, idx, stop_re=_LIST_INTRO_RE,
+                    )
+                    slices.extend(cont_slices)
+                segment = normalize_amount_punctuation("".join(sl[2] for sl in slices))
+                if kind == "final" and "三公" in (flat[max(0, intro.start() - 60):intro.end()] + segment):
+                    continue  # 决算三公占比由 V33-224 按表复算
+                valid_pairs: List[Tuple[re.Match[str], Decimal]] = []
+                invalid_parts = []
+                candidates = {match.start(): match for match in _SHARE_CANDIDATE_RE.finditer(segment)}
+                markers = list(_SHARE_MARKER_RE.finditer(segment))
+                for marker in markers:
+                    match = candidates.get(marker.start())
+                    if match is None:
+                        end = re.search(r"[，,；;、]", segment[marker.end():])
+                        fragment = segment[marker.end():][:end.start() if end else 25]
+                        invalid_parts.append(f"占比原文“{marker[0]}{fragment}”缺少可核验的百分比")
+                        continue
+                    if _SHARE_AGAINST_OTHER_BASE.match(match[0]):
+                        # 同项随后另列本年构成占比时，跳过比较数，只用后一个占比。
+                        if not re.match(r"[，,]占", segment[match.end():]):
+                            invalid_parts.append(f"“{match[0]}”采用了其他分母")
+                        continue
+                    value = _share_value(match)
+                    ambiguous = _ambiguous_list_number(slices, match.span("number"), edge_numbers) if match["number"] is not None else ""
+                    if ambiguous:
+                        invalid_parts.append(ambiguous)
+                    elif value is None:
+                        invalid_parts.append(f"占比原文“{match[0]}”格式无效")
+                    else:
+                        valid_pairs.append((match, value))
+                # 纯科目清单也可能以“其中”引出。至少有百分数或多个明确的占比标记才是占比列表。
+                if invalid_parts and (candidates or sum(m[0] == "占" for m in markers) >= 2):
+                    deferred_notes.append(f"第{page}页占比列表待核：{'、'.join(invalid_parts)}。")
+                    continue
+                shares = [val for _, val in valid_pairs]
+                if not shares:
+                    continue
+                raw_shares = [m["number"] if m["number"] is not None else str(value) for m, value in valid_pairs]
+                total = sum(shares, Decimal("0"))
+                if not terminated:
+                    deferred_notes.append(
+                        f"第{page}页占比列表未确认结束（存在续页未读到正文或表格插页的可能，"
+                        f"当前已读{len(shares)}项合计{total.normalize():f}%），请人工核对完整列表"
+                    )
+                    continue
                 if len(shares) < 2 or all(s == 0 for s in shares):
                     continue
-                if kind == "final" and "三公" in flat[max(0, intro.start() - 60):stop]:
-                    continue  # 决算三公占比由 V33-224 按表复算
-                total = sum(shares, Decimal("0"))
                 tolerance = Decimal("0.1") + sum((display_half_unit(r) for r in raw_shares), Decimal(0))
                 if abs(total - Decimal("100")) <= tolerance:
                     continue
+                involved_pages, refs = _list_item_refs(
+                    slices, [m.span() for m, _ in valid_pairs], role="跨页占比项",
+                )
                 start, end = flat_span(positions, max(0, intro.start() - 20), min(len(flat), intro.end() + 30))
+                extra_loc: Dict[str, Any] = {}
+                if len(involved_pages) > 1:
+                    if not any(ref["page"] == page for ref in refs):
+                        intro_ref = _slice_ref(page, text, positions, intro.start(), intro.end(), role="列表引出")
+                        if intro_ref:
+                            refs.insert(0, intro_ref)
+                    extra_loc["pages"] = involved_pages
+                    if refs:
+                        extra_loc["table_refs"] = refs
                 issues.append(issue_at(
                     self, f"并列列示的各项占比合计为{total.normalize():f}%，应为100%"
                     f"（{'列示不全' if total < 100 else '占比计算有误'}，共{len(shares)}项）。",
                     page, text, start, end, severity="warn", checklist_item="C-08",
                     share_total=str(total), share_count=len(shares),
+                    **extra_loc,
                 ))
         issues.extend(self._amount_share_issues(doc))
+        if deferred_notes:
+            raise RuleDeferred(self.code, detail="；".join(deferred_notes), partial_issues=issues)
         return issues
 
 
@@ -506,43 +979,131 @@ class CMM023_SectionTemplate(Rule):
 
 #: (总额正则, 构成项正则, 名称)。构成项只认同一维度的已知项目，避免把增减额、
 #: 占比或“主要包括”的部分列举当作全部分项。
+_COMPOSITION_UNITS = {"元": Decimal("0.0001"), "万元": Decimal(1), "亿元": Decimal(10000)}
+_COMPOSITION_SUBTOTAL = r"(?:合计|共计|总计|共)"
+_COMPOSITION_AMOUNT = rf"(?:{_COMPOSITION_SUBTOTAL}|计)?为?[:：]?(?:人民币)?"
+_COMPOSITION_AMOUNT += r"(?P<number>(?:[^，,；;。]|(?<=\d)[，,](?=\d)){0,50}?)(?P<unit>万元|亿元|元)"
+_COMPOSITION_ITEM_VALUE = rf"(?:{_COMPOSITION_AMOUNT}|(?P<unreadable>[^，,；;。]{{0,50}}))"
+_VALID_COMPOSITION_AMOUNT_RE = re.compile(r"[+\-−＋－]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
+_INCOME_LABEL = (
+    r"财政拨款收入|一般公共预算(?:财政)?拨款收入|一般公共预算收入|政府性基金(?:预算)?(?:财政)?拨款收入"
+    r"|政府性基金预算收入|国有资本经营预算(?:财政)?(?:拨款)?收入|上级补助收入|事业收入|事业单位经营收入|经营收入"
+    r"|附属单位上缴收入|其他收入|上年结转(?:收入)?|使用非财政拨款结余"
+)
+_JOINT_INCOME_SEPARATOR = r"(?:以及|和|及|与|、)"
+_JOINT_INCOME_LABEL = rf"(?:{_INCOME_LABEL})(?:{_JOINT_INCOME_SEPARATOR}(?:{_INCOME_LABEL}))+(?={_COMPOSITION_SUBTOTAL})"
+_FISCAL_INCOME_TYPES = ("一般公共预算", "政府性基金", "国有资本经营预算")
 _COMPOSITIONS: Sequence[Tuple[re.Pattern[str], re.Pattern[str], str]] = (
     (
-        re.compile(r"(?:本年收入合计|收入预算|收入总预算)(?:为|共|合计)?" + _AMOUNT + r"万元[，,]?(?:其中|包括)[:：]"),
-        re.compile(r"(?P<label>财政拨款收入|一般公共预算(?:财政)?拨款收入|一般公共预算收入|政府性基金(?:预算)?(?:财政)?拨款收入"
-                   r"|政府性基金预算收入|国有资本经营预算(?:财政)?(?:拨款)?收入|上级补助收入|事业收入|事业单位经营收入|经营收入"
-                   r"|附属单位上缴收入|其他收入|上年结转(?:收入)?|使用非财政拨款结余)(?:为|共)?" + _AMOUNT + r"万元"),
+        re.compile(r"(?:本年收入合计|收入预算|收入总预算)" + _COMPOSITION_AMOUNT + r"[，,]?(?:其中|包括)[:：]"),
+        re.compile(rf"(?P<label>{_JOINT_INCOME_LABEL}|{_INCOME_LABEL})" + _COMPOSITION_ITEM_VALUE),
         "收入构成",
     ),
     (
-        re.compile(r"(?:本年支出合计|支出预算|支出总预算)(?:为|共|合计)?" + _AMOUNT + r"万元[，,]?(?:其中|包括)[:：]"),
-        re.compile(r"(?P<label>基本支出|项目支出|上缴上级支出|经营支出|对附属单位补助支出|结转下年)(?:为|共)?" + _AMOUNT + r"万元"),
+        re.compile(r"(?:本年支出合计|支出预算|支出总预算)" + _COMPOSITION_AMOUNT + r"[，,]?(?:其中|包括)[:：]"),
+        re.compile(r"(?P<label>基本支出|项目支出|上缴上级支出|经营支出|对附属单位补助支出|结转下年)" + _COMPOSITION_ITEM_VALUE),
         "支出构成",
     ),
     (
-        re.compile(r"财政拨款支出预算(?:为|共)?" + _AMOUNT + r"万元[^。]{0,60}?。?财政拨款支出预算中[，,]"),
+        re.compile(r"财政拨款支出预算" + _COMPOSITION_AMOUNT + r"[^。]{0,60}?。?财政拨款支出预算中[，,]"),
         re.compile(r"(?P<label>一般公共预算拨款支出预算|政府性基金拨款支出预算|政府性基金预算拨款支出预算"
-                   r"|国有资本经营预算拨款支出预算)(?:为|共)?" + _AMOUNT + r"万元"),
+                   r"|国有资本经营预算拨款支出预算)" + _COMPOSITION_ITEM_VALUE),
         "财政拨款支出构成",
     ),
 )
+_NEXT_FISCAL_SECTION_RE = re.compile(r"财政拨款收入支出|主要内容")
 
 
-def _composition_items(segment: str, item_re: "re.Pattern[str]") -> List[Tuple[str, Decimal, str]]:
-    items: List[Tuple[str, Decimal, str]] = []
-    labels: set = set()
+def _composition_value(match: re.Match[str]) -> Optional[Decimal]:
+    raw = match["number"]
+    if raw is None or not _VALID_COMPOSITION_AMOUNT_RE.fullmatch(raw):
+        return None
+    value = _dec(raw)
+    return value * _COMPOSITION_UNITS[match["unit"]] if value is not None else None
+
+
+def _composition_scope(label: str) -> frozenset[str]:
+    fields = set()
+    for name in re.split(_JOINT_INCOME_SEPARATOR, label):
+        if name == "财政拨款收入":
+            fields.update(_FISCAL_INCOME_TYPES)
+        else:
+            fields.add(next((kind for kind in _FISCAL_INCOME_TYPES if name.startswith(kind) and name.endswith("收入")),
+                            "经营收入" if name == "事业单位经营收入" else name))
+    return frozenset(fields)
+
+
+_CompositionItem = Tuple[re.Match[str], Decimal]
+
+
+def _composition_item_matches(
+    segment: str, item_re: re.Pattern[str], invalid_amounts: List[str],
+) -> Tuple[List[_CompositionItem], List[Tuple[_CompositionItem, List[_CompositionItem]]]]:
+    items: Dict[frozenset[str], _CompositionItem] = {}
     for match in item_re.finditer(segment):
         before = segment[max(0, match.start() - 4):match.start()]
         if re.search(r"比|较|增加|减少|占", before):
             continue
-        label = match.group("label")
-        if label in labels:
+        scope = _composition_scope(match["label"])
+        value = _composition_value(match)
+        if value is None or (scope in items and items[scope][1] != value):
+            invalid_amounts.append(match[0])
             continue
-        value = _dec(match.group(2))
-        if value is not None:
-            labels.add(label)
-            items.append((label, value, match.group(2)))
-    return items
+        items.setdefault(scope, (match, value))
+    # 财政拨款与三类拨款、联合列示与其明细分别处于两个层级。
+    # 顶层只使用最大范围；互有交叉的两个合计无法直接相加。
+    top = [scope for scope in items if not any(scope < other for other in items)]
+    seen: set[str] = set()
+    for scope in top:
+        if seen & scope:
+            invalid_amounts.append("构成范围重叠：" + items[scope][0]["label"])
+        seen.update(scope)
+    breakdowns = []
+    for scope, parent in items.items():
+        if len(scope) < 2:
+            continue
+        smaller = [child for child in items if child < scope]
+        children = [child for child in smaller if not any(child < other for other in smaller)]
+        if sum(map(len, children)) == len(scope) and frozenset().union(*children) == scope:
+            breakdowns.append((parent, [items[child] for child in children]))
+    return [items[scope] for scope in top], breakdowns
+
+
+def _composition_diff_reportable(
+    difference: Decimal, matches: Sequence[re.Match[str]], subject: str, deferred_notes: List[str],
+) -> bool:
+    tolerance = Decimal("0.01") + sum(display_half_unit(m["number"]) * _COMPOSITION_UNITS[m["unit"]] for m in matches)
+    if difference > tolerance:
+        return True
+    # 亿元等粗单位的末位折算后可能达到几十万元。仅靠这一精度才能配平时保留原数供复核。
+    if difference > _envelope(len(matches) - 1) and len({m["unit"] for m in matches}) > 1:
+        figures = "、".join(f"{m['number']}{m['unit']}" for m in matches)
+        deferred_notes.append(f"{subject}按列示金额（{figures}）相差{difference}万元，可能为取整误差，请核实未舍入金额。")
+    return False
+
+
+def _composition_table_bodies(doc: Document, pages: Mapping[int, str]) -> Dict[int, TablePageBody]:
+    """只对含构成句线索的表格页回读原件，解析快照缺失时保留待核边界。"""
+    if not pages or not doc.path:
+        return {}
+    import pdfplumber
+    from pdfminer.pdfexceptions import PDFException
+
+    layouts = {}
+    try:
+        with pdfplumber.open(doc.path) as pdf:
+            for page, text in pages.items():
+                if page > len(pdf.pages):
+                    continue
+                try:
+                    layout = extract_table_page_body(pdf.pages[page - 1], text, doc.page_tables[page - 1])
+                except (PDFException, ValueError, KeyError):
+                    continue
+                if layout is not None:
+                    layouts[page] = layout
+    except (OSError, PDFException, ValueError, KeyError):
+        pass
+    return layouts
 
 
 class CMM024_CompositionSum(Rule):
@@ -551,36 +1112,168 @@ class CMM024_CompositionSum(Rule):
 
     def apply(self, doc: Document) -> List[Issue]:
         issues: List[Issue] = []
-        for page, text in iter_pages(doc):
-            flat, positions = page_flat(doc, page, text)
-            # 全角千分位逗号等格式错误由 CMM-010 报告；这里逐字替换（长度不变）后再加总，避免连带误报
-            flat = normalize_amount_punctuation(flat)
-            for total_re, item_re, label in _COMPOSITIONS:
-                for head in total_re.finditer(flat):
-                    total = _dec(head.group(1))
-                    if total is None:
+        deferred_notes: List[str] = []
+        # 金额格式错误由 CMM-010 报告。逐字替换标点，保持原文偏移。
+        amount_patterns = tuple(pattern for total_re, item_re, _ in _COMPOSITIONS for pattern in (total_re, item_re))
+        mixed_pages = {
+            page: text for page, text in iter_pages(doc) if page_has_table(doc, page - 1)
+            and re.search(r"(?:其中|包括)[:：]|财政拨款支出预算中", compact(text))
+        }
+        table_bodies = _composition_table_bodies(doc, mixed_pages)
+        edge_numbers: Dict[int, List[Tuple[int, int]]] = {}
+        flat_pages = [
+            (page, text, normalize_amount_punctuation(flat), positions)
+            for page, text, flat, positions in _list_body_pages(
+                doc, edge_numbers, additional_body_patterns=amount_patterns, continuation_patterns=amount_patterns,
+                table_bodies=table_bodies,
+            )
+        ]
+        heads_by_page: Dict[int, List[Tuple[re.Match[str], re.Pattern[str], str]]] = {}
+        for idx, (page, _, flat, _) in enumerate(flat_pages):
+            head_text = flat
+            if idx + 1 < len(flat_pages):
+                next_page, _, next_flat, _ = flat_pages[idx + 1]
+                if next_page == page + 1 and not page_has_table(doc, page - 1) and not page_has_table(doc, page):
+                    # 总额标签、金额或引出词都可能在物理分页处断开。只借相邻可读页的页首识别句头。
+                    head_text = normalize_amount_punctuation(flat + next_flat[:160])
+            heads_by_page[page] = sorted(
+                ((match, item_re, label) for total_re, item_re, label in _COMPOSITIONS
+                 for match in total_re.finditer(head_text) if match.start() < len(flat)),
+                key=lambda item: item[0].start(),
+            )
+        first_head_by_page = {page: heads[0][0].start() for page, heads in heads_by_page.items() if heads}
+        for idx, (page, text, flat, positions) in enumerate(flat_pages):
+            layout = table_bodies.get(page)
+            if page in mixed_pages and layout is None:
+                raw = normalize_amount_punctuation(compact(text))
+                if heads_by_page[page] or any(total_re.search(raw) for total_re, _, _ in _COMPOSITIONS):
+                    deferred_notes.append(f"第{page}页存在表文混排，原件几何与正文快照无法可靠对应，请人工核对完整构成。")
+                    continue
+            for head, item_re, label in heads_by_page[page]:
+                ambiguous = _ambiguous_list_number(flat_pages[idx:idx + 2], head.span("number"), edge_numbers)
+                if ambiguous:
+                    deferred_notes.append(f"第{page}页{label}总额待核：{ambiguous}。")
+                    continue
+                total = _composition_value(head)
+                if total is None:
+                    deferred_notes.append(f"第{page}页{label}总额“{head['number']}{head['unit']}”格式无效，请人工核对。")
+                    continue
+                crosses_page = head.end() > len(flat)
+                body_idx = idx + int(crosses_page)
+                body_start = head.end() - (len(flat) if crosses_page else 0)
+                body_page, body_text, body_flat, body_pos = flat_pages[body_idx]
+                # 下一组缺少前置句号或自身句头跨页时，仍以其总额的原始起点截断当前列表。
+                next_head = next((m.start() for m, _, _ in heads_by_page[body_page] if m.start() >= body_start), -1)
+                stops = [body_flat.find("。", body_start), next_head]
+                fiscal_stop = _NEXT_FISCAL_SECTION_RE if label == "财政拨款支出构成" else None
+                boundary = fiscal_stop.search(body_flat, body_start) if fiscal_stop else None
+                if boundary:
+                    stops.append(boundary.start())
+                stop_end = min((stop for stop in stops if stop >= 0), default=None)
+                if layout is not None:
+                    raw_end = positions[stop_end] if stop_end is not None else len(text)
+                    if any(positions[head.start()] < boundary <= raw_end for boundary in layout.boundaries):
+                        deferred_notes.append(f"第{page}页{label}正文在表格边界中断，请人工核对分项金额。")
                         continue
-                    stop = flat.find("。", head.end())
-                    if label == "财政拨款支出构成":
-                        stop = flat.find("。", head.end())
-                        nxt = re.search(r"财政拨款收入支出|主要内容", flat[head.end():])
-                        if nxt:
-                            stop = head.end() + nxt.start()
-                    segment = flat[head.end(): stop if stop > 0 else len(flat)]
-                    items = _composition_items(segment, item_re)
-                    if len(items) < 2:
+                slices = [(body_page, body_text, body_flat[body_start:stop_end], list(body_pos[body_start:stop_end]))]
+                terminated = stop_end is not None
+                if not terminated:
+                    cont_slices, terminated = _next_page_continuation_slices(
+                        doc, flat_pages, body_idx, normalize_punct=True, stop_re=fiscal_stop,
+                        stop_at_by_page=first_head_by_page,
+                    )
+                    slices.extend(cont_slices)
+                # 原页分隔点两侧的数字齐全后，才能判断全角逗号或小数点的作用。
+                segment = normalize_amount_punctuation("".join(sl[2] for sl in slices))
+                invalid_amounts: List[str] = []
+                matched_items, breakdowns = _composition_item_matches(segment, item_re, invalid_amounts)
+                if invalid_amounts:
+                    # 错位千分位、多个小数点不具有可靠数值；跳过整组，避免按不完整的分项加总。
+                    deferred_notes.append(f"第{page}页{label}分项金额格式无效，请人工核对：{'、'.join(invalid_amounts)}。")
+                    continue
+                operands = list(matched_items)
+                for parent_item, child_items in breakdowns:
+                    operands.extend([parent_item, *child_items])
+                ambiguous = next((
+                    detail for match, _ in operands
+                    if (detail := _ambiguous_list_number(slices, match.span("number"), edge_numbers))
+                ), "")
+                if ambiguous:
+                    deferred_notes.append(f"第{page}页{label}分项金额待核：{ambiguous}。")
+                    continue
+                if not matched_items:
+                    continue
+                subtotal = sum((value for _, value in matched_items), Decimal("0"))
+                if not terminated:
+                    deferred_notes.append(
+                        f"第{page}页{label}未确认结束（存在续页未读到正文或表格插页的可能，"
+                        f"已读{len(matched_items)}项合计{subtotal}万元），请人工核对完整构成"
+                    )
+                    continue
+                # 明细齐全才另核其直接上级。原文只举部分子项时，不能据此报告子合计差额。
+                for (parent, amount), children in breakdowns:
+                    child_sum = sum(v for _, v in children)
+                    matches = [parent, *(m for m, _ in children)]
+                    if not _composition_diff_reportable(abs(child_sum - amount), matches,
+                                                        f"第{page}页起{parent['label']}明细", deferred_notes):
                         continue
-                    subtotal = sum((v for _, v, _ in items), Decimal("0"))
-                    if abs(subtotal - total) <= display_envelope([head.group(1), *(r for _, _, r in items)]):
+                    pages, refs = _list_item_refs(slices, [m.span() for m in matches], role="跨页构成项",
+                                                  include_single_page=True)
+                    if not refs:
+                        deferred_notes.append(f"{parent['label']}明细差额无法定位，请人工核对。")
                         continue
-                    start, end = flat_span(positions, head.start(), head.end())
-                    listing = "、".join(f"{n}{v}万元" for n, v, _ in items[:6])
+                    ref = refs[0]
+                    src = next(sl[1] for sl in slices if sl[0] == ref["page"])
+                    start = src.index(ref["span"])
                     issues.append(issue_at(
-                        self, f"{label}加总不一致：总额{total}万元，所列分项（{listing}）合计{subtotal}万元，"
-                        f"相差{abs(subtotal - total)}万元。",
-                        page, text, start, end, severity="warn", checklist_item="C-10",
-                        expected=str(total), actual=str(subtotal),
+                        self, f"{parent['label']}明细加总不一致：列示{amount}万元，明细合计{child_sum}万元，"
+                        f"相差{abs(child_sum - amount)}万元。", ref["page"], src, start, start + len(ref["span"]),
+                        severity="warn", checklist_item="C-10", expected=str(amount), actual=str(child_sum),
+                        pages=pages, table_refs=refs,
                     ))
+                if len(matched_items) < 2 and not re.search(_JOINT_INCOME_SEPARATOR, matched_items[0][0]["label"]):
+                    continue
+                if not _composition_diff_reportable(abs(subtotal - total), [head, *(m for m, _ in matched_items)],
+                                                    f"第{page}页起{label}", deferred_notes):
+                    continue
+                involved_pages, refs = _list_item_refs(
+                    slices, [match.span() for match, _ in matched_items], role="跨页构成项",
+                    include_single_page=crosses_page,
+                )
+                start, end = flat_span(positions, head.start(), min(head.end(), len(flat)))
+                listing = "、".join(f"{match['label']}{value}万元" for match, value in matched_items[:6])
+                amount_end = head.end("unit")
+                amount_crosses = amount_end > len(flat)
+                head_refs = [_slice_ref(page, text, positions, head.start(), min(amount_end, len(flat)),
+                                        role="总额句", short_fragment=amount_crosses)]
+                if amount_crosses:
+                    head_refs.append(_slice_ref(body_page, body_text, body_pos, 0, amount_end - len(flat),
+                                                role="总额句", short_fragment=True))
+                refs = [ref for ref in head_refs if ref] + refs
+                if layout is not None:
+                    # 用唯一的原文引文认证来源，红框只定位实际参与加总的数字。
+                    body_refs = [_slice_ref(page, text, positions, *head.span("number"),
+                                            role="正文总额", short_fragment=True)]
+                    body_refs.extend(
+                        _slice_ref(page, text, slices[0][3], *match.span("number"),
+                                   role="正文分项金额", short_fragment=True)
+                        for match, _ in matched_items if match.start() < len(slices[0][2])
+                    )
+                    refs = [ref for ref in body_refs if ref] + [ref for ref in refs if ref["page"] != page]
+                extra_loc: Dict[str, Any] = {}
+                if crosses_page or len(involved_pages) > 1:
+                    extra_loc["pages"] = sorted({page, *involved_pages})
+                if refs:
+                    extra_loc["table_refs"] = refs
+                issues.append(issue_at(
+                    self, f"{label}加总不一致：总额{total}万元，所列分项（{listing}）合计{subtotal}万元，"
+                    f"相差{abs(subtotal - total)}万元。",
+                    page, text, start, end, severity="warn", checklist_item="C-10",
+                    expected=str(total), actual=str(subtotal),
+                    **extra_loc,
+                ))
+        if deferred_notes:
+            raise RuleDeferred(self.code, detail="；".join(deferred_notes), partial_issues=issues)
         return issues
 
 

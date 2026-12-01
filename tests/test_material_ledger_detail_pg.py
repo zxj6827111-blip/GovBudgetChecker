@@ -634,8 +634,8 @@ async def test_detail_queries_do_not_cross_unit_scope(detail_db):
         assert theirs not in str(timeline.model_dump())
 
 
-async def test_timeline_orders_by_fiscal_year_on_real_postgres(detail_db):
-    """F（续）。真库上按 fiscal_year 降序；未知年度不进任何具体年份。"""
+async def test_timeline_orders_by_reporting_year_on_real_postgres(detail_db):
+    """工作年度分组与材料财政年度分别验证；未知年度不进入已知分组。"""
     schema, pool = detail_db
     async with _conn(schema, pool) as conn:
         for year, kind in ((2023, "budget"), (2026, "budget"), (2024, "final")):
@@ -654,7 +654,10 @@ async def test_timeline_orders_by_fiscal_year_on_real_postgres(detail_db):
         service = MaterialDetailQueryService(conn)
         timeline = await service.unit_timeline(unit_id=SUB_UNIT)
 
-    assert [row.fiscal_year for row in timeline.years] == [2026, 2024, 2023]
+    assert [row.reporting_year for row in timeline.years] == [2026, 2025, 2023]
+    assert [row.fiscal_year for row in timeline.years] == [2026, 2025, 2023]  # 兼容旧行字段
+    final_slot, = timeline.years[1].final_slots
+    assert final_slot.fiscal_year == 2024
     assert len(timeline.unresolved_year_slots) == 1
     assert timeline.unresolved_year_slots[0].fiscal_year is None
     assert all(

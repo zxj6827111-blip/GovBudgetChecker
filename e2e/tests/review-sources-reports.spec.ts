@@ -2,11 +2,9 @@ import { buildDepartmentReportPageLocally } from "../../app/app/components/repor
 import type { JobSummaryRecord } from "../../app/lib/uiAdapters";
 import { expect, test, type Page } from "../../app/node_modules/playwright/test";
 
-/** 问题列表按需展开：断言列表行之前先展开（已展开时不重复点击）。 */
+/** 问题列表在 Plan A 右栏手风琴中默认展开。 */
 async function openIssueList(page: Page) {
-  const toggle = page.getByTestId("gbc-review-toggle-list");
-  if ((await toggle.getAttribute("aria-expanded")) !== "true") await toggle.click();
-  await expect(page.getByTestId("gbc-review-list-panel")).toBeVisible();
+  await expect(page.getByTestId("gbc-review-issues-list")).toBeVisible();
 }
 
 async function mockSession(page: Page) {
@@ -32,24 +30,27 @@ test("来源按钮显示完整 AI/规则结果，共同发现仍可单独查看�
     return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
   });
   await page.goto("/review?job=source-fixture");
-  // AI 侧与规则侧一致时，必须处理的是合并结果里的规则条目；AI 侧原条目在参考页签。
-  await page.getByTestId("gbc-review-tab-reference").click();
+  // AI 侧与规则侧一致时，必须处理的是合并结果里的规则条目；来源筛选可按需切换大模型。
   await openIssueList(page);
+  await page.getByTestId("gbc-review-toggle-source-details").click();
   await page.getByTestId("gbc-review-source-ai").click();
   await expect(page.getByTestId("gbc-review-issue-card-ai-common")).toBeVisible();
   await expect(page.getByTestId("gbc-review-issue-card-rule-common")).toHaveCount(0);
-  await expect(page.getByTestId("gbc-review-category-issue")).toContainText("1");
   await page.getByTestId("gbc-review-issue-card-ai-common").click();
   await expect(page.getByTestId("gbc-review-pdf-page-input")).toHaveValue("2");
   await expect(page.getByTestId("gbc-review-evidence-highlight")).toBeVisible();
   await expect(page.getByTestId("gbc-review-ai-location-unavailable")).toHaveCount(0);
-  await page.getByTestId("gbc-review-tab-issues").click();
-  await openIssueList(page);
+  await page.getByTestId("gbc-review-toggle-source-details").click();
   await page.getByTestId("gbc-review-source-rule").click();
   await expect(page.getByTestId("gbc-review-issue-card-rule-common")).toBeVisible();
+  await page.getByTestId("gbc-review-toggle-source-details").click();
   await page.getByTestId("gbc-review-source-common").click();
-  await expect(page.getByTestId("gbc-review-issue-card-rule-common")).toContainText("本地规则");
-  await expect(page.getByTestId("gbc-review-issue-card-rule-common")).toContainText("大模型");
+  const ruleCard = page.getByTestId("gbc-review-issue-card-rule-common");
+  if ((await ruleCard.getAttribute("aria-expanded")) !== "true") await ruleCard.click();
+  const basis = page.getByTestId("gbc-review-basis-rule-common");
+  await basis.locator("summary").click();
+  await expect(basis).toContainText("本地规则");
+  await expect(basis).toContainText("大模型");
 });
 
 test("部门报告同时保留 2026 预算、2025 和 2024 决算及未归属历史材料", async ({ page }) => {
@@ -77,19 +78,18 @@ test("部门报告同时保留 2026 预算、2025 和 2024 决算及未归属历
   await expect(page).toHaveURL(/\/reports\/dept$/);
   await expect(page.getByTestId("gbc-reports-year-tab-2026")).toHaveAttribute("aria-selected", "true");
   await expect(page.getByTestId("gbc-reports-year-tab-2025")).toBeVisible();
-  await expect(page.getByTestId("gbc-reports-year-tab-2024")).toBeVisible();
+  await expect(page.getByTestId("gbc-reports-year-tab-2024")).toHaveCount(0);
   await expect(page.getByTestId("material-report-budget26")).toBeVisible();
-  await expect(page.getByTestId("material-report-final25")).toHaveCount(0);
-  await expect(page.getByTestId("material-report-empty-final")).toBeVisible();
-  await page.getByTestId("gbc-reports-year-tab-2025").click();
   await expect(page.getByTestId("material-report-final25")).toBeVisible();
-  await expect(page.getByTestId("material-report-budget26")).toHaveCount(0);
-  await page.getByTestId("gbc-reports-year-tab-2024").click();
+  await expect(page.getByTestId("material-report-final24")).toHaveCount(0);
+  await page.getByTestId("gbc-reports-year-tab-2025").click();
   await expect(page.getByTestId("material-report-final24")).toBeVisible();
+  await expect(page.getByTestId("material-report-empty-budget")).toContainText("2025 年预算");
+  await expect(page.getByTestId("material-report-budget26")).toHaveCount(0);
   // 下属单位发布的部门汇总写明主体。
   await expect(page.getByTestId("material-report-final24")).toContainText("单位甲");
   await expect(page.getByTestId("material-report-final25")).toHaveCount(0);
-  await expect(page.getByTestId("material-report-final24").getByRole("link", { name: "进入复核" })).toHaveAttribute("href", "/review?job=final24&returnTo=%2Freports%2Fdept%3Fyear%3D2024");
+  await expect(page.getByTestId("material-report-final24").getByRole("link", { name: "进入复核" })).toHaveAttribute("href", "/review?job=final24&returnTo=%2Freports%2Fdept%3Fyear%3D2025");
   await page.getByTestId("gbc-reports-back-directory").click();
   await page.getByTestId("gbc-reports-org-unassigned").click();
   await expect(page.getByTestId("material-report-legacy")).toBeVisible();

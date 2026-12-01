@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import asyncio
 import hashlib
 import json
@@ -14,15 +15,17 @@ import secrets
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from fastapi import HTTPException
+from starlette.concurrency import run_in_threadpool
 
 from api import runtime
 from api.auth_utils import user_can_access_job
 from src.db.connection import DatabaseConnection
 from src.services.analysis_result_store import ensure_analysis_persistence_ready
 from src.services.decision_identity import decision_identity, valid_decision_identity
+from src.services.review_problem_set import finding_rule_id
 
 
 _LOCK = threading.RLock()
@@ -172,6 +175,10 @@ def _normalize_state(value: Any) -> Dict[str, Any]:
                 "organization_id": str(item.get("organization_id") or "").strip() or None,
                 "organization_name": str(item.get("organization_name") or "").strip() or None,
                 "note": str(item.get("note") or "").strip() or None,
+                "rule_id": str(item.get("rule_id") or "").strip() or None,
+                "reason_code": str(item.get("reason_code") or "").strip() or None,
+                "batch_id": str(item.get("batch_id") or "").strip() or None,
+                "batch_size": item.get("batch_size") if isinstance(item.get("batch_size"), int) and item.get("batch_size") > 0 else None,
                 "analysis_revision": str(item.get("analysis_revision") or "").strip() or None,
                 "decision_revision": str(item.get("decision_revision") or "").strip() or None,
                 "decision_actor": str(item.get("decision_actor") or "").strip() or None,
@@ -276,15 +283,27 @@ def _normalize_state(value: Any) -> Dict[str, Any]:
                 "slot_id": str(item.get("slot_id") or "").strip() or None,
                 "review_session_id": str(item.get("review_session_id") or "").strip() or None,
                 "analysis_basis_token": str(item.get("analysis_basis_token") or "").strip() or None,
+                "analysis_revision": str(item.get("analysis_revision") or "").strip() or None,
                 "completed_by": str(item.get("completed_by") or "").strip() or None,
                 "completed_at": str(item.get("completed_at") or "").strip() or _now(),
             }
+            if item.get("problem_snapshot_token"):
+                review_locks[normalized_job_id]["problem_snapshot_token"] = str(item["problem_snapshot_token"]).strip() or None
+
+    batch_records: Dict[str, Dict[str, Any]] = {}
+    raw_batches = raw.get("batch_records")
+    if isinstance(raw_batches, dict):
+        for b_id, batch in raw_batches.items():
+            normalized_bid = str(b_id or "").strip()
+            if normalized_bid and isinstance(batch, dict):
+                batch_records[normalized_bid] = copy.deepcopy(batch)
 
     return {
         "issues": issues,
         "decision_events": decision_events,
         "packages": packages,
         "review_locks": review_locks,
+        "batch_records": batch_records,
         "legacy_ignore_migrations": copy.deepcopy(raw.get("legacy_ignore_migrations")) if isinstance(raw.get("legacy_ignore_migrations"), dict) else {},
         "updated_at": raw.get("updated_at") or None,
         "revision": revision,
@@ -301,6 +320,7 @@ def _write_state(state: Dict[str, Any]) -> Dict[str, Any]:
         "decision_events": state.get("decision_events") or [],
         "packages": state["packages"],
         "review_locks": state.get("review_locks") or {},
+        "batch_records": state.get("batch_records") or {},
         "legacy_ignore_migrations": state.get("legacy_ignore_migrations") or {},
         "updated_at": _now(),
         "revision": int(state.get("revision") or 0) + 1,
@@ -408,25 +428,8 @@ async def _mirror_workflow_state(state: Dict[str, Any]) -> bool:
                 )
 
             await conn.execute("DELETE FROM workflow_issue_records")
-            for record in normalized["issues"].values():
-                await conn.execute(
-                    """
-                    INSERT INTO workflow_issue_records (
-                        workflow_key, job_uuid, issue_id, status, title, severity,
-                        page_number, organization_id, organization_name, note, updated_at
-                    )
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::text::timestamptz)
-                    ON CONFLICT (workflow_key)
-                    DO UPDATE SET
-                        status = EXCLUDED.status,
-                        title = EXCLUDED.title,
-                        severity = EXCLUDED.severity,
-                        page_number = EXCLUDED.page_number,
-                        organization_id = EXCLUDED.organization_id,
-                        organization_name = EXCLUDED.organization_name,
-                        note = EXCLUDED.note,
-                        updated_at = EXCLUDED.updated_at
-                    """,
+            issue_rows = [
+                (
                     record["key"],
                     record["job_id"],
                     record["issue_id"],
@@ -439,17 +442,35 @@ async def _mirror_workflow_state(state: Dict[str, Any]) -> bool:
                     record["note"],
                     record["updated_at"],
                 )
+                for record in normalized["issues"].values()
+            ]
+            issue_insert_sql = """
+                INSERT INTO workflow_issue_records (
+                    workflow_key, job_uuid, issue_id, status, title, severity,
+                    page_number, organization_id, organization_name, note, updated_at
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::text::timestamptz)
+                ON CONFLICT (workflow_key)
+                DO UPDATE SET
+                    status = EXCLUDED.status,
+                    title = EXCLUDED.title,
+                    severity = EXCLUDED.severity,
+                    page_number = EXCLUDED.page_number,
+                    organization_id = EXCLUDED.organization_id,
+                    organization_name = EXCLUDED.organization_name,
+                    note = EXCLUDED.note,
+                    updated_at = EXCLUDED.updated_at
+            """
+            if issue_rows:
+                if hasattr(conn, "executemany"):
+                    await conn.executemany(issue_insert_sql, issue_rows)
+                else:
+                    for row_args in issue_rows:
+                        await conn.execute(issue_insert_sql, *row_args)
 
             await conn.execute("DELETE FROM workflow_remediation_packages")
-            for package in normalized["packages"]:
-                await conn.execute(
-                    """
-                    INSERT INTO workflow_remediation_packages (
-                        package_id, name, organization_id, organization_name,
-                        job_ids, issue_keys, status, created_at, updated_at
-                    )
-                    VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7, $8::text::timestamptz, $9::text::timestamptz)
-                    """,
+            package_rows = [
+                (
                     package["id"],
                     package["name"],
                     package["organization_id"],
@@ -460,6 +481,21 @@ async def _mirror_workflow_state(state: Dict[str, Any]) -> bool:
                     package["created_at"],
                     package["updated_at"],
                 )
+                for package in normalized["packages"]
+            ]
+            package_insert_sql = """
+                INSERT INTO workflow_remediation_packages (
+                    package_id, name, organization_id, organization_name,
+                    job_ids, issue_keys, status, created_at, updated_at
+                )
+                VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7, $8::text::timestamptz, $9::text::timestamptz)
+            """
+            if package_rows:
+                if hasattr(conn, "executemany"):
+                    await conn.executemany(package_insert_sql, package_rows)
+                else:
+                    for row_args in package_rows:
+                        await conn.execute(package_insert_sql, *row_args)
             await conn.execute(
                 """
                 UPDATE workflow_state_mirror
@@ -480,10 +516,9 @@ async def _mirror_workflow_state(state: Dict[str, Any]) -> bool:
             await DatabaseConnection.release(conn)
 
 
-async def sync_workflow_recovery_state() -> bool:
-    """Retry the latest recovery snapshot after a previous database outage."""
+def _sync_workflow_recovery_state_local() -> Optional[Dict[str, Any]]:
     if not _store_path().is_file():
-        return False
+        return None
     with _state_lock():
         state = _read_state()
         # Upgrade a pre-mirror file in place once.  Future restarts can then
@@ -491,6 +526,14 @@ async def sync_workflow_recovery_state() -> bool:
         # replaying revision 0.
         if int(state.get("revision") or 0) <= 0:
             state = _write_state(state)
+        return state
+
+
+async def sync_workflow_recovery_state() -> bool:
+    """Retry the latest recovery snapshot after a previous database outage."""
+    state = await run_in_threadpool(_sync_workflow_recovery_state_local)
+    if state is None:
+        return False
     return await persist_workflow_state(state)
 
 
@@ -565,13 +608,47 @@ def _find_issue(payload: Dict[str, Any], issue_id: str) -> Optional[Dict[str, An
     return _find_structured_review_item(payload, issue_id) or _find_report_review_item(payload, issue_id)
 
 
+def _load_job_payload_lightweight(job_id: str) -> Dict[str, Any]:
+    try:
+        return runtime.get_job_status_payload(
+            job_id,
+            apply_issue_filters=False,
+            include_review_report=False,
+            enrich_pdf=False,
+            copy_result=False,
+        )
+    except TypeError:
+        return runtime.get_job_status_payload(job_id, apply_issue_filters=False)
+
+
+def _load_job_payload_raw(job_id: str) -> Dict[str, Any]:
+    try:
+        return runtime.get_job_status_payload(
+            job_id,
+            apply_issue_filters=False,
+            include_review_report=False,
+            enrich_pdf=False,
+        )
+    except TypeError:
+        return runtime.get_job_status_payload(job_id, apply_issue_filters=False)
+
+
 def _job_issue_and_alias(
     user: Dict[str, Any], job_id: str, issue_id: str
 ) -> tuple[Dict[str, Any], Dict[str, Any], Optional[str]]:
-    payload = runtime.get_job_status_payload(job_id, apply_issue_filters=False)
+    payload = _load_job_payload_lightweight(job_id)
     if not user_can_access_job(user, payload):
         raise HTTPException(status_code=403, detail="job access denied")
     issue = _find_issue(payload, issue_id)
+    if issue is None and not isinstance(payload.get("review_report"), dict):
+        payload = _load_job_payload_raw(job_id)
+        if not isinstance(payload.get("review_report"), dict) and (
+            str(payload.get("status") or "").strip().lower() in runtime.TERMINAL_ANALYSIS_STATUSES
+        ):
+            from src.schemas.review_report import build_review_report
+
+            payload["review_report"] = build_review_report(payload)
+        issue = _find_issue(payload, issue_id)
     if issue is None:
         raise HTTPException(status_code=404, detail="issue_id does not exist")
     canonical = str(issue.get("id") or "")
@@ -668,10 +745,19 @@ def _find_structured_review_item(
 
 
 def _job_and_issue(user: Dict[str, Any], job_id: str, issue_id: str) -> tuple[Dict[str, Any], Dict[str, Any]]:
-    payload = runtime.get_job_status_payload(job_id, apply_issue_filters=False)
+    payload = _load_job_payload_lightweight(job_id)
     if not user_can_access_job(user, payload):
         raise HTTPException(status_code=403, detail="job access denied")
     issue = _find_issue(payload, issue_id)
+    if issue is None and not isinstance(payload.get("review_report"), dict):
+        payload = _load_job_payload_raw(job_id)
+        if not isinstance(payload.get("review_report"), dict) and (
+            str(payload.get("status") or "").strip().lower() in runtime.TERMINAL_ANALYSIS_STATUSES
+        ):
+            from src.schemas.review_report import build_review_report
+
+            payload["review_report"] = build_review_report(payload)
+        issue = _find_issue(payload, issue_id)
     if issue is None:
         raise HTTPException(status_code=404, detail="issue_id does not exist")
     return payload, issue
@@ -716,7 +802,7 @@ def get_visible_state(user: Dict[str, Any], *, job_id: Optional[str] = None) -> 
                 continue
             if record_job not in job_payloads:
                 try:
-                    job_payloads[record_job] = runtime.get_job_status_payload(record_job, apply_issue_filters=False)
+                    job_payloads[record_job] = _load_job_payload_lightweight(record_job)
                 except HTTPException:
                     job_payloads[record_job] = None
             payload = job_payloads[record_job]
@@ -757,8 +843,8 @@ def get_visible_state(user: Dict[str, Any], *, job_id: Optional[str] = None) -> 
                 if projected:
                     # 同源后继的有效决定可能来自另一旧ID；不能让祖先较大的
                     # per-issue revision 把旧备注/隐藏标记重新盖回页面。
-                    for field in ('note', 'hide_from_results', 'analysis_revision',
-                                  'decision_revision', 'updated_at'):
+                    for field in ('note', 'reason_code', 'batch_id', 'batch_size', 'rule_id',
+                                  'hide_from_results', 'analysis_revision', 'decision_revision', 'updated_at'):
                         visible[field] = projected.get(field)
                     visible['decision_actor'] = projected.get('actor')
                 if not projected and str(record.get('analysis_revision') or '') != str(payload.get('analysis_revision') or ''):
@@ -820,7 +906,7 @@ def get_package_report_payloads(user: Dict[str, Any], package_id: str) -> Dict[s
 
 def _can_read_job(user: Dict[str, Any], job_id: str) -> bool:
     try:
-        return user_can_access_job(user, runtime.get_job_status_payload(job_id, apply_issue_filters=False))
+        return user_can_access_job(user, _load_job_payload_lightweight(job_id))
     except HTTPException:
         return False
 
@@ -1018,6 +1104,10 @@ def _project_group(canonical_id: str, issue: Dict[str, Any], records: List[Dict[
         "decision_revision": str(record.get("decision_revision") or "1"),
         "inherited": inherited,
         "actor": record.get("decision_actor"),
+        "reason_code": record.get("reason_code"),
+        "batch_id": record.get("batch_id"),
+        "batch_size": record.get("batch_size"),
+        "rule_id": str(issue.get("rule_id") or issue.get("rule") or record.get("rule_id") or "").strip() or None,
         "updated_at": record.get("updated_at"),
         "hide_from_results": status == 'no_issue' and bool(record.get("hide_from_results", False)),
         "decision_origin": record.get("decision_origin") or "workflow",
@@ -1030,8 +1120,30 @@ def _project_group(canonical_id: str, issue: Dict[str, Any], records: List[Dict[
     return result
 
 
+def _parse_iso_utc(raw: Any) -> Optional[datetime]:
+    if isinstance(raw, datetime):
+        dt = raw
+    else:
+        txt = str(raw or "").strip()
+        if not txt:
+            return None
+        if txt.endswith("Z"):
+            txt = f"{txt[:-1]}+00:00"
+        try:
+            dt = datetime.fromisoformat(txt)
+        except ValueError:
+            return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 def project_job_issue_decisions(
-    job_id: str, payload: Dict[str, Any], *, _state: Optional[Dict[str, Any]] = None
+    job_id: str,
+    payload: Dict[str, Any],
+    *,
+    _state: Optional[Dict[str, Any]] = None,
+    as_of: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Project only decisions that still match this report revision or issue identity.
 
@@ -1042,6 +1154,7 @@ def project_job_issue_decisions(
     normalized_job_id = str(job_id or "").strip()
     if not revision:
         return []
+    as_of_dt = _parse_iso_utc(as_of) if as_of else None
     if _state is None:
         with _state_lock():
             state = _read_state()
@@ -1052,6 +1165,10 @@ def project_job_issue_decisions(
     events_by_issue: Dict[str, List[Dict[str, Any]]] = {}
     for event in state.get("decision_events", []):
         if str(event.get("job_id") or "") == normalized_job_id:
+            if as_of_dt is not None:
+                ev_dt = _parse_iso_utc(event.get("updated_at") or event.get("created_at"))
+                if ev_dt is not None and ev_dt > as_of_dt:
+                    continue
             events_by_issue.setdefault(str(event.get("issue_id") or ""), []).append(event)
     grouped: Dict[str, Dict[str, Any]] = {}
     identities: Dict[str, Dict[str, Dict[str, Any]]] = {}
@@ -1214,7 +1331,7 @@ def _problem_snapshot_components(state: Dict[str, Any], job_id: str) -> Dict[str
         # 没有人工决定时无需加载报告；待处理问题仍由调用方按分析结果计算。
         return {"decisions": [], "ignored_issue_ids": []}
     try:
-        payload = runtime.get_job_status_payload(job_id, apply_issue_filters=False)
+        payload = _load_job_payload_lightweight(job_id)
     except HTTPException:
         return {"decisions": [], "ignored_issue_ids": []}
     projected = project_job_issue_decisions(job_id, payload, _state=state)
@@ -1238,6 +1355,10 @@ def _snapshot_token_from_components(components: Dict[str, Any]) -> str:
     payload = {"algorithm": PROBLEM_SNAPSHOT_ALGORITHM, **components}
     canonical = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+_EMPTY_PROBLEM_SNAPSHOT_COMPONENTS = {"decisions": [], "ignored_issue_ids": []}
+_EMPTY_PROBLEM_SNAPSHOT_TOKEN = _snapshot_token_from_components(_EMPTY_PROBLEM_SNAPSHOT_COMPONENTS)
 
 
 def _problem_snapshot_token(state: Dict[str, Any], job_id: str) -> str:
@@ -1274,6 +1395,88 @@ def get_job_problem_snapshot(job_id: str) -> Dict[str, Any]:
         }
 
 
+def get_jobs_problem_snapshots(job_ids: Sequence[str]) -> Dict[str, Dict[str, Any]]:
+    """批量读取多个任务的问题集合快照，同一把文件锁内只读取一次状态文件。"""
+    unique_ids: List[str] = []
+    seen: Set[str] = set()
+    for raw in job_ids:
+        normalized = str(raw or "").strip()
+        if normalized and normalized not in seen:
+            seen.add(normalized)
+            unique_ids.append(normalized)
+    if not unique_ids:
+        return {}
+    with _state_lock():
+        state = _read_state()
+        jobs_with_events = {
+            str(event.get("job_id") or "")
+            for event in state.get("decision_events", [])
+            if isinstance(event, dict) and event.get("job_id")
+        }
+        snapshots: Dict[str, Dict[str, Any]] = {}
+        for normalized in unique_ids:
+            ignored_path = runtime.get_ignored_issues_path(runtime.UPLOAD_ROOT / normalized)
+            if ignored_path.is_file() and _migrate_legacy_ignored_locked(state, normalized):
+                jobs_with_events.add(normalized)
+            if normalized not in jobs_with_events:
+                snapshots[normalized] = {
+                    "decisions": {},
+                    "ignored_issue_ids": [],
+                    "token": _EMPTY_PROBLEM_SNAPSHOT_TOKEN,
+                }
+                continue
+            components = _problem_snapshot_components(state, normalized)
+            snapshots[normalized] = {
+                "decisions": dict(components["decisions"]),
+                "ignored_issue_ids": components["ignored_issue_ids"],
+                "token": _snapshot_token_from_components(components),
+            }
+        return snapshots
+
+
+def get_jobs_decision_revisions(job_ids: Sequence[str]) -> Dict[str, Dict[str, int]]:
+    """批量读取多个任务当前有效决定的 per-issue revision，供跨材料批量列表携带乐观锁版本号。"""
+    unique_ids: List[str] = []
+    seen: Set[str] = set()
+    for raw in job_ids:
+        normalized = str(raw or "").strip()
+        if normalized and normalized not in seen:
+            seen.add(normalized)
+            unique_ids.append(normalized)
+    if not unique_ids:
+        return {}
+    with _state_lock():
+        state = _read_state()
+        jobs_with_events = {
+            str(event.get("job_id") or "")
+            for event in state.get("decision_events", [])
+            if isinstance(event, dict) and event.get("job_id")
+        }
+        revisions_by_job: Dict[str, Dict[str, int]] = {}
+        for normalized in unique_ids:
+            if normalized not in jobs_with_events:
+                revisions_by_job[normalized] = {}
+                continue
+            try:
+                payload = _load_job_payload_lightweight(normalized)
+            except HTTPException:
+                revisions_by_job[normalized] = {}
+                continue
+            projected = project_job_issue_decisions(normalized, payload, _state=state)
+            revs: Dict[str, int] = {}
+            for item in projected:
+                iid = str(item.get("issue_id") or "").strip()
+                if not iid:
+                    continue
+                raw_rev = item.get("decision_revision")
+                try:
+                    revs[iid] = int(str(raw_rev)) if raw_rev is not None else 0
+                except (TypeError, ValueError):
+                    revs[iid] = 0
+            revisions_by_job[normalized] = revs
+        return revisions_by_job
+
+
 def set_review_lock_if_problem_snapshot_matches(
     job_id: str,
     *,
@@ -1282,6 +1485,7 @@ def set_review_lock_if_problem_snapshot_matches(
     review_session_id: Optional[str],
     analysis_basis_token: Optional[str],
     completed_by: Optional[str],
+    analysis_revision: Optional[str] = None,
 ) -> Dict[str, Any]:
     """**比较后再落锁**：问题集合自门禁判定以来没变才写编辑锁。
 
@@ -1320,6 +1524,7 @@ def set_review_lock_if_problem_snapshot_matches(
             "slot_id": str(slot_id or "").strip() or None,
             "review_session_id": str(review_session_id or "").strip() or None,
             "analysis_basis_token": str(analysis_basis_token or "").strip() or None,
+            "analysis_revision": str(analysis_revision or "").strip() or None,
             "completed_by": str(completed_by or "").strip() or None,
             "problem_snapshot_token": current_token,
             "completed_at": _now(),
@@ -1334,17 +1539,26 @@ def _decision_record(
     actor: Optional[str], note: Optional[str], hide_from_results: bool = False,
     origin: str = "workflow", migration_id: Optional[str] = None,
     resolved_from_issue_id: Optional[str] = None,
+    reason_code: Optional[str] = None,
+    batch_id: Optional[str] = None,
+    batch_size: Optional[int] = None,
 ) -> Dict[str, Any]:
     revision = str(payload.get("analysis_revision") or "").strip()
     if not revision:
         raise HTTPException(status_code=409, detail={"error": "analysis_identity_required", "message": "当前分析未记录版本，不能认定问题已处理"})
     job_id, issue_id = str(payload["job_id"]), str(issue["id"])
     org_id, org_name = _organization_context(payload)
+    rule_id = str(issue.get("rule_id") or issue.get("rule") or "").strip() or None
+    normalized_reason = str(reason_code or "").strip() or None if status == "no_issue" else None
+    normalized_batch_id = str(batch_id or "").strip() or None
+    normalized_batch_size = int(batch_size) if normalized_batch_id and batch_size and batch_size > 0 else None
     return {
         "key": _workflow_key(job_id, issue_id), "job_id": job_id, "issue_id": issue_id,
         "status": status, "title": str(issue.get("title") or issue.get("message") or "").strip() or None,
         "severity": str(issue.get("severity") or "").strip() or None, "page": _issue_page(issue),
         "organization_id": org_id, "organization_name": org_name, "note": str(note or "").strip() or None,
+        "rule_id": rule_id, "reason_code": normalized_reason,
+        "batch_id": normalized_batch_id, "batch_size": normalized_batch_size,
         "analysis_revision": revision, "decision_actor": actor,
         "check_relation_id": str(issue.get("check_relation_id") or "").strip() or None,
         "fact_ids": _strings(issue.get("fact_ids")), "evidence_ids": _strings(issue.get("evidence_ids")),
@@ -1386,7 +1600,7 @@ def _migrate_legacy_ignored_locked(state: Dict[str, Any], job_id: str) -> bool:
         bound = None
         if revision:
             try:
-                current = runtime.get_job_status_payload(job_id, apply_issue_filters=False)
+                current = _load_job_payload_raw(job_id)
             except HTTPException:
                 current = {}
             if str(current.get("analysis_revision") or "") == revision:
@@ -1424,7 +1638,7 @@ def _migrate_legacy_ignored_locked(state: Dict[str, Any], job_id: str) -> bool:
                                   "source_payload": legacy, "migrated_at": _now(), "outcomes": outcomes}
         written = _write_state(state)
         state.update(written)
-        runtime.invalidate_job_summary_cache(job_id)
+        _invalidate_job_summary_cache_workflow_only(job_id)
         _record_persistence_state("pending_retry", "legacy workflow migration requires mirror sync")
     if archive_path.exists():
         if archive_path.read_bytes() != source:
@@ -1459,10 +1673,16 @@ def set_job_ignored_issue_ids(
     with _state_lock():
         state = _read_state()
         _require_issue_mutable(state, normalized)
-        payload = runtime.get_job_status_payload(normalized, apply_issue_filters=False)
+        payload = _load_job_payload_raw(normalized)
         if user is not None and not user_can_access_job(user, payload):
             raise HTTPException(status_code=403, detail="job access denied")
         _migrate_legacy_ignored_locked(state, normalized)
+        if not isinstance(payload.get("review_report"), dict) and (
+            str(payload.get("status") or "").strip().lower() in runtime.TERMINAL_ANALYSIS_STATUSES
+        ):
+            from src.schemas.review_report import build_review_report
+
+            payload["review_report"] = build_review_report(payload)
         current = {item["issue_id"] for item in project_job_issue_decisions(normalized, payload, _state=state)
                    if item["status"] == "no_issue" and item["hide_from_results"]}
         target = current | requested if append else requested
@@ -1481,7 +1701,7 @@ def set_job_ignored_issue_ids(
         if target != current:
             _write_state(state)
             _record_persistence_state("pending_retry", "workflow decision requires mirror sync")
-            runtime.invalidate_job_summary_cache(normalized)
+            _invalidate_job_summary_cache_workflow_only(normalized)
         return {"issue_ids": sorted(target), "authority": "workflow", "updated_at": _now()}
 
 
@@ -1512,6 +1732,7 @@ def set_review_lock(
     review_session_id: Optional[str],
     analysis_basis_token: Optional[str],
     completed_by: Optional[str],
+    analysis_revision: Optional[str] = None,
 ) -> Dict[str, Any]:
     """复核完成时落下编辑锁：该任务的问题在重新开始复核前不可再改。
 
@@ -1529,6 +1750,7 @@ def set_review_lock(
             "slot_id": str(slot_id or "").strip() or None,
             "review_session_id": str(review_session_id or "").strip() or None,
             "analysis_basis_token": str(analysis_basis_token or "").strip() or None,
+            "analysis_revision": str(analysis_revision or "").strip() or None,
             "completed_by": str(completed_by or "").strip() or None,
             "completed_at": _now(),
         }
@@ -1622,6 +1844,65 @@ def _require_issue_mutable(state: Dict[str, Any], job_id: str) -> None:
     )
 
 
+_FORBIDDEN_BATCH_IGNORE_SEVERITIES = frozenset({"critical", "high"})
+
+
+def _normalized_severity_bucket(issue: Mapping[str, Any]) -> str:
+    value = str(issue.get("severity") or "").strip().lower()
+    if value in {"critical", "fatal"}:
+        return "critical"
+    if value in {"high", "error"}:
+        return "high"
+    if value in {"medium", "warn", "warning"}:
+        return "medium"
+    if value == "manual_review":
+        return "manual_review"
+    if value == "low":
+        return "low"
+    return "info"
+
+
+def _invalidate_worklist_cache_best_effort(job_ids: Sequence[str]) -> None:
+    try:
+        from src.services.review_worklist_service import invalidate_worklist_summary_cache
+
+        invalidate_worklist_summary_cache(job_ids)
+    except Exception:
+        logger.debug("Worklist cache invalidation skipped", exc_info=True)
+
+
+def _invalidate_job_summary_cache_workflow_only(job_id: str) -> None:
+    try:
+        runtime.invalidate_job_summary_cache(job_id, invalidate_workflow_payload=False)
+    except TypeError:
+        runtime.invalidate_job_summary_cache(job_id)
+
+
+def _update_issue_local(
+    user: Dict[str, Any],
+    *,
+    normalized_job_id: str,
+    normalized_issue_id: str,
+    normalized_status: str,
+    note: Optional[str],
+    reason_code: Optional[str],
+) -> Dict[str, Any]:
+    with _state_lock():
+        state = _read_state()
+        _require_issue_mutable(state, normalized_job_id)
+        payload, issue, resolved_from = _job_issue_and_alias(user, normalized_job_id, normalized_issue_id)
+        _migrate_legacy_ignored_locked(state, normalized_job_id)
+        record = _decision_record(payload, issue, status=normalized_status,
+                                  actor=str(user.get("username") or user.get("user_id") or user.get("id") or "").strip() or None,
+                                  note=note, resolved_from_issue_id=resolved_from,
+                                  reason_code=reason_code)
+        _record_decision(state, record)
+        next_state = _write_state(state)
+        _invalidate_job_summary_cache_workflow_only(normalized_job_id)
+        _invalidate_worklist_cache_best_effort([normalized_job_id])
+        return next_state
+
+
 async def update_issue(
     user: Dict[str, Any],
     *,
@@ -1629,6 +1910,7 @@ async def update_issue(
     issue_id: str,
     status: str,
     note: Optional[str],
+    reason_code: Optional[str] = None,
 ) -> Dict[str, Any]:
     normalized_job_id = str(job_id or "").strip()
     normalized_issue_id = str(issue_id or "").strip()
@@ -1638,19 +1920,476 @@ async def update_issue(
     if normalized_status not in _VALID_STATUSES:
         raise HTTPException(status_code=400, detail="invalid workflow status")
 
+    next_state = await run_in_threadpool(
+        _update_issue_local,
+        user,
+        normalized_job_id=normalized_job_id,
+        normalized_issue_id=normalized_issue_id,
+        normalized_status=normalized_status,
+        note=note,
+        reason_code=reason_code,
+    )
+    await persist_workflow_state(next_state)
+    return next_state
+
+
+def _require_batch_rule_id(issue: Mapping[str, Any], job_id: str, issue_id: str) -> None:
+    if not finding_rule_id(issue):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "batch_rule_id_required",
+                "message": "缺少检查规则编号，请逐条对照原文核实。",
+                "job_id": job_id,
+                "issue_id": issue_id,
+            },
+        )
+
+
+def _cross_job_batch_update_local(
+    user: Dict[str, Any],
+    *,
+    deduped_requests: List[Dict[str, Any]],
+    normalized_status: str,
+    normalized_reason: Optional[str],
+    normalized_note: Optional[str],
+    actor: Optional[str],
+    batch_id: str,
+) -> Tuple[Dict[str, Any], int, List[str]]:
+    validated: List[Tuple[Dict[str, Any], Dict[str, Any], Optional[str], Optional[Dict[str, Any]]]] = []
+    affected_jobs: Set[str] = set()
+    migrated_jobs: Set[str] = set()
+    projected_by_job: Dict[str, Dict[str, Dict[str, Any]]] = {}
+
+    with _state_lock():
+        state = _read_state()
+        for entry in deduped_requests:
+            job_id = entry["job_id"]
+            issue_id = entry["issue_id"]
+            expected_fp = entry["fingerprint"]
+            expected_rev = entry.get("expected_decision_revision")
+            payload, issue, resolved_from = _job_issue_and_alias(user, job_id, issue_id)
+            _require_issue_mutable(state, job_id)
+            if not str(payload.get("analysis_revision") or "").strip():
+                raise HTTPException(
+                    status_code=409,
+                    detail={"error": "analysis_identity_required", "message": "当前分析未记录版本，不能批量判定"},
+                )
+            _require_batch_rule_id(issue, job_id, issue_id)
+            sev_bucket = _normalized_severity_bucket(issue)
+            if normalized_status == "no_issue" and sev_bucket in _FORBIDDEN_BATCH_IGNORE_SEVERITIES:
+                raise HTTPException(
+                    status_code=400,
+                    detail={
+                        "error": "batch_ignore_high_severity_forbidden",
+                        "message": "严重或较重问题不允许批量判为误报，请逐条对照原文核实。",
+                        "job_id": job_id,
+                        "issue_id": issue_id,
+                    },
+                )
+            actual_fp = issue_identity_fingerprint(issue)
+            if expected_fp and expected_fp != actual_fp:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "error": "issue_fingerprint_mismatch",
+                        "message": "部分问题内容已更新，请刷新后重试。",
+                        "job_id": job_id,
+                        "issue_id": issue_id,
+                    },
+                )
+            if job_id not in migrated_jobs:
+                _migrate_legacy_ignored_locked(state, job_id)
+                migrated_jobs.add(job_id)
+            if job_id not in projected_by_job:
+                projected_by_job[job_id] = {
+                    str(item.get("issue_id") or ""): item
+                    for item in project_job_issue_decisions(job_id, payload, _state=state)
+                    if item.get("issue_id")
+                }
+            canonical_id = str(issue["id"])
+            current_dec = projected_by_job[job_id].get(canonical_id)
+            current_status = str((current_dec or {}).get("status") or "pending")
+            raw_current_rev = (current_dec or {}).get("decision_revision")
+            try:
+                current_dec_rev = int(str(raw_current_rev)) if raw_current_rev is not None else 0
+            except (TypeError, ValueError):
+                current_dec_rev = 0
+            # 已明确完结的问题（已确认/已忽略误报/已入包）严禁通过跨材料批量覆盖，即使版本碰巧一致
+            if current_status in {"confirmed", "no_issue", "in_package"}:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "error": "issue_already_decided",
+                        "message": "部分问题已被其他人判定，请刷新待办列表后重试。",
+                        "job_id": job_id,
+                        "issue_id": canonical_id,
+                        "current_status": current_status,
+                        "current_decision_revision": current_dec_rev,
+                    },
+                )
+            if expected_rev is not None:
+                if current_dec_rev != expected_rev:
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "error": "issue_decision_conflict",
+                            "message": "部分问题的判定状态已变更，请刷新后重试。",
+                            "job_id": job_id,
+                            "issue_id": canonical_id,
+                            "current_status": current_status,
+                            "current_decision_revision": current_dec_rev,
+                        },
+                    )
+            elif current_status != "pending":
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "error": "issue_already_decided",
+                        "message": "部分问题已被其他人判定，请刷新待办列表后重试。",
+                        "job_id": job_id,
+                        "issue_id": canonical_id,
+                        "current_status": current_status,
+                    },
+                )
+            validated.append((payload, issue, resolved_from, current_dec))
+            affected_jobs.add(job_id)
+
+        batch_items_snapshot: List[Dict[str, Any]] = []
+        batch_size = len(validated)
+        for payload, issue, resolved_from, current_dec in validated:
+            job_id = str(payload["job_id"])
+            canonical_id = str(issue["id"])
+            prev = current_dec or {}
+            batch_items_snapshot.append(
+                {
+                    "job_id": job_id,
+                    "issue_id": canonical_id,
+                    "analysis_revision": str(payload.get("analysis_revision") or ""),
+                    "fingerprint": issue_identity_fingerprint(issue),
+                    "identity_digest": (decision_identity(payload, issue) or {}).get("digest"),
+                    "previous_status": str(prev.get("status") or "pending"),
+                    "previous_note": prev.get("note"),
+                    "previous_reason_code": prev.get("reason_code"),
+                    "previous_batch_id": prev.get("batch_id"),
+                    "previous_batch_size": prev.get("batch_size"),
+                }
+            )
+            record = _decision_record(
+                payload,
+                issue,
+                status=normalized_status,
+                actor=actor,
+                note=normalized_note,
+                reason_code=normalized_reason,
+                batch_id=batch_id,
+                batch_size=batch_size,
+                resolved_from_issue_id=resolved_from,
+            )
+            _record_decision(state, record)
+
+        batch_records = dict(state.get("batch_records") or {})
+        batch_records[batch_id] = {
+            "batch_id": batch_id,
+            "actor": actor,
+            "status": normalized_status,
+            "reason_code": normalized_reason,
+            "note": normalized_note,
+            "created_at": _now(),
+            "items": batch_items_snapshot,
+        }
+        while len(batch_records) > 500:
+            batch_records.pop(next(iter(batch_records)))
+        state["batch_records"] = batch_records
+
+        next_state = _write_state(state)
+        for job_id in affected_jobs:
+            _invalidate_job_summary_cache_workflow_only(job_id)
+        sorted_affected = sorted(affected_jobs)
+        _invalidate_worklist_cache_best_effort(sorted_affected)
+    return next_state, len(validated), sorted_affected
+
+
+async def cross_job_batch_update(
+    user: Dict[str, Any],
+    *,
+    items: Any,
+    status: str,
+    reason_code: Optional[str] = None,
+    note: Optional[str] = None,
+) -> Dict[str, Any]:
+    """跨材料批量判定同类问题（仅允许 confirmed / no_issue，严重与较重禁止批量忽略）。"""
+    normalized_status = str(status or "").strip()
+    if normalized_status not in {"confirmed", "no_issue"}:
+        raise HTTPException(status_code=400, detail="cross_job_batch_update status must be confirmed or no_issue")
+    if not isinstance(items, list) or not items:
+        raise HTTPException(status_code=400, detail="items must be a non-empty list")
+    if len(items) > 500:
+        raise HTTPException(status_code=400, detail="too many batch items (max 500)")
+
+    normalized_reason = str(reason_code or "").strip() or None
+    normalized_note = str(note or "").strip() or None
+    if normalized_status == "no_issue":
+        if not normalized_reason:
+            raise HTTPException(status_code=400, detail="reason_code is required when marking false positive")
+        if normalized_reason == "other":
+            detail_body = normalized_note or ""
+            for prefix in ("忽略理由：其他", "其他", "说明："):
+                if detail_body.startswith(prefix):
+                    detail_body = detail_body[len(prefix):].lstrip("：:\n ")
+            if not detail_body.strip():
+                raise HTTPException(status_code=400, detail="note is required when reason_code is other")
+
+    deduped_requests: List[Dict[str, Any]] = []
+    seen_pairs: Set[Tuple[str, str]] = set()
+    for raw in items:
+        if not isinstance(raw, dict):
+            raise HTTPException(status_code=400, detail="each batch item must be an object")
+        job_id = str(raw.get("job_id") or "").strip()
+        issue_id = str(raw.get("issue_id") or "").strip()
+        fingerprint = str(raw.get("fingerprint") or raw.get("expected_fingerprint") or "").strip()
+        raw_expected_rev = raw.get("expected_decision_revision")
+        if raw_expected_rev is None and "decision_revision" in raw:
+            raw_expected_rev = raw.get("decision_revision")
+        expected_decision_revision: Optional[int] = None
+        if raw_expected_rev is not None and str(raw_expected_rev).strip() != "":
+            try:
+                expected_decision_revision = int(str(raw_expected_rev).strip())
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=400, detail="expected_decision_revision must be an integer")
+            if expected_decision_revision < 0:
+                raise HTTPException(status_code=400, detail="expected_decision_revision must be non-negative")
+        if not job_id or not issue_id:
+            raise HTTPException(status_code=400, detail="each batch item requires job_id and issue_id")
+        pair = (job_id, issue_id)
+        if pair in seen_pairs:
+            continue
+        seen_pairs.add(pair)
+        deduped_requests.append(
+            {
+                "job_id": job_id,
+                "issue_id": issue_id,
+                "fingerprint": fingerprint,
+                "expected_decision_revision": expected_decision_revision,
+            }
+        )
+
+    if not deduped_requests:
+        raise HTTPException(status_code=400, detail="items must be non-empty")
+
+    actor = str(user.get("username") or user.get("user_id") or user.get("id") or "").strip() or None
+    batch_id = f"batch-{int(time.time() * 1000)}-{secrets.token_hex(4)}"
+    next_state, updated_count, affected_jobs = await run_in_threadpool(
+        _cross_job_batch_update_local,
+        user,
+        deduped_requests=deduped_requests,
+        normalized_status=normalized_status,
+        normalized_reason=normalized_reason,
+        normalized_note=normalized_note,
+        actor=actor,
+        batch_id=batch_id,
+    )
+
+    await persist_workflow_state(next_state)
+    return {
+        "state": next_state,
+        "batch_id": batch_id,
+        "updated_count": updated_count,
+        "affected_jobs": affected_jobs,
+    }
+
+
+def _undo_batch_local(
+    user: Dict[str, Any],
+    *,
+    normalized_bid: str,
+    actor: Optional[str],
+) -> Tuple[Dict[str, Any], int, int, List[str]]:
+    restored_count = 0
+    skipped_count = 0
+    affected_jobs: Set[str] = set()
+
+    with _state_lock():
+        state = _read_state()
+        batch = (state.get("batch_records") or {}).get(normalized_bid)
+        if not isinstance(batch, dict):
+            raise HTTPException(status_code=404, detail="batch_id not found")
+        batch_items = [item for item in (batch.get("items") or []) if isinstance(item, dict)]
+
+        candidates: List[Tuple[Dict[str, Any], Dict[str, Any], Optional[str], Dict[str, Any]]] = []
+        for entry in batch_items:
+            job_id = str(entry.get("job_id") or "").strip()
+            issue_id = str(entry.get("issue_id") or "").strip()
+            if not job_id or not issue_id:
+                continue
+            key = _workflow_key(job_id, issue_id)
+            current = state.get("issues", {}).get(key) or {}
+            if str(current.get("batch_id") or "") != normalized_bid:
+                skipped_count += 1
+                continue
+            try:
+                payload, issue, resolved_from = _job_issue_and_alias(user, job_id, issue_id)
+            except HTTPException as exc:
+                if exc.status_code == 404:
+                    skipped_count += 1
+                    continue
+                raise
+            expected_rev = str(entry.get("analysis_revision") or current.get("analysis_revision") or "").strip()
+            actual_rev = str(payload.get("analysis_revision") or "").strip()
+            if expected_rev and actual_rev != expected_rev:
+                skipped_count += 1
+                continue
+            expected_fp = str(entry.get("fingerprint") or current.get("identity_fingerprint") or "").strip()
+            if expected_fp and issue_identity_fingerprint(issue) != expected_fp:
+                skipped_count += 1
+                continue
+            expected_digest = str(entry.get("identity_digest") or "").strip()
+            if not expected_digest and isinstance(current.get("decision_identity"), dict):
+                expected_digest = str(current["decision_identity"].get("digest") or "").strip()
+            if expected_digest:
+                actual_digest = str((decision_identity(payload, issue) or {}).get("digest") or "").strip()
+                if actual_digest != expected_digest:
+                    skipped_count += 1
+                    continue
+            _require_issue_mutable(state, job_id)
+            candidates.append((payload, issue, resolved_from, entry))
+            affected_jobs.add(job_id)
+
+        for payload, issue, resolved_from, entry in candidates:
+            prev_status = str(entry.get("previous_status") or "pending")
+            if prev_status not in _VALID_STATUSES:
+                prev_status = "pending"
+            record = _decision_record(
+                payload,
+                issue,
+                status=prev_status,
+                actor=actor,
+                note=entry.get("previous_note"),
+                reason_code=entry.get("previous_reason_code"),
+                batch_id=entry.get("previous_batch_id"),
+                batch_size=entry.get("previous_batch_size"),
+                resolved_from_issue_id=resolved_from,
+            )
+            _record_decision(state, record)
+            restored_count += 1
+
+        next_state = _write_state(state)
+        for job_id in affected_jobs:
+            _invalidate_job_summary_cache_workflow_only(job_id)
+        sorted_affected = sorted(affected_jobs)
+        if sorted_affected:
+            _invalidate_worklist_cache_best_effort(sorted_affected)
+    return next_state, restored_count, skipped_count, sorted_affected
+
+
+async def undo_batch(user: Dict[str, Any], *, batch_id: str) -> Dict[str, Any]:
+    """按 batch_id 整批撤销，仅恢复当前仍保持该批标记的条目。"""
+    normalized_bid = str(batch_id or "").strip()
+    if not normalized_bid:
+        raise HTTPException(status_code=400, detail="batch_id is required")
+
+    actor = str(user.get("username") or user.get("user_id") or user.get("id") or "").strip() or None
+    next_state, restored_count, skipped_count, affected_jobs = await run_in_threadpool(
+        _undo_batch_local,
+        user,
+        normalized_bid=normalized_bid,
+        actor=actor,
+    )
+
+    if restored_count > 0:
+        await persist_workflow_state(next_state)
+    return {
+        "state": next_state,
+        "batch_id": normalized_bid,
+        "restored_count": restored_count,
+        "skipped_count": skipped_count,
+        "affected_jobs": affected_jobs,
+    }
+
+
+def get_rule_false_positive_stats(
+    accessible_job_ids: Optional[Set[str]] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """按 rule_id 汇总人工判定统计（已判定数、判为误报数、误报率、主要理由）。"""
+    with _state_lock():
+        state = _read_state()
+        issues = state.get("issues") or {}
+
+    latest_by_pair: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for record in issues.values():
+        if not isinstance(record, dict):
+            continue
+        job_id = str(record.get("job_id") or "").strip()
+        issue_id = str(record.get("issue_id") or "").strip()
+        if not job_id or not issue_id:
+            continue
+        if accessible_job_ids is not None and job_id not in accessible_job_ids:
+            continue
+        latest_by_pair[(job_id, issue_id)] = record
+
+    grouped: Dict[str, Dict[str, Any]] = {}
+    for record in latest_by_pair.values():
+        status = str(record.get("status") or "").strip()
+        if status not in {"confirmed", "no_issue", "in_package"}:
+            continue
+        rule_id = str(record.get("rule_id") or "").strip()
+        if not rule_id:
+            continue
+        bucket = grouped.setdefault(
+            rule_id,
+            {
+                "rule_id": rule_id,
+                "total_decided": 0,
+                "false_positive_count": 0,
+                "confirmed_count": 0,
+                "reason_counts": {},
+            },
+        )
+        bucket["total_decided"] += 1
+        if status == "no_issue":
+            bucket["false_positive_count"] += 1
+            reason_code = str(record.get("reason_code") or "other").strip() or "other"
+            reason_counts = bucket["reason_counts"]
+            reason_counts[reason_code] = int(reason_counts.get(reason_code, 0)) + 1
+        else:
+            bucket["confirmed_count"] += 1
+
+    for bucket in grouped.values():
+        total = bucket["total_decided"]
+        fp = bucket["false_positive_count"]
+        bucket["false_positive_rate"] = round(fp / total, 4) if total > 0 else 0.0
+    return grouped
+
+
+def _batch_update_issues_local(
+    user: Dict[str, Any],
+    *,
+    normalized_job_id: str,
+    normalized_ids: List[str],
+    normalized_status: str,
+    note: Optional[str],
+    actor: Optional[str],
+) -> Dict[str, Any]:
     with _state_lock():
         state = _read_state()
         _require_issue_mutable(state, normalized_job_id)
-        payload, issue, resolved_from = _job_issue_and_alias(user, normalized_job_id, normalized_issue_id)
         _migrate_legacy_ignored_locked(state, normalized_job_id)
-        record = _decision_record(payload, issue, status=normalized_status,
-                                  actor=str(user.get("username") or user.get("user_id") or user.get("id") or "").strip() or None,
-                                  note=note, resolved_from_issue_id=resolved_from)
-        _record_decision(state, record)
+        for issue_id in normalized_ids:
+            payload, issue, resolved_from = _job_issue_and_alias(user, normalized_job_id, issue_id)
+            _require_batch_rule_id(issue, normalized_job_id, issue_id)
+            record = _decision_record(
+                payload,
+                issue,
+                status=normalized_status,
+                actor=actor,
+                note=note,
+                resolved_from_issue_id=resolved_from,
+            )
+            _record_decision(state, record)
         next_state = _write_state(state)
-        runtime.invalidate_job_summary_cache(normalized_job_id)
-    await persist_workflow_state(next_state)
-    return next_state
+        _invalidate_job_summary_cache_workflow_only(normalized_job_id)
+        _invalidate_worklist_cache_best_effort([normalized_job_id])
+        return next_state
 
 
 async def batch_update_issues(
@@ -1671,39 +2410,26 @@ async def batch_update_issues(
         raise HTTPException(status_code=400, detail="invalid workflow status")
 
     actor = str(user.get("username") or user.get("user_id") or user.get("id") or "").strip() or None
-    with _state_lock():
-        state = _read_state()
-        _require_issue_mutable(state, normalized_job_id)
-        _migrate_legacy_ignored_locked(state, normalized_job_id)
-        for issue_id in normalized_ids:
-            payload, issue, resolved_from = _job_issue_and_alias(user, normalized_job_id, issue_id)
-            record = _decision_record(
-                payload,
-                issue,
-                status=normalized_status,
-                actor=actor,
-                note=note,
-                resolved_from_issue_id=resolved_from,
-            )
-            _record_decision(state, record)
-        next_state = _write_state(state)
-        runtime.invalidate_job_summary_cache(normalized_job_id)
+    next_state = await run_in_threadpool(
+        _batch_update_issues_local,
+        user,
+        normalized_job_id=normalized_job_id,
+        normalized_ids=normalized_ids,
+        normalized_status=normalized_status,
+        note=note,
+        actor=actor,
+    )
     await persist_workflow_state(next_state)
     return next_state
 
 
-async def create_package(
+def _create_package_local(
     user: Dict[str, Any],
     *,
     name: Optional[str],
-    job_ids: Any,
-    issue_keys: Any,
-) -> Dict[str, Any]:
-    normalized_job_ids = _strings(job_ids)
-    normalized_issue_keys = _strings(issue_keys)
-    if not normalized_job_ids or not normalized_issue_keys:
-        raise HTTPException(status_code=400, detail="job_ids and issue_keys are required")
-
+    normalized_job_ids: List[str],
+    normalized_issue_keys: List[str],
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     job_payloads: Dict[str, Dict[str, Any]] = {}
     for job_id in normalized_job_ids:
         payload = runtime.get_job_status_payload(job_id, apply_issue_filters=False)
@@ -1795,6 +2521,28 @@ async def create_package(
         }
         state["packages"] = [record, *state["packages"]]
         next_state = _write_state(state)
+    return next_state, record
+
+
+async def create_package(
+    user: Dict[str, Any],
+    *,
+    name: Optional[str],
+    job_ids: Any,
+    issue_keys: Any,
+) -> Dict[str, Any]:
+    normalized_job_ids = _strings(job_ids)
+    normalized_issue_keys = _strings(issue_keys)
+    if not normalized_job_ids or not normalized_issue_keys:
+        raise HTTPException(status_code=400, detail="job_ids and issue_keys are required")
+
+    next_state, record = await run_in_threadpool(
+        _create_package_local,
+        user,
+        name=name,
+        normalized_job_ids=normalized_job_ids,
+        normalized_issue_keys=normalized_issue_keys,
+    )
     await persist_workflow_state(next_state)
     return {"state": next_state, "package": record}
 
@@ -1948,7 +2696,11 @@ async def purge_and_persist_workflow_records_for_jobs(
     slot_ids: Sequence[str] = (),
 ) -> Dict[str, Any]:
     """Purge local workflow state for deleted jobs/slots and mirror changes to PostgreSQL."""
-    result = purge_workflow_records_for_jobs(job_ids, slot_ids=slot_ids)
+    result = await run_in_threadpool(
+        purge_workflow_records_for_jobs,
+        job_ids,
+        slot_ids=slot_ids,
+    )
     next_state = result.get("state")
     if result.get("changed") and isinstance(next_state, dict):
         await persist_workflow_state(next_state)

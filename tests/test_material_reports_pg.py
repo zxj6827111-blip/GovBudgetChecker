@@ -178,16 +178,17 @@ async def test_delete_material_report_cascades_and_resets_baseline_slot(report_d
 
     normal_path = tmp_path / "普通预算.pdf"
     normal_path.write_bytes(b"normal pdf")
-    normal_reg = await registration.register_uploaded_material("job-normal", normal_path, metadata(normal_path))
+    normal_meta = {**metadata(normal_path), "report_kind": "budget", "doc_type": "dept_budget"}
+    normal_reg = await registration.register_uploaded_material("job-normal", normal_path, normal_meta)
     normal_slot = uuid.UUID(normal_reg["material_slot"]["slot_id"])
     normal_ver = int(normal_reg["document_version_id"])
 
-    base_meta = {**metadata(normal_path), "report_kind": "final", "job_id": "job-base"}
     base_path = tmp_path / "基线决算.pdf"
     base_path.write_bytes(b"baseline pdf")
-    base_reg = await registration.register_uploaded_material("job-base", base_path, base_meta)
+    base_reg = await registration.register_uploaded_material("job-base", base_path, metadata(base_path))
     base_slot = uuid.UUID(base_reg["material_slot"]["slot_id"])
     base_ver = int(base_reg["document_version_id"])
+    assert normal_slot != base_slot and normal_ver != base_ver
     await report_db.execute("UPDATE material_slots SET due_at = NOW() WHERE id = $1", base_slot)
 
     for jid, vid, sid in (("job-normal", normal_ver, normal_slot), ("job-base", base_ver, base_slot)):

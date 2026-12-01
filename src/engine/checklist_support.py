@@ -122,7 +122,18 @@ def _normalize_for_binding(text: str) -> str:
     return "".join(out)
 
 
-def unique_quote(page_text: str, start: int, end: int, *, min_len: int = 10, max_len: int = 420) -> str:
+_QUOTE_NUMBER_RE = re.compile(r"[+＋\-－−]?\d+(?:[,，]\d{3}(?!\d))*(?:[.．]\d+)?[%％]?")
+
+
+def unique_quote(
+    page_text: str,
+    start: int,
+    end: int,
+    *,
+    min_len: int = 10,
+    max_len: int = 420,
+    keep_whole_numbers: bool = False,
+) -> str:
     """返回包含 [start, end) 的原文片段，保证去空白、NFKC 后在本页唯一。
 
     证据守卫只认“所称页面唯一命中”的引文；重复出现的短语（如模板句）若只
@@ -162,6 +173,15 @@ def unique_quote(page_text: str, start: int, end: int, *, min_len: int = 10, max
                 grew = True
         if not grew:
             break
+    if keep_whole_numbers:
+        # 补足为消歧而扩展到的金额，避免引文从小数或千分位中间起止。
+        for number in _QUOTE_NUMBER_RE.finditer(text):
+            if number.start() > right:
+                break
+            if number.start() < left < number.end():
+                left = number.start()
+            if number.start() < right < number.end():
+                right = number.end()
     return text[left:right].strip()
 
 

@@ -90,35 +90,29 @@
   @keyframes glow { 0%,100% { box-shadow:0 0 0 0 rgba(12,140,127,.45);} 50% { box-shadow:0 0 0 6px rgba(12,140,127,0);} }
 
   .wb-body { flex:1; min-height:0; display:grid; }
-  /* 左：问题清单 */
-  .rail { border-right:1px solid var(--border); display:flex; flex-direction:column; min-height:0; background:var(--surface-50); }
-  .rail-head { flex-shrink:0; display:flex; align-items:center; gap:6px; padding:8px 10px; border-bottom:1px solid var(--border); font-size:13px; }
-  .rail-list { flex:1; overflow:auto; padding:4px 0 12px; }
-  .grp { position:sticky; top:0; z-index:1; display:flex; align-items:center; gap:6px; padding:6px 10px; font-size:12px; font-weight:600; background:var(--surface-50); }
-  .grp .bar { width:3px; height:12px; border-radius:2px; }
-  .it { display:grid; grid-template-columns: 24px 1fr auto; gap:8px; padding:7px 10px 7px 12px; cursor:pointer; border-left:3px solid transparent; font-size:13px; line-height:1.35; }
-  .it:hover { background:#fff; }
-  .it.on { background:#fff; border-left-color:var(--primary-600); box-shadow: inset 0 0 0 1px var(--primary-200); }
-  .it.done .t { color:var(--slate-400); }
   .num { width:22px; height:22px; border-radius:50%; display:grid; place-items:center; font-size:11px; font-weight:700; color:#fff; flex-shrink:0; }
-  .it .t { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; color:var(--slate-800); }
-  .it .meta { font-size:11px; color:var(--slate-500); text-align:right; white-space:nowrap; }
-  .st-ok { color:var(--success-700); font-weight:700; }
-  .st-ig { color:var(--slate-400); font-weight:700; }
-  .rail.collapsed .it { grid-template-columns: 1fr; justify-items:center; padding:6px 0; }
-  .rail.collapsed .it .t, .rail.collapsed .it .meta, .rail.collapsed .grp span.lbl { display:none; }
-  .rail.collapsed .grp { justify-content:center; padding:6px 0; }
-  .rail.collapsed .rail-head { justify-content:center; padding:8px 0; }
 
-  /* 中：原文 */
-  .pdf { display:flex; flex-direction:column; min-height:0; min-width:0; background:#e5e9ee; }
-  .pdf-tool { flex-shrink:0; display:flex; align-items:center; gap:8px; padding:6px 10px; background:#fff; border-bottom:1px solid var(--border); font-size:12px; }
+  /* 左：原文 */
+  .pdf { display:flex; flex-direction:column; min-height:0; min-width:0; background:#e5e9ee; container-type:inline-size; }
+  .pdf-tool { flex-shrink:0; min-height:41px; display:flex; align-items:center; gap:8px; padding:6px 10px; background:#fff; border-bottom:1px solid var(--border); font-size:12px; }
+  .pdf-tool .tabnum { white-space:nowrap; }
+  @container (max-width: 640px) {
+    .pdf-tool { gap:4px; padding-inline:5px; }
+    .pagechips-label { display:none; }
+  }
   .pagechips { display:flex; gap:4px; overflow-x:auto; min-width:0; flex:1; }
   .pagechip { border:1px solid var(--border); background:#fff; border-radius:4px; padding:2px 6px; font-size:11px; display:inline-flex; align-items:center; gap:3px; white-space:nowrap; }
   .pagechip.on { border-color:var(--primary-600); color:var(--primary-700); background:var(--primary-50); font-weight:600; }
   .pagechip i { width:6px; height:6px; border-radius:50%; display:inline-block; }
-  .pdf-scroll { flex:1; overflow:auto; padding:18px; }
-  .paper { position:relative; background:#fff; margin:0 auto; width:100%; max-width:640px; min-height:820px; padding:48px 52px; box-shadow:0 2px 10px rgba(15,23,42,.15); font-family:"Songti SC","SimSun","Noto Serif CJK SC",serif; font-size:13.5px; line-height:2; color:#111; }
+  .pdf-scroll { flex:1; overflow:auto; padding:10px; }
+  .paper-wrap { position:relative; margin:0 auto; }
+  .seg { display:inline-flex; align-items:center; gap:2px; background:var(--surface-100); border-radius:6px; padding:2px; font-size:12px; white-space:nowrap; }
+  .seg button { border:none; background:transparent; padding:3px 8px; border-radius:4px; color:var(--slate-600); font-size:12px; }
+  .seg button.on { background:#fff; color:var(--primary-700); font-weight:600; box-shadow:0 1px 2px rgba(15,23,42,.12); }
+  .rz { cursor:col-resize; background:var(--surface-100); position:relative; touch-action:none; }
+  .rz:hover, .rz.dragging { background:var(--primary-100); }
+  .rz::after { content:""; position:absolute; top:50%; left:2px; width:2px; height:32px; margin-top:-16px; background:#cbd5e1; border-radius:1px; }
+  .paper { position:absolute; top:0; left:0; transform-origin:0 0; background:#fff; width:640px; min-height:905px; padding:36px 32px; box-shadow:0 2px 10px rgba(15,23,42,.15); font-family:"Songti SC","SimSun","Noto Serif CJK SC",serif; font-size:13.5px; line-height:2; color:#111; }
   .paper h3 { font-size:15px; margin:0 0 10px; text-align:left; }
   .paper h4 { font-size:14px; text-align:center; margin:4px 0 10px; }
   .paper p { margin:0 0 6px; text-indent:2em; }
@@ -130,7 +124,8 @@
   .paper .blur { filter: blur(1.1px); }
   .paper .unit { text-align:right; font-size:12px; text-indent:0; }
   .mk { position:absolute; border:2px solid; border-radius:3px; pointer-events:auto; cursor:pointer; transition: box-shadow .2s; }
-  .mk .badge { position:absolute; top:-11px; left:-11px; width:20px; height:20px; border-radius:50%; color:#fff; font:700 11px/20px system-ui; text-align:center; font-family: system-ui; }
+  .mk .badge { position:absolute; top:50%; left:-26px; transform:translateY(-50%); width:20px; height:20px; border-radius:50%; color:#fff; font:700 11px/20px system-ui; text-align:center; font-family: system-ui; }
+  .mk.inline .badge { left:-2px; top:-15px; transform:none; width:18px; height:18px; font:700 10px/18px system-ui; }
   .mk.cur { border-width:3px; animation: pulse 1.4s ease-in-out 2; }
   .mk.dim { opacity:.55; border-style:dashed; }
   .mk.ev { border-style:dotted; border-color:var(--info-700) !important; background:rgba(23,105,170,.06); }
@@ -139,26 +134,39 @@
   @keyframes pulse { 0%,100% { box-shadow:0 0 0 0 rgba(181,51,45,.0);} 50% { box-shadow:0 0 0 6px rgba(181,51,45,.25);} }
   @keyframes flash { 0%,100% { background:rgba(23,105,170,.06);} 50% { background:rgba(23,105,170,.3);} }
 
-  /* 右：详情 */
-  .detail { display:flex; flex-direction:column; min-height:0; border-left:1px solid var(--border); }
-  .d-scroll { flex:1; overflow:auto; padding:16px 18px 20px; }
+  /* 右：问题清单（手风琴）+ 当前展开详情 */
+  .detail { display:flex; flex-direction:column; min-height:0; min-width:0; background:var(--surface-50); }
+  .ip-head { flex-shrink:0; min-height:41px; display:flex; align-items:center; gap:8px; padding:6px 14px; background:#fff; border-bottom:1px solid var(--border); font-size:13px; }
+  .ip-list { flex:1; overflow:auto; padding:8px 12px 16px; }
+  .grp { position:sticky; top:-8px; z-index:2; display:flex; align-items:center; gap:6px; padding:8px 4px 4px; font-size:12px; font-weight:700; background:var(--surface-50); }
+  .grp .bar { width:3px; height:12px; border-radius:2px; }
+  .acc-row { display:grid; grid-template-columns:22px minmax(0,1fr) auto; align-items:center; gap:8px; padding:7px 10px; margin:2px 0; border-radius:7px; border:1px solid transparent; cursor:pointer; font-size:13.5px; line-height:1.4; }
+  .acc-row:hover { background:#fff; border-color:var(--border); }
+  .acc-row.done .acc-t { color:var(--slate-400); }
+  .acc-t { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; color:var(--slate-800); }
+  .acc-meta { display:inline-flex; align-items:center; gap:6px; white-space:nowrap; font-size:12px; color:var(--slate-500); }
+  .acc-pg { font-size:11.5px; color:var(--slate-500); font-variant-numeric:tabular-nums; }
+  .acc-chev { font-size:11px; color:var(--slate-400); }
+  .st-ok { color:var(--success-700); font-weight:600; font-size:11.5px; }
+  .st-ig { color:var(--slate-400); font-weight:600; font-size:11.5px; }
+  .acc-card { background:#fff; border:1.5px solid #7fc4b6; border-radius:10px; box-shadow:0 4px 14px rgba(15,23,42,.07); padding:14px 16px; margin:6px 0 10px; }
   .d-card { border-left:4px solid; padding-left:12px; }
-  .d-meta { display:flex; flex-wrap:wrap; gap:6px; align-items:center; font-size:12px; color:var(--slate-500); margin-bottom:8px; }
-  .d-title { font-size:18px; line-height:1.4; font-weight:700; color:var(--slate-900); margin:0 0 8px; }
-  .d-brief { font-size:14px; line-height:1.75; color:var(--slate-700); margin:0 0 14px; }
-  .cmp { display:grid; grid-template-columns: repeat(3, 1fr); background:var(--surface-50); border:1px solid var(--border); border-radius:8px; margin-bottom:16px; }
-  .cmp > div { padding:10px 12px; }
+  .d-meta { display:flex; flex-wrap:wrap; gap:6px; align-items:center; font-size:12px; color:var(--slate-500); margin-bottom:6px; }
+  .d-title { font-size:18px; line-height:1.4; font-weight:700; color:var(--slate-900); margin:0 0 6px; }
+  .d-brief { font-size:14px; line-height:1.7; color:var(--slate-700); margin:0 0 12px; }
+  .cmp { display:grid; grid-template-columns: repeat(3, 1fr); background:var(--surface-50); border:1px solid var(--border); border-radius:8px; margin-bottom:12px; }
+  .cmp > div { padding:8px 12px; }
   .cmp > div + div { border-left:1px solid var(--border); }
   .cmp .l { font-size:12px; color:var(--slate-500); }
   .cmp .v { font-size:20px; font-weight:700; font-variant-numeric: tabular-nums; margin-top:2px; }
   .cmp .u { font-size:11px; color:var(--slate-400); }
   .sec-t { font-size:12px; font-weight:700; color:var(--slate-500); margin:0 0 6px; letter-spacing:.5px; }
-  .ev-btn { width:100%; display:grid; grid-template-columns: 22px 1fr; gap:8px; text-align:left; border:1px solid var(--border); background:#fff; border-radius:6px; padding:8px 10px; margin-bottom:6px; font-size:13px; }
+  .ev-btn { width:100%; display:grid; grid-template-columns: 22px 1fr; gap:8px; text-align:left; border:1px solid var(--border); background:#fff; border-radius:6px; padding:7px 10px; margin-bottom:6px; font-size:13px; }
   .ev-btn:hover { border-color:var(--info-700); background:var(--info-50); }
   .ev-btn .tag { width:20px; height:20px; border-radius:4px; background:var(--info-700); color:#fff; display:grid; place-items:center; font-size:11px; font-weight:700; }
   .ev-btn .q { font-family:"Songti SC","SimSun",serif; color:var(--slate-800); }
   .ev-btn .loc { font-size:11px; color:var(--slate-500); }
-  .sugg { background:var(--primary-50); border-radius:8px; padding:10px 12px; margin:14px 0; font-size:13.5px; line-height:1.7; }
+  .sugg { background:var(--primary-50); border-radius:8px; padding:9px 12px; margin:12px 0; font-size:13.5px; line-height:1.65; }
   .sugg b { color:var(--primary-700); font-size:12px; display:block; margin-bottom:2px; }
   details.fold { border-top:1px solid var(--border); padding:8px 0; font-size:13px; }
   details.fold summary { cursor:pointer; color:var(--slate-600); font-weight:600; font-size:13px; }
@@ -170,10 +178,27 @@
   .record.ok { background:var(--success-50); color:var(--success-700); }
   .record.ig { background:var(--surface-100); color:var(--slate-600); }
   .allclear { margin:0 0 14px; background:var(--success-50); border:1px solid #bfe6cf; color:var(--success-700); border-radius:8px; padding:10px 12px; font-size:13px; display:flex; align-items:center; gap:10px; }
-  .actionbar { flex-shrink:0; border-top:1px solid var(--border); padding:10px 14px; display:flex; flex-wrap:wrap; gap:8px; align-items:center; background:#fff; }
+  .actionbar { flex-shrink:0; border-top:1px solid var(--border); padding:10px 14px; display:grid; grid-template-columns:1fr 1fr; gap:8px; align-items:center; background:#fff; }
+  .actionbar .lg { justify-content:center; }
+  .actionbar .row2 { grid-column:1 / -1; display:flex; gap:8px; align-items:center; }
   .actionbar .confirm { background:var(--danger-600); border-color:var(--danger-600); color:#fff; }
   .actionbar .confirm:hover { background:var(--danger-700); }
   .actionbar .nav { margin-left:auto; display:flex; gap:4px; }
+  .actionbar .note { grid-column:1 / -1; }
+  @media (max-height: 780px) {
+    .acc-card { padding:10px 14px; margin:4px 0 6px; }
+    .d-meta { margin-bottom:4px; }
+    .d-title { font-size:16.5px; margin-bottom:4px; }
+    .d-brief { font-size:13.5px; line-height:1.55; margin-bottom:8px; }
+    .cmp { margin-bottom:8px; }
+    .cmp > div { padding:6px 10px; }
+    .cmp .v { font-size:18px; }
+    .ev-btn { padding:5px 8px; margin-bottom:4px; font-size:12.5px; }
+    .sugg { padding:7px 10px; margin:8px 0; font-size:13px; line-height:1.55; }
+    details.fold { padding:5px 0; font-size:12.5px; }
+    .actionbar { padding:8px 12px; gap:6px; }
+    .btn.lg { padding:7px 14px; }
+  }
 
   /* ---------- 弹窗/提示 ---------- */
   .mask { position:fixed; inset:0; background:rgba(15,23,42,.45); z-index:50; display:flex; align-items:center; justify-content:center; padding:16px; }
@@ -219,6 +244,8 @@ const SEV = {
   review:   { label: "待核实", color: "#1769aa", bg: "#dcecf6", dot: "#3f93c2" },
 };
 const SEV_ORDER = ["critical", "high", "medium", "low", "review"];
+/** 严重、较重问题不允许批量忽略，必须逐条判定。 */
+const NO_BATCH = new Set(["critical", "high"]);
 const REASONS = [
   { code: "false_positive", label: "规则误报" },
   { code: "rounding", label: "取整误差" },
@@ -439,7 +466,7 @@ function pageHtml(mid, page) {
       body = `<p class="blank">第 ${page} 页 · 本页无检查问题<br/>（演示原型未渲染正文）</p>`;
     }
   }
-  return `<div class="paper" id="paper">${body}<div class="pno">— ${page} / ${m.pages} —</div></div>`;
+  return `<div class="paper-wrap" id="paperWrap"><div class="paper" id="paper">${body}<div class="pno">— ${page} / ${m.pages} —</div></div></div>`;
 }
 
 /* ---------- 状态 ---------- */
@@ -451,7 +478,11 @@ const state = {
   mid: null,
   selId: null,
   page: 1,
-  railCollapsed: window.innerWidth < 1300,
+  preset: loadPref("gbc-demo-preset-v2", "balanced"),   // doc | balanced | detail | custom
+  rightW: loadPref("gbc-demo-rightw-v2", null),          // 自定义右栏宽度
+  fit: "width",            // 适应宽度或查看整页
+  zoom: null,              // 手动缩放沿用当前视图的页边距
+  scale: 1,
   onlyPending: false,
   refOpen: false,
   modal: null,             // {type, ...}
@@ -461,6 +492,7 @@ const state = {
   batchSel: new Set(),
   flashAnchor: null,
   scrollToAnchor: true,
+  scrollCard: true,
 };
 
 const matProblems = (mid) => PROBLEMS.filter((p) => p.mid === mid);
@@ -497,7 +529,7 @@ function distHtml(mid) {
  * ===================================================================== */
 function render() {
   const app = document.getElementById("app");
-  const railScroll = document.querySelector(".rail-list")?.scrollTop ?? 0;
+  const listScroll = document.querySelector(".ip-list")?.scrollTop ?? 0;
   const pdfScroll = document.querySelector(".pdf-scroll")?.scrollTop ?? 0;
   const pageScroll = document.querySelector(".page")?.scrollTop ?? 0;
   let html = banner();
@@ -505,17 +537,28 @@ function render() {
   else html += listPage();
   html += modalHtml() + toastHtml();
   app.innerHTML = html;
-  const rl = document.querySelector(".rail-list"); if (rl) rl.scrollTop = railScroll;
+  const ip = document.querySelector(".ip-list"); if (ip) ip.scrollTop = listScroll;
   const pg = document.querySelector(".page"); if (pg) pg.scrollTop = pageScroll;
   if (state.view === "work") {
     const ps = document.querySelector(".pdf-scroll");
     if (ps) ps.scrollTop = pdfScroll;
-    requestAnimationFrame(() => { drawMarkers(); });
-    const cur = document.querySelector(".it.on");
-    if (cur && rl) {
-      const r = cur.getBoundingClientRect(), b = rl.getBoundingClientRect();
-      if (r.top < b.top + 30 || r.bottom > b.bottom) rl.scrollTop += r.top - b.top - 80;
-    }
+    requestAnimationFrame(() => {
+      fitPaper();
+      drawMarkers();
+      if (state.scrollCard) {
+        state.scrollCard = false;
+        const listEl = document.querySelector(".ip-list"), cardEl = document.querySelector(".acc-card");
+        if (listEl && cardEl) {
+          const lr = listEl.getBoundingClientRect(), cr = cardEl.getBoundingClientRect();
+          if (cr.top < lr.top + 36) listEl.scrollTop -= (lr.top + 36 - cr.top);
+          else if (cr.bottom > lr.bottom - 10) {
+            const need = cr.bottom - (lr.bottom - 10);
+            const maxUp = Math.max(0, cr.top - (lr.top + 36));
+            listEl.scrollTop += Math.min(need, maxUp);
+          }
+        }
+      }
+    });
   }
 }
 
@@ -624,10 +667,11 @@ function batchPage() {
         <span class="tabnum">${mats} 份</span><span class="tabnum">${g.items.length} 条</span><span class="muted" style="font-size:12px">${meta.hist}</span>
         <span style="text-align:right;color:var(--primary-700);font-size:13px">${open ? "收起 ▴" : "展开 ▾"}</span></div>
         ${open ? `<div class="rule-items">
-          <div style="display:flex;gap:10px;padding:6px 0;font-size:12px"><button class="linkbtn" onclick="batchSelectAll('${g.rule}',true)">全选本类</button><button class="linkbtn" onclick="batchSelectAll('${g.rule}',false)">取消全选</button></div>
+          ${NO_BATCH.has(g.sev) ? `<div style="padding:6px 0;font-size:12px;color:var(--warning-800)">严重、较重问题不提供批量判定，请点“在工作台查看”逐条处理。</div>`
+            : `<div style="display:flex;gap:10px;padding:6px 0;font-size:12px"><button class="linkbtn" onclick="batchSelectAll('${g.rule}',true)">全选本类</button><button class="linkbtn" onclick="batchSelectAll('${g.rule}',false)">取消全选</button></div>`}
           ${g.items.map((p) => {
             const m = MATERIALS.find((x) => x.id === p.mid);
-            return `<label class="rule-item"><input type="checkbox" ${state.batchSel.has(p.id) ? "checked" : ""} onchange="toggleBatch('${p.id}')" />
+            return `<label class="rule-item"><input type="checkbox" ${NO_BATCH.has(p.sev) ? "disabled" : ""} ${state.batchSel.has(p.id) ? "checked" : ""} onchange="toggleBatch('${p.id}')" />
               <span><b style="font-weight:600">${m.org.replace("上海市普陀区", "")}</b><br/><span class="muted" style="font-size:12px">${m.year} 年${m.kind}</span></span>
               <span class="muted">第 ${p.page} 页</span>
               <span>${p.brief}<br/><span class="quote">${quoteCtx(p)}</span></span>
@@ -651,8 +695,6 @@ function workbench() {
   const req = required(m.id); const pend = pendingOf(m.id); const done = req.length - pend.length;
   const idx = state.seq.indexOf(m.id);
   const sel = PROBLEMS.find((p) => p.id === state.selId) || null;
-  const railW = state.railCollapsed ? 52 : (window.innerWidth < 1400 ? 220 : 250);
-  const detW = window.innerWidth < 1360 ? 360 : 400;
   const ready = pend.length === 0 && !m.completed;
   return `<div class="wb">
     <div class="wb-top">
@@ -663,42 +705,13 @@ function workbench() {
       <div style="margin-left:auto" class="topprog"><span>已判定 <b class="tabnum">${done}</b> / ${req.length}</span><div class="bar"><i style="width:${req.length ? (done / req.length) * 100 : 100}%"></i></div></div>
       ${m.completed ? `<span class="pill" style="background:var(--success-50);color:var(--success-700)">已完成复核</span>`
         : `<button class="btn ${ready ? "primary complete-ready" : ""}" onclick="openModal({type:'complete'})">${ready ? "✓ 完成本份复核" : `完成本份（还剩 ${pend.length} 条）`}</button>`}
+      <div class="seg" title="调整左右栏宽度；也可以直接拖动中间分隔线，双击分隔线恢复均衡">${[["doc", "原文优先"], ["balanced", "均衡"], ["detail", "详情优先"]].map(([k, l]) =>
+        `<button class="${state.preset === k ? "on" : ""}" onclick="setPreset('${k}')">${l}</button>`).join("")}${state.preset === "custom" ? `<button class="on">自定义</button>` : ""}</div>
       <button class="btn ghost" title="更多：读取校正、元数据、导出报告、重新分析">更多 ▾</button>
     </div>
-    <div class="wb-body" style="grid-template-columns:${railW}px minmax(0,1fr) ${detW}px">
-      ${rail(m)}${pdfPane(m, sel)}${detailPane(m, sel)}
+    <div class="wb-body" style="grid-template-columns:${gridCols()}">
+      ${pdfPane(m, sel)}<div class="rz" data-rz="right" title="拖动调整左右栏宽度，双击恢复均衡"></div>${issuePane(m, sel)}
     </div></div>`;
-}
-
-function rail(m) {
-  const req = required(m.id);
-  const list = state.onlyPending ? req.filter((p) => !p.status) : req;
-  const refs = references(m.id);
-  const item = (p) => {
-    const st = p.status === "confirmed" ? '<span class="st-ok">✓</span>' : p.status === "ignored" ? '<span class="st-ig">✗</span>' : "";
-    return `<div class="it ${p.id === state.selId ? "on" : ""} ${p.status ? "done" : ""}" onclick="selectProblem('${p.id}')" title="${esc(p.title)}">
-      <span class="num" style="background:${p.status ? "#cbd5e1" : SEV[p.sev].dot}">${numberOf(p)}</span>
-      <span class="t">${p.title}</span><span class="meta">P${p.page}<br/>${st}</span></div>`;
-  };
-  let html = `<aside class="rail ${state.railCollapsed ? "collapsed" : ""}"><div class="rail-head">
-    ${state.railCollapsed ? "" : `<b>问题清单</b><span class="muted">${req.length}</span>
-      <label style="margin-left:auto;font-size:12px;color:var(--slate-600);display:flex;align-items:center;gap:3px"><input type="checkbox" ${state.onlyPending ? "checked" : ""} onchange="state.onlyPending=!state.onlyPending;render()" />只看待判定</label>`}
-    <button class="btn ghost" style="padding:2px 6px" onclick="toggleRail()" title="${state.railCollapsed ? "展开清单" : "收起清单"}">${state.railCollapsed ? "»" : "«"}</button></div><div class="rail-list">`;
-  SEV_ORDER.forEach((s) => {
-    const g = list.filter((p) => p.sev === s);
-    if (!g.length) return;
-    const pendN = g.filter((p) => !p.status).length;
-    html += `<div class="grp" style="color:${SEV[s].color}"><span class="bar" style="background:${SEV[s].dot}"></span><span class="lbl">${SEV[s].label} · ${pendN ? `待判定 ${pendN}` : "已全部判定"}</span></div>`;
-    html += g.map(item).join("");
-  });
-  if (!list.length) html += `<div class="muted" style="padding:16px;font-size:13px;text-align:center">${state.railCollapsed ? "✓" : "全部问题已判定 ✓"}</div>`;
-  if (refs.length) {
-    html += `<div class="grp" style="color:var(--slate-500);cursor:pointer;margin-top:8px;border-top:1px solid var(--border)" onclick="state.refOpen=!state.refOpen;render()">
-      <span class="lbl">${state.refOpen ? "▾" : "▸"} 仅供参考 ${refs.length}（不影响完成）</span>${state.railCollapsed ? "R" : ""}</div>`;
-    if (state.refOpen || state.railCollapsed) html += refs.map((p) => `<div class="it ${p.id === state.selId ? "on" : ""}" onclick="selectProblem('${p.id}')">
-      <span class="num" style="background:#cbd5e1;color:var(--slate-700)">${numberOf(p)}</span><span class="t" style="color:var(--slate-600)">${p.title}</span><span class="meta">P${p.page}</span></div>`).join("");
-  }
-  return html + `</div></aside>`;
 }
 
 function pdfPane(m, sel) {
@@ -708,62 +721,110 @@ function pdfPane(m, sel) {
       <button class="btn ghost" style="padding:2px 6px" onclick="setPage(${state.page - 1})" ${state.page <= 1 ? "disabled" : ""}>‹</button>
       <span class="tabnum">第 <b>${state.page}</b> / ${m.pages} 页</span>
       <button class="btn ghost" style="padding:2px 6px" onclick="setPage(${state.page + 1})" ${state.page >= m.pages ? "disabled" : ""}>›</button>
-      <span class="muted" style="white-space:nowrap">本页 ${onPage.filter((p) => !p.ref).length} 个问题 · 有问题的页：</span>
+      <span class="muted" style="white-space:nowrap">本页 ${onPage.filter((p) => !p.ref).length} 个问题<span class="pagechips-label"> · 有问题的页：</span></span>
       <div class="pagechips">${pages.map((pg) => {
         const ps = matProblems(m.id).filter((p) => p.page === pg && !p.ref);
         const worst = sortProblems(ps)[0]; const allDone = ps.length && ps.every((p) => p.status);
         return `<button class="pagechip ${pg === state.page ? "on" : ""}" onclick="setPage(${pg})">P${pg}${ps.length ? ps.map(() => `<i style="background:${allDone ? "#cbd5e1" : SEV[worst.sev].dot}"></i>`).join("") : ""}</button>`;
       }).join("")}</div>
-      <span class="muted" style="white-space:nowrap">适应宽度</span>
+      <div class="seg"><button class="${state.zoom === null && state.fit === "width" ? "on" : ""}" onclick="setFit('width')" title="按中间栏宽度自动等比缩放">适应宽度</button><button class="${state.zoom === null && state.fit === "page" ? "on" : ""}" onclick="setFit('page')" title="查看完整纸张和原始页边距">整页</button></div>
+      <button class="btn ghost" style="padding:2px 6px" onclick="zoomBy(-0.1)" title="缩小">−</button><span id="zoomLbl" class="tabnum" style="min-width:36px;text-align:center">100%</span><button class="btn ghost" style="padding:2px 6px" onclick="zoomBy(0.1)" title="放大">+</button>
     </div><div class="pdf-scroll" id="pdfScroll">${pageHtml(m.id, state.page)}</div></section>`;
 }
 
-function detailPane(m, sel) {
+function issuePane(m, sel) {
+  const req = required(m.id);
   const pend = pendingOf(m.id);
-  if (!sel) {
-    return `<section class="detail"><div class="d-scroll">${pend.length === 0 && !m.completed ? allClear(m) : ""}
-      <div class="muted" style="padding:40px 10px;text-align:center">${m.completed ? "该材料已完成复核。" : "请在左侧选择问题。"}</div></div></section>`;
-  }
-  const s = SEV[sel.sev]; const req = required(m.id); const num = numberOf(sel);
-  const reasonLabel = sel.reason ? (REASONS.find((r) => r.code === sel.reason.code)?.label || "") : "";
-  const isReview = sel.sev === "review";
-  return `<section class="detail"><div class="d-scroll">
-    ${pend.length === 0 && !m.completed ? allClear(m) : ""}
-    <div class="d-card" style="border-color:${sel.ref ? "#cbd5e1" : s.dot}">
-      <div class="d-meta">${sel.ref ? `<span class="pill" style="background:var(--surface-100);color:var(--slate-600)">仅供参考</span>` : sevPill(sel.sev)}
-        <span>${sel.ref ? `参考 ${num}` : `第 ${num} 条 / 共 ${req.length} 条`}</span><span>·</span><span>第 ${sel.page} 页</span>
-        ${sel.status === "confirmed" ? '<span class="pill" style="background:var(--success-50);color:var(--success-700)">已确认是问题</span>' : ""}
-        ${sel.status === "ignored" ? '<span class="pill" style="background:var(--surface-100);color:var(--slate-600)">已判为误报</span>' : ""}
+  const refs = references(m.id);
+  const list = state.onlyPending ? req.filter((p) => !p.status || p.id === state.selId) : req;
+
+  const renderCard = (p) => {
+    const s = SEV[p.sev]; const num = numberOf(p);
+    const reasonLabel = p.reason ? (REASONS.find((r) => r.code === p.reason.code)?.label || "") : "";
+    return `<article class="acc-card" data-pid="${p.id}">
+      <div class="d-card" style="border-color:${p.ref ? "#cbd5e1" : s.dot}">
+        <div class="d-meta">${p.ref ? `<span class="pill" style="background:var(--surface-100);color:var(--slate-600)">仅供参考</span>` : sevPill(p.sev)}
+          <span>${p.ref ? `参考 ${num}` : `第 ${num} 条 / 共 ${req.length} 条`}</span><span>·</span><span>第 ${p.page} 页</span>
+          ${p.status === "confirmed" ? '<span class="pill" style="background:var(--success-50);color:var(--success-700)">已确认是问题</span>' : ""}
+          ${p.status === "ignored" ? '<span class="pill" style="background:var(--surface-100);color:var(--slate-600)">已判为误报</span>' : ""}
+          <button class="linkbtn" style="margin-left:auto;color:var(--slate-500)" onclick="collapseProblem(event)">收起 ▴</button>
+        </div>
+        <h2 class="d-title">${esc(p.title)}</h2>
+        <p class="d-brief">${esc(p.brief)}</p>
       </div>
-      <h2 class="d-title">${sel.title}</h2>
-      <p class="d-brief">${sel.brief}</p>
+      ${p.compare ? `<div class="cmp">${p.compare.labels.map((l, i) => `<div><div class="l">${l}</div><div class="v" style="color:${i === 2 ? "var(--danger-600)" : "var(--slate-900)"}">${p.compare.values[i]}</div><div class="u">${p.compare.unit}</div></div>`).join("")}</div>` : ""}
+      <div class="sec-t">原文证据（点击在左侧原文定位）</div>
+      ${p.evidence.map((e, i) => `<button class="ev-btn" onclick="locateEvidence('${p.id}',${i})"><span class="tag">${String.fromCharCode(65 + i)}</span>
+        <span><span class="q">${esc(e.quote)}</span><br/><span class="loc">第 ${e.page} 页 · ${esc(e.label)} ↖</span></span></button>`).join("")}
+      <div class="sugg"><b>修改建议</b>${esc(p.suggestion)}</div>
+      ${p.calc ? `<details class="fold"><summary>计算明细（差额 ${p.calcDiff} 万元）</summary><table><tr><th>参与项</th><th class="r">金额（万元）</th><th class="r">原文</th></tr>
+        ${p.calc.map((r) => `<tr><td>${r[3] ? "<b>" + r[0] + "</b>" : r[0]}</td><td class="r">${r[1]}</td><td class="r"><button class="linkbtn" onclick="setPage(${r[2]})">P${r[2]}</button></td></tr>`).join("")}
+        <tr><td>三项相加</td><td class="r"><b>${p.calcSum}</b></td><td></td></tr></table>
+        <div class="muted" style="font-size:12px;margin-top:6px">表内合计 ${p.calc[0][1]} − 三项相加 ${p.calcSum} = 差额 ${p.calcDiff} 万元（容差 0.01 万元）</div></details>` : ""}
+      <details class="fold"><summary>检查依据</summary><div class="kv">
+        <span>检查规则</span><span>${(RULE_META[p.rule] || { name: p.rule }).name}（${p.rule}）</span>
+        <span>发现方式</span><span>${p.source}</span>
+        <span>判定口径</span><span>金额统一换算为万元后比较，容差 0.01 万元</span></div></details>
+      ${p.status === "confirmed" ? `<div class="record ok">✓ 已确认是问题 · 演示用户 · 刚刚${p.note ? `<br/>备注：${esc(p.note)}` : ""}</div>` : ""}
+      ${p.status === "ignored" ? `<div class="record ig">✗ 已判为误报 · 理由：${reasonLabel}${p.reason.detail ? `（${esc(p.reason.detail)}）` : ""}${p.reason.batch ? `<br/>批量处理（同类 ${p.reason.batch} 条一起判定）` : ""} · 演示用户 · 刚刚</div>` : ""}
+      ${!p.status && p.note ? `<div class="record ig">备注：${esc(p.note)}</div>` : ""}
+    </article>`;
+  };
+
+  const renderRow = (p) => {
+    const stBadge = p.status === "confirmed"
+      ? '<span class="st-ok">✓ 已确认</span>'
+      : p.status === "ignored"
+        ? '<span class="st-ig">✗ 误报</span>'
+        : "";
+    return `<div class="it acc-row ${p.status ? "done" : ""}" data-pid="${p.id}" onclick="selectProblem('${p.id}')" title="${esc(p.title)}">
+      <span class="num" style="background:${p.status ? "#cbd5e1" : (p.ref ? "#cbd5e1" : SEV[p.sev].dot)};${p.ref ? "color:var(--slate-700)" : ""}">${numberOf(p)}</span>
+      <span class="acc-t">${esc(p.title)}</span>
+      <span class="acc-meta">${stBadge}<span class="acc-pg">P${p.page}</span><span class="acc-chev">▸</span></span>
+    </div>`;
+  };
+
+  let bodyHtml = "";
+  if (pend.length === 0 && !m.completed) bodyHtml += allClear(m);
+  SEV_ORDER.forEach((s) => {
+    const g = list.filter((p) => p.sev === s);
+    if (!g.length) return;
+    const pendN = g.filter((p) => !p.status).length;
+    bodyHtml += `<div class="grp" style="color:${SEV[s].color}"><span class="bar" style="background:${SEV[s].dot}"></span><span>${SEV[s].label} · ${pendN ? `待判定 ${pendN}` : "已全部判定"}</span></div>`;
+    bodyHtml += g.map((p) => p.id === state.selId ? renderCard(p) : renderRow(p)).join("");
+  });
+  if (!list.length) {
+    bodyHtml += `<div class="muted" style="padding:28px 10px;text-align:center;font-size:13px">${m.completed ? "该材料已完成复核。" : "全部问题已判定 ✓"}</div>`;
+  }
+  if (refs.length) {
+    bodyHtml += `<div class="grp" style="color:var(--slate-500);cursor:pointer;margin-top:8px;border-top:1px solid var(--border);position:static" onclick="state.refOpen=!state.refOpen;render()">
+      <span>${state.refOpen ? "▾" : "▸"} 仅供参考 ${refs.length}（不影响完成）</span></div>`;
+    if (state.refOpen) {
+      bodyHtml += refs.map((p) => p.id === state.selId ? renderCard(p) : renderRow(p)).join("");
+    }
+  }
+
+  const isReview = sel?.sev === "review";
+  return `<section class="detail">
+    <div class="ip-head">
+      <b>问题清单</b>
+      <span class="muted" style="font-size:12px">共 ${req.length} 条 · 待判定 <b class="tabnum" style="color:${pend.length ? "var(--warning-800)" : "var(--success-700)"}">${pend.length}</b></span>
+      <label style="margin-left:auto;font-size:12px;color:var(--slate-600);display:flex;align-items:center;gap:4px;cursor:pointer">
+        <input type="checkbox" ${state.onlyPending ? "checked" : ""} onchange="state.onlyPending=!state.onlyPending;render()" />只看待判定
+      </label>
     </div>
-    ${sel.compare ? `<div class="cmp">${sel.compare.labels.map((l, i) => `<div><div class="l">${l}</div><div class="v" style="color:${i === 2 ? "var(--danger-600)" : "var(--slate-900)"}">${sel.compare.values[i]}</div><div class="u">${sel.compare.unit}</div></div>`).join("")}</div>` : ""}
-    <div class="sec-t">原文证据（点击在左侧原文定位）</div>
-    ${sel.evidence.map((e, i) => `<button class="ev-btn" onclick="locateEvidence('${sel.id}',${i})"><span class="tag">${String.fromCharCode(65 + i)}</span>
-      <span><span class="q">${esc(e.quote)}</span><br/><span class="loc">第 ${e.page} 页 · ${esc(e.label)} ↖</span></span></button>`).join("")}
-    <div class="sugg"><b>修改建议</b>${sel.suggestion}</div>
-    ${sel.calc ? `<details class="fold"><summary>计算明细</summary><table><tr><th>参与项</th><th class="r">金额（万元）</th><th class="r">原文</th></tr>
-      ${sel.calc.map((r) => `<tr><td>${r[3] ? "<b>" + r[0] + "</b>" : r[0]}</td><td class="r">${r[1]}</td><td class="r"><button class="linkbtn" onclick="setPage(${r[2]})">P${r[2]}</button></td></tr>`).join("")}
-      <tr><td>三项相加</td><td class="r"><b>${sel.calcSum}</b></td><td></td></tr></table>
-      <div class="muted" style="font-size:12px;margin-top:6px">表内合计 ${sel.calc[0][1]} − 三项相加 ${sel.calcSum} = 差额 ${sel.calcDiff} 万元（容差 0.01 万元）</div></details>` : ""}
-    <details class="fold"><summary>检查依据</summary><div class="kv">
-      <span>检查规则</span><span>${(RULE_META[sel.rule] || { name: sel.rule }).name}（${sel.rule}）</span>
-      <span>发现方式</span><span>${sel.source}</span>
-      <span>判定口径</span><span>金额统一换算为万元后比较，容差 0.01 万元</span></div></details>
-    ${sel.status === "confirmed" ? `<div class="record ok">✓ 已确认是问题 · 演示用户 · 刚刚${sel.note ? `<br/>备注：${esc(sel.note)}` : ""}</div>` : ""}
-    ${sel.status === "ignored" ? `<div class="record ig">✗ 已判为误报 · 理由：${reasonLabel}${sel.reason.detail ? `（${esc(sel.reason.detail)}）` : ""}${sel.reason.batch ? `<br/>批量处理（同类 ${sel.reason.batch} 条一起判定）` : ""} · 演示用户 · 刚刚</div>` : ""}
-    ${!sel.status && sel.note ? `<div class="record ig">备注：${esc(sel.note)}</div>` : ""}
-  </div>
-  <div class="actionbar">
-    ${sel.ref ? `<span class="muted" style="font-size:13px">仅供参考，无需判定</span>`
-      : m.completed ? `<span class="muted" style="font-size:13px">已完成复核，只读</span>`
-      : sel.status ? `<button class="btn" onclick="restore('${sel.id}')">改回待判定</button><button class="btn" onclick="openModal({type:'note'})">备注 <span class="kbd">N</span></button>`
-      : `<button class="btn lg confirm" onclick="decide('confirmed')">✓ ${isReview ? "核实有问题" : "确认是问题"} <span class="kbd">C</span></button>
-         <button class="btn lg" onclick="openModal({type:'ignore'})">✗ ${isReview ? "核实无误" : "误报，忽略"} <span class="kbd">I</span></button>
-         <button class="btn" onclick="openModal({type:'note'})">备注 <span class="kbd">N</span></button>`}
-    <div class="nav"><button class="btn" onclick="moveSel(-1)" title="上一条 K">‹ <span class="kbd">K</span></button><button class="btn" onclick="moveSel(1)" title="下一条 J"><span class="kbd">J</span> ›</button></div>
-  </div></section>`;
+    <div class="ip-list">${bodyHtml}</div>
+    <div class="actionbar">
+      ${!sel ? `<span class="muted note" style="font-size:13px">${m.completed ? "已完成复核，只读" : "点击上方任意问题展开详情"}</span>`
+        : sel.ref ? `<span class="muted note" style="font-size:13px">仅供参考，无需判定</span>`
+        : m.completed ? `<span class="muted note" style="font-size:13px">已完成复核，只读</span>`
+        : sel.status ? `<button class="btn lg" onclick="restore('${sel.id}')">改回待判定</button><span></span>`
+        : `<button class="btn lg confirm" onclick="decide('confirmed')">✓ ${isReview ? "核实有问题" : "确认是问题"} <span class="kbd">C</span></button>
+           <button class="btn lg" onclick="openModal({type:'ignore'})">✗ ${isReview ? "核实无误" : "误报，忽略"} <span class="kbd">I</span></button>`}
+      <div class="row2">${!sel || sel.ref ? "" : `<button class="btn" onclick="openModal({type:'note'})">备注 <span class="kbd">N</span></button>`}
+        <div class="nav"><button class="btn" onclick="moveSel(-1)" title="上一条 K">‹ 上一条 <span class="kbd">K</span></button><button class="btn" onclick="moveSel(1)" title="下一条 J">下一条 <span class="kbd">J</span> ›</button></div></div>
+    </div>
+  </section>`;
 }
 
 function allClear(m) {
@@ -778,20 +839,23 @@ function drawMarkers() {
   const m = state.mid;
   const sel = PROBLEMS.find((p) => p.id === state.selId);
   const pr = paper.getBoundingClientRect();
-  const box = (el) => { const r = el.getBoundingClientRect(); return { top: r.top - pr.top - 3, left: r.left - pr.left - 4, width: r.width + 8, height: r.height + 6 }; };
+  const k = state.scale || 1;
+  // 右对齐表格数字的编号放在左侧空白处，段落行内文字放在定位框左上角行距处，避免挡住前文序号。
+  const badgePos = (el) => el.closest("td.r") ? "" : " inline";
+  const box = (el) => { const r = el.getBoundingClientRect(); return { top: (r.top - pr.top) / k - 3, left: (r.left - pr.left) / k - 4, width: r.width / k + 8, height: r.height / k + 6 }; };
   const marks = [];
   matProblems(m).filter((p) => p.page === state.page && (!p.ref || p.id === state.selId)).forEach((p) => {
     const el = paper.querySelector("#" + CSS.escape(p.anchor)); if (!el) return;
     const b = box(el); const isCur = p.id === state.selId;
     const color = p.status ? "#94a3b8" : (p.ref ? "#94a3b8" : SEV[p.sev].dot);
-    marks.push(`<div class="mk ${isCur ? "cur" : "dim"}" style="top:${b.top}px;left:${b.left}px;width:${b.width}px;height:${Math.max(b.height, 20)}px;border-color:${color}" onclick="selectProblem('${p.id}')" title="${esc(p.title)}">
+    marks.push(`<div class="mk ${isCur ? "cur" : "dim"}${badgePos(el)}" style="top:${b.top}px;left:${b.left}px;width:${b.width}px;height:${Math.max(b.height, 20)}px;border-color:${color}" onclick="selectProblem('${p.id}')" title="${esc(p.title)}">
       <span class="badge" style="background:${color}">${numberOf(p)}</span></div>`);
   });
   if (sel) sel.evidence.forEach((e, i) => {
     if (e.page !== state.page || e.anchor === sel.anchor) return;
     const el = paper.querySelector("#" + CSS.escape(e.anchor)); if (!el) return;
     const b = box(el);
-    marks.push(`<div class="mk ev ${state.flashAnchor === e.anchor ? "flash" : ""}" style="top:${b.top}px;left:${b.left}px;width:${b.width}px;height:${b.height}px"><span class="badge">${String.fromCharCode(65 + i)}</span></div>`);
+    marks.push(`<div class="mk ev${badgePos(el)} ${state.flashAnchor === e.anchor ? "flash" : ""}" style="top:${b.top}px;left:${b.left}px;width:${b.width}px;height:${b.height}px"><span class="badge">${String.fromCharCode(65 + i)}</span></div>`);
   });
   paper.insertAdjacentHTML("beforeend", marks.join(""));
   if (state.scrollToAnchor) {
@@ -815,7 +879,6 @@ function modalHtml() {
       <span><span class="kbd">N</span></span><span>添加备注</span>
       <span><span class="kbd">Z</span></span><span>撤销上一步</span>
       <span><span class="kbd">Shift</span>+<span class="kbd">→</span> / <span class="kbd">←</span></span><span>连续复核中的下一份 / 上一份</span>
-      <span><span class="kbd">[</span></span><span>收起 / 展开问题清单</span>
       <span><span class="kbd">Esc</span></span><span>关闭弹窗</span></div>`, `<button class="btn primary" onclick="closeModal()">知道了</button>`);
   if (md.type === "note") {
     const sel = PROBLEMS.find((p) => p.id === state.selId);
@@ -839,7 +902,7 @@ function ignoreModal(md) {
   } else {
     const sel = PROBLEMS.find((p) => p.id === state.selId);
     targets = [sel];
-    similar = PROBLEMS.filter((p) => p.rule === sel.rule && p.id !== sel.id && !p.status && !p.ref && !MATERIALS.find((m) => m.id === p.mid).completed);
+    similar = NO_BATCH.has(sel.sev) ? [] : PROBLEMS.filter((p) => p.rule === sel.rule && p.id !== sel.id && !p.status && !p.ref && !MATERIALS.find((m) => m.id === p.mid).completed);
   }
   md.simSel = md.simSel || new Set();
   const same = similar.filter((p) => p.mid === state.mid); const other = similar.filter((p) => p.mid !== state.mid);
@@ -858,7 +921,8 @@ function ignoreModal(md) {
       <div style="font-size:12px;color:var(--slate-600)">同一检查规则（${(RULE_META[targets[0].rule] || { name: targets[0].rule }).name}）还有 <b>${similar.length}</b> 条待判定：本材料 ${same.length} 条，其他材料 ${other.length} 条。勾选的条目将使用相同理由判为误报。</div>
       ${same.length ? `<div class="sim-grp"><div class="gh">本材料（${same.length}）<button class="linkbtn" onclick="simAll('same')">全选</button></div>${same.map(simRow).join("")}</div>` : ""}
       ${other.length ? `<div class="sim-grp"><div class="gh">其他材料（${other.length}）<button class="linkbtn" onclick="simAll('other')">全选</button><button class="linkbtn" onclick="simAll('none')">清空</button></div>${other.map(simRow).join("")}</div>` : ""}
-      <div style="font-size:12px;color:var(--warning-800);margin-top:8px">⚠ 批量判定会逐条记录理由和操作人；其他材料的复核人进入时会看到“已由他人批量判为误报”，并可改回待判定。</div></div>` : ""}`;
+      <div style="font-size:12px;color:var(--warning-800);margin-top:8px">⚠ 批量判定会逐条记录理由和操作人；其他材料的复核人进入时会看到“已由他人批量判为误报”，并可改回待判定。</div></div>` : ""}
+    ${!md.batch && NO_BATCH.has(targets[0].sev) ? `<div class="muted" style="font-size:12px;margin-top:10px">严重、较重问题需逐条对照原文判定，不提供同类批量处理。</div>` : ""}`;
   return modalWrap(md.batch ? "批量判为误报" : (targets[0].sev === "review" ? "核实无误" : "误报，忽略"), body,
     `<span class="muted" style="font-size:12px;margin-right:auto">共 ${total} 条</span><button class="btn" onclick="closeModal()">取消</button>
      <button class="btn primary" onclick="submitIgnore()">${total > 1 ? `判为误报（${total} 条）` : "判为误报"}</button>`, 760);
@@ -884,7 +948,7 @@ function completeModal() {
 }
 
 function toastHtml() {
-  if (!state.toast) return "";
+  if (!state.toast || state.modal) return "";
   return `<div class="toast"><span>${state.toast.text}</span>${state.lastAction ? `<button onclick="undo()">撤销 Z</button>` : ""}</div>`;
 }
 
@@ -897,7 +961,6 @@ function setPreview(id) { state.preview = id; render(); }
 function toggleRule(r) { state.expandedRule = state.expandedRule === r ? null : r; render(); }
 function toggleBatch(id) { state.batchSel.has(id) ? state.batchSel.delete(id) : state.batchSel.add(id); render(); }
 function batchSelectAll(rule, on) { ruleGroups().find((g) => g.rule === rule).items.forEach((p) => on ? state.batchSel.add(p.id) : state.batchSel.delete(p.id)); render(); }
-function toggleRail() { state.railCollapsed = !state.railCollapsed; render(); }
 
 function startSeq(mid) {
   const list = filteredMaterials().filter((m) => matStatus(m) !== "completed").map((m) => m.id);
@@ -911,7 +974,7 @@ function openMaterial(mid) {
   const first = pendingOf(mid)[0] || required(mid)[0] || null;
   state.selId = first ? first.id : null;
   state.page = first ? first.page : 1;
-  state.scrollToAnchor = true; state.flashAnchor = null; state.lastAction = null; state.toast = null;
+  state.scrollToAnchor = true; state.scrollCard = true; state.flashAnchor = null; state.lastAction = null; state.toast = null;
   render();
 }
 function openInWorkbench(pid) {
@@ -928,7 +991,12 @@ function nextInSeq() {
 
 function selectProblem(id) {
   const p = PROBLEMS.find((x) => x.id === id); if (!p) return;
-  state.selId = id; state.page = p.page; state.flashAnchor = null; state.scrollToAnchor = true; render();
+  if (p.ref) state.refOpen = true;
+  state.selId = id; state.page = p.page; state.flashAnchor = null; state.scrollToAnchor = true; state.scrollCard = true; render();
+}
+function collapseProblem(e) {
+  if (e) e.stopPropagation();
+  state.selId = null; render();
 }
 function setPage(pg) {
   const m = MATERIALS.find((x) => x.id === state.mid);
@@ -944,8 +1012,10 @@ function visibleOrder() {
   return state.onlyPending ? req.filter((p) => !p.status || p.id === state.selId) : req;
 }
 function moveSel(d) {
-  const list = visibleOrder(); const i = list.findIndex((p) => p.id === state.selId);
-  const n = list[Math.max(0, Math.min(list.length - 1, (i < 0 ? 0 : i + d)))];
+  const list = visibleOrder();
+  if (!list.length) return;
+  const i = list.findIndex((p) => p.id === state.selId);
+  const n = i < 0 ? list[0] : list[Math.max(0, Math.min(list.length - 1, i + d))];
   if (n) selectProblem(n.id);
 }
 function goNextPending(fromId) {
@@ -1037,6 +1107,64 @@ function completeCurrent() {
   else { state.view = "list"; showToast(`已完成：${m.org}`); render(); }
 }
 
+/* ---------- 左右两栏宽度与原文缩放 ---------- */
+function loadPref(key, fallback) { try { const v = localStorage.getItem(key); return v ? JSON.parse(v) : fallback; } catch { return fallback; } }
+function savePref(key, value) { try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* 演示环境忽略 */ } }
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+/** 预设右栏宽度按窗口比例计算：大屏时右栏与左栏原文同步更宽敞。 */
+function presetRightWidth(name) {
+  const W = window.innerWidth;
+  if (name === "doc") return clamp(Math.round(W * 0.34), 420, 600);
+  if (name === "detail") return clamp(Math.round(W * 0.50), 540, 900);
+  return clamp(Math.round(W * 0.42), 480, 760);
+}
+const MIN_PDF = 460;
+function effRightWidth() {
+  const W = window.innerWidth;
+  const raw = state.preset === "custom" && state.rightW ? state.rightW : presetRightWidth(state.preset);
+  return clamp(raw, 380, Math.max(380, W - MIN_PDF - 6));
+}
+function gridCols() { return `minmax(0,1fr) 6px ${effRightWidth()}px`; }
+function setPreset(name) { state.preset = name; savePref("gbc-demo-preset-v2", name); render(); }
+/** 原文按纸张设计宽度 640px 等比缩放：适应宽度时填满左侧原文栏，不留大块灰边。 */
+function fitPaper() {
+  const sc = document.getElementById("pdfScroll"), wrap = document.getElementById("paperWrap"), paper = document.getElementById("paper");
+  if (!sc || !wrap || !paper) return;
+  const availW = sc.clientWidth - 20, availH = sc.clientHeight - 20, H = paper.offsetHeight;
+  const fullPage = state.fit === "page";
+  const s = clamp(state.zoom ?? (fullPage ? Math.min(availW / 640, availH / H) : availW / 640), 0.5, 2.5);
+  state.scale = s;
+  paper.style.transform = `scale(${s})`;
+  wrap.style.width = `${640 * s}px`;
+  wrap.style.height = `${H * s}px`;
+  const lbl = document.getElementById("zoomLbl"); if (lbl) lbl.textContent = `${Math.round(s * 100)}%`;
+}
+function setFit(f) { state.fit = f; state.zoom = null; state.scrollToAnchor = true; render(); }
+function zoomBy(d) { state.zoom = clamp(Math.round(((state.scale || 1) + d) * 10) / 10, 0.5, 2.5); render(); }
+
+let drag = null;
+document.addEventListener("pointerdown", (e) => {
+  const h = e.target.closest && e.target.closest(".rz");
+  if (!h) return;
+  drag = { x: e.clientX, rightW: effRightWidth(), el: h };
+  h.classList.add("dragging"); h.setPointerCapture(e.pointerId); e.preventDefault();
+});
+document.addEventListener("pointermove", (e) => {
+  if (!drag) return;
+  const dx = e.clientX - drag.x;
+  const rightW = clamp(drag.rightW - dx, 380, Math.max(380, window.innerWidth - MIN_PDF - 6));
+  state.rightW = rightW; state.preset = "custom";
+  document.querySelector(".wb-body").style.gridTemplateColumns = `minmax(0,1fr) 6px ${rightW}px`;
+  fitPaper();
+});
+document.addEventListener("pointerup", () => {
+  if (!drag) return;
+  drag.el.classList.remove("dragging"); drag = null;
+  savePref("gbc-demo-rightw-v2", state.rightW); savePref("gbc-demo-preset-v2", state.preset);
+  render();
+});
+document.addEventListener("dblclick", (e) => { if (e.target.closest && e.target.closest(".rz")) setPreset("balanced"); });
+
 /* ---------- 键盘 ---------- */
 document.addEventListener("keydown", (e) => {
   const tag = (e.target.tagName || "").toLowerCase();
@@ -1054,7 +1182,6 @@ document.addEventListener("keydown", (e) => {
   else if (k === "c") decide("confirmed");
   else if (k === "i") openModal({ type: "ignore" });
   else if (k === "n") { const sel = PROBLEMS.find((p) => p.id === state.selId); if (sel && !sel.ref) openModal({ type: "note" }); }
-  else if (e.key === "[") toggleRail();
 });
 let resizeTimer = null;
 window.addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(render, 120); });

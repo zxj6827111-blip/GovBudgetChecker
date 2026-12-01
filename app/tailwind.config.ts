@@ -99,6 +99,14 @@ const config: Config = {
         surface: {
           50: "#fafcfc",
           100: "#f7f9fa",
+          200: "#eef2f5",
+        },
+        orange: {
+          50: "#fff7ed",
+          100: "#ffedd5",
+          200: "#fed7aa",
+          600: "#ea580c",
+          700: "#c2410c",
         },
         border: "#e2e8f0",
       },

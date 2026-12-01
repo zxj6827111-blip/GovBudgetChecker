@@ -191,6 +191,7 @@ export interface DepartmentMatrixData {
     jurisdiction_name: string | null;
   };
   fiscal_year: number;
+  reporting_year?: number | null;
   groups: DepartmentGroupSet;
 }
 
@@ -458,7 +459,7 @@ export const DEFAULT_MATERIAL_FILTERS: MaterialFilterState = {
 export function buildMaterialQuery(filters: MaterialFilterState, extra?: Record<string, string>): string {
   const params = new URLSearchParams();
   if (filters.fiscalYear.trim()) {
-    params.set("fiscal_year", filters.fiscalYear.trim());
+    params.set("reporting_year", filters.fiscalYear.trim());
   }
   if (filters.reportKind !== "all") {
     params.set("report_kind", filters.reportKind);
@@ -486,7 +487,7 @@ export const REPORT_KIND_FILTER_OPTIONS: Array<{ value: ReportKindFilter; label:
 
 /** 与后端 `Query(ge=2000, le=2099)` 同源：前端先挡一次，避免把 422 当交互反馈。 */
 export const FISCAL_YEAR_MIN = 2000;
-export const FISCAL_YEAR_MAX = 2099;
+export const FISCAL_YEAR_MAX = 2100;
 
 export interface FiscalYearInput {
   /** 输入框里保留用户原始输入（不做静默改写）。 */

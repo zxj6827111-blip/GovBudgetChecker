@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 
 import asyncio
+from collections import OrderedDict
 import copy
 import hashlib
 import io
@@ -110,7 +111,11 @@ from src.services.document_profile_resolver import (
 _pipeline_runner: Optional[Callable[[Path], Awaitable[None]]] = None
 _job_queue: Optional["DurableJobQueue"] = None
 _JOB_SUMMARY_CACHE: Dict[str, Dict[str, Any]] = {}
-_JOB_SUMMARY_CACHE_MAX_SIZE = 2048
+_JOB_SUMMARY_CACHE_MAX_SIZE = max(
+    2048,
+    int(os.getenv("JOB_SUMMARY_CACHE_MAX_SIZE", "16384") or 16384),
+)
+_JOB_CACHE_LOCK = threading.RLock()
 # 复核判定只影响对应任务的摘要（apply_job_issue_filters 只读本任务的判定）。以全局
 # .issue_workflow.json 的签名做缓存键会让任何一次判定使全部摘要失效，277 个任务冷重建实测约 8 秒。
 _WORKFLOW_JOB_SIGNATURES: Dict[str, Any] = {"file": None, "by_job": {}}
@@ -149,7 +154,8 @@ JOB_SUMMARY_FILENAME = "job_summary.json"
 # 5：技术诊断不再计入“必须处理”；queue_obligation_total 仅作内部覆盖统计。
 # 6：增加核对未完成检查数。7：增加按原文归并后的待核对位置数。
 # 8：增加阻塞组关联的检查数与受影响检查数（10：schema 版本随字段增量推进）。
-JOB_SUMMARY_SCHEMA_VERSION = 10
+# 11：摘要补 organization_level，供前端区分部门/单位文种标签。
+JOB_SUMMARY_SCHEMA_VERSION = 11
 JOB_META_KEYS = (
     "job_id",
     "checksum",
@@ -245,6 +251,36 @@ def to_dict(obj: Any) -> Dict[str, Any]:
     if hasattr(obj, "dict"):
         return obj.dict()
     return dict(obj)
+
+
+def validate_job_id(job_id: Any) -> str:
+    """Validate job_id against path traversal and illegal characters."""
+    raw = "" if job_id is None else str(job_id)
+    cleaned = raw.strip()
+    if (
+        not cleaned
+        or raw != cleaned
+        or "\x00" in cleaned
+        or "/" in cleaned
+        or "\\" in cleaned
+        or ".." in cleaned
+        or cleaned.startswith(".")
+    ):
+        raise HTTPException(status_code=422, detail="invalid job_id")
+    return cleaned
+
+
+def resolve_job_dir(job_id: Any) -> Path:
+    """Resolve job directory strictly inside UPLOAD_ROOT."""
+    cleaned = validate_job_id(job_id)
+    upload_root = UPLOAD_ROOT.resolve()
+    try:
+        job_dir = (upload_root / cleaned).resolve()
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail="invalid job_id") from exc
+    if job_dir == upload_root or not job_dir.is_relative_to(upload_root):
+        raise HTTPException(status_code=422, detail="invalid job_id")
+    return job_dir
 
 
 def get_job_quick_timestamp(job_dir: Path) -> float:
@@ -692,6 +728,8 @@ def merge_job_status(job_dir: Path, patch: Dict[str, Any]) -> Dict[str, Any]:
         current = read_json_file(status_file, default={})
         current.update(patch)
         write_json_file(status_file, current)
+    with _WORKFLOW_PAYLOAD_CACHE_LOCK:
+        _WORKFLOW_PAYLOAD_CACHE.pop(job_dir.name, None)
     update_job_meta(job_dir, patch)
     return current
 
@@ -757,9 +795,36 @@ def update_job_meta(job_dir: Path, patch: Dict[str, Any]) -> None:
         logger.exception("Failed to update job meta for %s", job_dir.name)
 
 
-def invalidate_job_summary_cache(job_id: str) -> None:
+_WORKFLOW_PAYLOAD_CACHE: OrderedDict[str, Tuple[tuple, Dict[str, Any]]] = OrderedDict()
+_WORKFLOW_PAYLOAD_CACHE_MAX = 16
+_WORKFLOW_PAYLOAD_CACHE_LOCK = threading.Lock()
+
+
+def _workflow_payload_cache_key(job_dir: Path) -> Optional[tuple]:
+    try:
+        status_stat = (job_dir / "status.json").stat()
+        status_sig = (status_stat.st_mtime_ns, status_stat.st_size)
+    except OSError:
+        return None
+    try:
+        structured_stat = get_structured_ingest_path(job_dir).stat()
+        structured_sig = (structured_stat.st_mtime_ns, structured_stat.st_size)
+    except OSError:
+        structured_sig = (-1, -1)
+    return (str(job_dir), status_sig, structured_sig)
+
+
+def invalidate_job_summary_cache(
+    job_id: str,
+    *,
+    invalidate_workflow_payload: bool = True,
+) -> None:
     """Drop cached list summary for a job when sidecar/status changes."""
-    _JOB_SUMMARY_CACHE.pop(job_id, None)
+    with _JOB_CACHE_LOCK:
+        _JOB_SUMMARY_CACHE.pop(job_id, None)
+    if invalidate_workflow_payload:
+        with _WORKFLOW_PAYLOAD_CACHE_LOCK:
+            _WORKFLOW_PAYLOAD_CACHE.pop(job_id, None)
 
 
 def get_structured_ingest_path(job_dir: Path) -> Path:
@@ -812,7 +877,7 @@ def _filter_issue_list(items: Any, ignored_ids: Set[str]) -> Any:
     return filtered
 
 
-def _lift_result_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
+def _lift_result_payload(payload: Dict[str, Any], *, copy_values: bool = True) -> Dict[str, Any]:
     if not isinstance(payload, dict):
         return payload
 
@@ -827,7 +892,7 @@ def _lift_result_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
             continue
         current_value = lifted.get(key)
         if current_value in (None, [], {}, ""):
-            lifted[key] = copy.deepcopy(result_value)
+            lifted[key] = copy.deepcopy(result_value) if copy_values else result_value
 
     return lifted
 
@@ -984,6 +1049,9 @@ def _enrich_job_organization_context(job_id: str, payload: Dict[str, Any]) -> Di
         # Keep job payloads aligned with the canonical organization record after renames.
         enriched["organization_id"] = linked_org.id
         enriched["organization_name"] = linked_org.name
+        linked_level = str(getattr(linked_org, "level", "") or "").strip()
+        if linked_level:
+            enriched["organization_level"] = linked_level
         if match_type is not None:
             enriched["organization_match_type"] = match_type
         if confidence is not None:
@@ -2176,10 +2244,20 @@ def _remember_job_access_fields(job_id: str, signature: Any, payload: Dict[str, 
         "signature": signature,
         "fields": {key: payload[key] for key in _JOB_ACCESS_FIELD_KEYS if key in payload},
     }
-    _JOB_ACCESS_FIELDS_CACHE[job_id] = entry
-    if len(_JOB_ACCESS_FIELDS_CACHE) > _JOB_SUMMARY_CACHE_MAX_SIZE:
-        _JOB_ACCESS_FIELDS_CACHE.pop(next(iter(_JOB_ACCESS_FIELDS_CACHE)))
+    with _JOB_CACHE_LOCK:
+        _JOB_ACCESS_FIELDS_CACHE.pop(job_id, None)
+        _JOB_ACCESS_FIELDS_CACHE[job_id] = entry
+        while len(_JOB_ACCESS_FIELDS_CACHE) > _JOB_SUMMARY_CACHE_MAX_SIZE:
+            _JOB_ACCESS_FIELDS_CACHE.pop(next(iter(_JOB_ACCESS_FIELDS_CACHE)))
     return entry
+
+
+def _remember_job_summary(job_id: str, entry: Dict[str, Any]) -> None:
+    with _JOB_CACHE_LOCK:
+        _JOB_SUMMARY_CACHE.pop(job_id, None)
+        _JOB_SUMMARY_CACHE[job_id] = entry
+        while len(_JOB_SUMMARY_CACHE) > _JOB_SUMMARY_CACHE_MAX_SIZE:
+            _JOB_SUMMARY_CACHE.pop(next(iter(_JOB_SUMMARY_CACHE)))
 
 
 def collect_job_summary(job_dir: Path) -> Dict[str, Any]:
@@ -2196,57 +2274,88 @@ def collect_job_summary(job_dir: Path) -> Dict[str, Any]:
     ignored_size = -1
     persistence_mtime_ns = -1
     persistence_size = -1
+    dir_mtime_ns = -1
+
+    try:
+        dir_mtime_ns = job_dir.stat().st_mtime_ns
+    except OSError:
+        dir_mtime_ns = -1
 
     try:
         stat = status_file.stat()
         status_mtime_ns = stat.st_mtime_ns
         status_size = stat.st_size
-    except Exception:
+    except OSError:
         pass
 
+    with _JOB_CACHE_LOCK:
+        raw_cache_entry = _JOB_SUMMARY_CACHE.get(job_dir.name)
+        existing_cache_entry = dict(raw_cache_entry) if raw_cache_entry is not None else None
     pdf_path: Optional[Path] = None
-    try:
-        pdf_path = find_first_pdf(job_dir)
-        if pdf_path:
-            filename = pdf_path.name
-            pdf_stat = pdf_path.stat()
-            pdf_mtime_ns = pdf_stat.st_mtime_ns
-            pdf_size = pdf_stat.st_size
-    except (FileNotFoundError, ValueError, OSError):
-        pdf_path = None
+    used_pdf_fast_path = False
+    if (
+        existing_cache_entry is not None
+        and dir_mtime_ns >= 0
+        and existing_cache_entry.get("dir_mtime_ns") == dir_mtime_ns
+    ):
+        cached_key = existing_cache_entry.get("key")
+        cached_filename = cached_key[4] if isinstance(cached_key, tuple) and len(cached_key) > 4 else ""
+        if isinstance(cached_filename, str) and cached_filename:
+            try:
+                candidate_pdf = job_dir / cached_filename
+                pdf_stat = candidate_pdf.stat()
+                pdf_path = candidate_pdf
+                filename = cached_filename
+                pdf_mtime_ns = pdf_stat.st_mtime_ns
+                pdf_size = pdf_stat.st_size
+                used_pdf_fast_path = True
+            except OSError:
+                pdf_path = None
+                used_pdf_fast_path = False
+
+    if not used_pdf_fast_path:
+        try:
+            pdf_path = find_first_pdf(job_dir)
+            if pdf_path:
+                filename = pdf_path.name
+                pdf_stat = pdf_path.stat()
+                pdf_mtime_ns = pdf_stat.st_mtime_ns
+                pdf_size = pdf_stat.st_size
+        except (FileNotFoundError, ValueError, OSError):
+            pdf_path = None
 
     structured_path = get_structured_ingest_path(job_dir)
     try:
-        if structured_path.exists():
-            structured_stat = structured_path.stat()
-            structured_mtime_ns = structured_stat.st_mtime_ns
-            structured_size = structured_stat.st_size
-    except Exception:
+        structured_stat = structured_path.stat()
+        structured_mtime_ns = structured_stat.st_mtime_ns
+        structured_size = structured_stat.st_size
+    except OSError:
         pass
 
     ignored_path = get_ignored_issues_path(job_dir)
     try:
-        if ignored_path.exists():
-            ignored_stat = ignored_path.stat()
-            ignored_mtime_ns = ignored_stat.st_mtime_ns
-            ignored_size = ignored_stat.st_size
-    except Exception:
+        ignored_stat = ignored_path.stat()
+        ignored_mtime_ns = ignored_stat.st_mtime_ns
+        ignored_size = ignored_stat.st_size
+    except OSError:
         pass
 
     workflow_signature = _workflow_job_signature(job_dir.name)
 
     persistence_path = job_dir / PERSISTENCE_STATE_FILENAME
     try:
-        if persistence_path.exists():
-            persistence_stat = persistence_path.stat()
-            persistence_mtime_ns = persistence_stat.st_mtime_ns
-            persistence_size = persistence_stat.st_size
-    except Exception:
+        persistence_stat = persistence_path.stat()
+        persistence_mtime_ns = persistence_stat.st_mtime_ns
+        persistence_size = persistence_stat.st_size
+    except OSError:
         pass
 
     from src.services.check_progress import FILENAME, read_progress
     progress_path = job_dir / FILENAME
-    progress_mtime = progress_path.stat().st_mtime_ns if progress_path.exists() else 0
+    try:
+        progress_mtime = progress_path.stat().st_mtime_ns
+    except OSError:
+        progress_mtime = 0
     cache_key = (
         JOB_SUMMARY_SCHEMA_VERSION,
         progress_mtime,
@@ -2263,11 +2372,23 @@ def collect_job_summary(job_dir: Path) -> Dict[str, Any]:
         persistence_mtime_ns,
         persistence_size,
     )
-    cache_entry = _JOB_SUMMARY_CACHE.get(job_dir.name)
-    if cache_entry and cache_entry.get("key") == cache_key:
-        cached_summary = cache_entry.get("summary")
-        if isinstance(cached_summary, dict):
-            return dict(cached_summary)
+    hit_summary: Optional[Dict[str, Any]] = None
+    with _JOB_CACHE_LOCK:
+        cache_entry = _JOB_SUMMARY_CACHE.get(job_dir.name)
+        if cache_entry and cache_entry.get("key") == cache_key:
+            cached_summary = cache_entry.get("summary")
+            if isinstance(cached_summary, dict):
+                if cache_entry.get("dir_mtime_ns") != dir_mtime_ns:
+                    cache_entry["dir_mtime_ns"] = dir_mtime_ns
+                _remember_job_summary(job_dir.name, cache_entry)
+                if status_mtime_ns >= 0:
+                    access_sig = (status_mtime_ns, status_size)
+                    existing_access = _JOB_ACCESS_FIELDS_CACHE.get(job_dir.name)
+                    if existing_access is None or existing_access.get("signature") != access_sig:
+                        _remember_job_access_fields(job_dir.name, access_sig, cached_summary)
+                hit_summary = dict(cached_summary)
+    if hit_summary is not None:
+        return hit_summary
 
     # 进程重启后内存缓存为空；先试持久化快照。键由文件签名组成，任何来源
     # （status/进度/工作流/结构化入库/持久化状态）变化都会失配，不会读到旧摘要。
@@ -2277,10 +2398,23 @@ def collect_job_summary(job_dir: Path) -> Dict[str, Any]:
         and persisted_summary.get("key") == list(cache_key)
         and isinstance(persisted_summary.get("summary"), dict)
     ):
-        _JOB_SUMMARY_CACHE[job_dir.name] = {
-            "key": cache_key,
-            "summary": persisted_summary["summary"],
-        }
+        _remember_job_summary(
+            job_dir.name,
+            {
+                "key": cache_key,
+                "summary": persisted_summary["summary"],
+                "dir_mtime_ns": dir_mtime_ns,
+            },
+        )
+        if status_mtime_ns >= 0:
+            access_source = (
+                persisted_summary["access_fields"]
+                if isinstance(persisted_summary.get("access_fields"), dict)
+                else persisted_summary["summary"]
+            )
+            _remember_job_access_fields(
+                job_dir.name, (status_mtime_ns, status_size), access_source
+            )
         return dict(persisted_summary["summary"])
 
     raw_status = read_json_file(status_file, default={})
@@ -2848,25 +2982,31 @@ def collect_job_summary(job_dir: Path) -> Dict[str, Any]:
         "persistence_error": persistence_state.get("error"),
         "organization_id": status_data.get("organization_id"),
         "organization_name": status_data.get("organization_name"),
+        "organization_level": status_data.get("organization_level"),
         "organization_match_type": status_data.get("organization_match_type"),
         "organization_match_confidence": status_data.get("organization_match_confidence"),
         "created_by": status_data.get("created_by"),
     }
 
-    _JOB_SUMMARY_CACHE[job_dir.name] = {
-        "key": cache_key,
-        "summary": summary,
-    }
-    if len(_JOB_SUMMARY_CACHE) > _JOB_SUMMARY_CACHE_MAX_SIZE:
-        # Remove arbitrary oldest item (insertion-ordered dict).
-        _JOB_SUMMARY_CACHE.pop(next(iter(_JOB_SUMMARY_CACHE)))
+    _remember_job_summary(
+        job_dir.name,
+        {
+            "key": cache_key,
+            "summary": summary,
+            "dir_mtime_ns": dir_mtime_ns,
+        },
+    )
 
     # 快照是纯缓存：写失败只影响下次冷启动速度，绝不影响本次列表结果。
     try:
-        write_json_file(
-            get_job_summary_path(job_dir),
-            {"key": list(cache_key), "summary": summary},
-        )
+        summary_record: Dict[str, Any] = {"key": list(cache_key), "summary": summary}
+        if isinstance(raw_status, dict) and raw_status:
+            summary_record["access_fields"] = {
+                key: raw_status[key]
+                for key in _JOB_ACCESS_FIELD_KEYS
+                if key in raw_status
+            }
+        write_json_file(get_job_summary_path(job_dir), summary_record)
     except Exception:
         logger.exception("Failed to persist job summary for %s", job_dir.name)
 
@@ -3316,7 +3456,7 @@ async def store_upload_file(
 
 def get_job_access_payload(job_id: str) -> Dict[str, Any]:
     """授权只读取任务归属；不能为检查权限解析 PDF、定位证据或重建报告。"""
-    job_dir = UPLOAD_ROOT / job_id
+    job_dir = resolve_job_dir(job_id)
     if not job_dir.is_dir():
         raise HTTPException(status_code=404, detail="job_id does not exist")
     status_file = job_dir / "status.json"
@@ -3338,7 +3478,7 @@ def get_job_access_context(job_id: str) -> Dict[str, Any]:
     原始字段按 status.json 的 (mtime, size) 缓存；组织绑定仍每次现查，改链或改名
     立即生效。目录缺失、状态文件缺失或损坏的处理与 get_job_access_payload 一致。
     """
-    job_dir = UPLOAD_ROOT / job_id
+    job_dir = resolve_job_dir(job_id)
     if not job_dir.is_dir():
         raise HTTPException(status_code=404, detail="job_id does not exist")
     status_file = job_dir / "status.json"
@@ -3349,7 +3489,40 @@ def get_job_access_context(job_id: str) -> Dict[str, Any]:
     except OSError as error:
         raise HTTPException(status_code=500, detail="Failed to read job access context") from error
     signature = (stat.st_mtime_ns, stat.st_size)
-    cached = _JOB_ACCESS_FIELDS_CACHE.get(job_id)
+    with _JOB_CACHE_LOCK:
+        cached = _JOB_ACCESS_FIELDS_CACHE.get(job_id)
+        if cached is not None and cached.get("signature") == signature:
+            _JOB_ACCESS_FIELDS_CACHE.pop(job_id, None)
+            _JOB_ACCESS_FIELDS_CACHE[job_id] = cached
+            cached_fields = dict(cached["fields"])
+        else:
+            cached_fields = None
+    if cached_fields is not None:
+        return _enrich_job_organization_context(job_id, cached_fields)
+
+    if cached is None:
+        summary_path = get_job_summary_path(job_dir)
+        try:
+            summary_stat = summary_path.stat()
+            if summary_stat.st_mtime_ns >= stat.st_mtime_ns:
+                summary_payload = json.loads(summary_path.read_text(encoding="utf-8"))
+                key = summary_payload.get("key") if isinstance(summary_payload, dict) else None
+                if (
+                    isinstance(key, list)
+                    and len(key) >= 4
+                    and key[2] == stat.st_mtime_ns
+                    and key[3] == stat.st_size
+                ):
+                    source = (
+                        summary_payload.get("access_fields")
+                        if isinstance(summary_payload.get("access_fields"), dict)
+                        else summary_payload.get("summary")
+                    )
+                    if isinstance(source, dict):
+                        cached = _remember_job_access_fields(job_id, signature, source)
+        except Exception:
+            pass
+
     if cached is None or cached.get("signature") != signature:
         try:
             payload = json.loads(status_file.read_text(encoding="utf-8"))
@@ -3361,14 +3534,42 @@ def get_job_access_context(job_id: str) -> Dict[str, Any]:
     return _enrich_job_organization_context(job_id, dict(cached["fields"]))
 
 
-def get_job_status_payload(job_id: str, *, apply_issue_filters: bool = True) -> Dict[str, Any]:
+def get_job_status_payload(
+    job_id: str,
+    *,
+    apply_issue_filters: bool = True,
+    include_review_report: bool = True,
+    enrich_pdf: bool = True,
+    copy_result: bool = True,
+) -> Dict[str, Any]:
     """Read job status payload by id."""
-    job_dir = UPLOAD_ROOT / job_id
+    job_dir = resolve_job_dir(job_id)
     if not job_dir.exists():
         raise HTTPException(status_code=404, detail="job_id does not exist")
     status_file = job_dir / "status.json"
     if not status_file.exists():
         return {"job_id": job_id, "status": "processing", "progress": 0}
+    use_fast_cache = (
+        not apply_issue_filters
+        and not include_review_report
+        and not enrich_pdf
+        and not copy_result
+    )
+    pre_cache_key: Optional[tuple] = None
+    if use_fast_cache:
+        pre_cache_key = _workflow_payload_cache_key(job_dir)
+        if pre_cache_key is not None:
+            cached_payload: Optional[Dict[str, Any]] = None
+            with _WORKFLOW_PAYLOAD_CACHE_LOCK:
+                cached = _WORKFLOW_PAYLOAD_CACHE.get(job_id)
+                if cached is not None and cached[0] == pre_cache_key:
+                    _WORKFLOW_PAYLOAD_CACHE.move_to_end(job_id)
+                    cached_payload = dict(cached[1])
+            if cached_payload is not None:
+                from src.services.check_progress import read_progress
+
+                cached_payload["check_progress"] = read_progress(job_dir)
+                return _enrich_job_organization_context(job_id, cached_payload)
     try:
         payload = json.loads(status_file.read_text(encoding="utf-8"))
         from src.services.check_progress import read_progress
@@ -3376,28 +3577,50 @@ def get_job_status_payload(job_id: str, *, apply_issue_filters: bool = True) -> 
         structured = read_structured_ingest_payload(job_dir)
         if structured:
             payload.setdefault("structured_ingest", structured)
+        payload = _lift_result_payload(payload, copy_values=copy_result)
+        if use_fast_cache:
+            post_cache_key = _workflow_payload_cache_key(job_dir)
+            if (
+                pre_cache_key is not None
+                and post_cache_key is not None
+                and post_cache_key == pre_cache_key
+            ):
+                with _WORKFLOW_PAYLOAD_CACHE_LOCK:
+                    _WORKFLOW_PAYLOAD_CACHE[job_id] = (pre_cache_key, payload)
+                    _WORKFLOW_PAYLOAD_CACHE.move_to_end(job_id)
+                    while len(_WORKFLOW_PAYLOAD_CACHE) > _WORKFLOW_PAYLOAD_CACHE_MAX:
+                        _WORKFLOW_PAYLOAD_CACHE.popitem(last=False)
+            return _enrich_job_organization_context(job_id, dict(payload))
         payload = _enrich_job_organization_context(job_id, payload)
-        payload = _lift_result_payload(payload)
         if apply_issue_filters:
             payload = apply_job_issue_filters(job_dir, payload)
-        try:
-            source_pdf = find_first_pdf(job_dir)
-        except (FileNotFoundError, ValueError, OSError):
-            source_pdf = None
-        payload["page_count"] = get_job_document_page_count(payload, source_pdf)
-        if source_pdf and str(payload.get("status") or "").strip().lower() in TERMINAL_ANALYSIS_STATUSES:
+        if enrich_pdf:
             try:
-                from src.services.ai_evidence_location import enrich_ai_evidence_locations
+                source_pdf = find_first_pdf(job_dir)
+            except (FileNotFoundError, ValueError, OSError):
+                source_pdf = None
+            payload["page_count"] = get_job_document_page_count(payload, source_pdf)
+            if source_pdf and str(payload.get("status") or "").strip().lower() in TERMINAL_ANALYSIS_STATUSES:
+                try:
+                    from src.services.ai_evidence_location import enrich_ai_evidence_locations
 
-                payload = enrich_ai_evidence_locations(payload, source_pdf)
-            except Exception:
-                # 定位失败不影响查看原有结果，也不使用未核验框替代真实证据。
-                logger.exception("AI evidence location recovery failed for job %s", job_id)
+                    payload = enrich_ai_evidence_locations(payload, source_pdf)
+                except Exception:
+                    # 定位失败不影响查看原有结果，也不使用未核验框替代真实证据。
+                    logger.exception("AI evidence location recovery failed for job %s", job_id)
         # The queue summary is rebuilt from the current findings, while older
         # status.json files may still contain a review_report serialized by a
         # previous analysis version. Rebuild terminal reports here as well so
         # detail/status consumers and the queue use the same current source.
-        if str(payload.get("status") or "").strip().lower() in TERMINAL_ANALYSIS_STATUSES:
+        if include_review_report and str(payload.get("status") or "").strip().lower() in TERMINAL_ANALYSIS_STATUSES:
+            try:
+                from src.services import issue_workflow_store
+
+                projected = issue_workflow_store.project_job_issue_decisions(job_id, payload)
+                if projected:
+                    payload["human_decisions"] = projected
+            except Exception:
+                pass
             from src.schemas.review_report import build_review_report
 
             payload["review_report"] = build_review_report(payload)
@@ -3436,6 +3659,25 @@ def require_org_storage():
     if not ORG_AVAILABLE:
         raise HTTPException(status_code=503, detail="organization service unavailable")
     return get_org_storage()
+
+
+@contextlib.contextmanager
+def org_batch_read():
+    """在只读批量场景（列表/复核清单）内复用一次组织目录锁定与快照。"""
+    if not ORG_AVAILABLE:
+        yield
+        return
+    try:
+        storage = get_org_storage()
+    except Exception:
+        yield
+        return
+    batch = getattr(storage, "batch_read", None)
+    if callable(batch):
+        with batch():
+            yield
+    else:
+        yield
 
 
 def require_user_store():
@@ -3490,7 +3732,9 @@ def delete_job(job_id: str) -> Dict[str, Any]:
 
     try:
         _remove_job_dir(job_dir)
-        _JOB_SUMMARY_CACHE.pop(str(job_id), None)
+        with _JOB_CACHE_LOCK:
+            _JOB_SUMMARY_CACHE.pop(str(job_id), None)
+            _JOB_ACCESS_FIELDS_CACHE.pop(str(job_id), None)
         if ORG_AVAILABLE:
             try:
                 require_org_storage().unlink_job(job_id)

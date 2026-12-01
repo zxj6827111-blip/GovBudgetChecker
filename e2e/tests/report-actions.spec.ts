@@ -346,6 +346,12 @@ test.describe("Report actions", () => {
     test.setTimeout(60_000);
 
     let ignoreCalls = 0;
+    const savedWorkflow = () => ({
+      issues: ignoreCalls ? { "issue-ignore-1": {
+        job_id: "job-ignore", issue_id: "issue-ignore-1", status: "no_issue", note: "四舍五入误差",
+      } } : {},
+      packages: [],
+    });
 
     await page.context().addCookies([sessionCookie]);
 
@@ -471,7 +477,7 @@ test.describe("Report actions", () => {
         await route.fulfill({
           status: 200,
           contentType: "application/json",
-          body: JSON.stringify({ issues: {}, packages: [] }),
+          body: JSON.stringify(savedWorkflow()),
         });
         return;
       }
@@ -487,7 +493,7 @@ test.describe("Report actions", () => {
         await route.fulfill({
           status: 200,
           contentType: "application/json",
-          body: JSON.stringify({ issues: {}, packages: [] }),
+          body: JSON.stringify(savedWorkflow()),
         });
         return;
       }
@@ -522,16 +528,14 @@ test.describe("Report actions", () => {
       .toEqual([expect.stringMatching(/\/api\/reports\/download\?job_id=job-ignore&format=pdf/)]);
 
     // 忽略问题：工作台卡片内选择原因 → 保存 → 走 /api/workflow。
-    const issuesTab = page.getByTestId("gbc-review-tab-issues");
-    await issuesTab.click();
-    const toggle = page.getByTestId("gbc-review-toggle-list");
-    if ((await toggle.getAttribute("aria-expanded")) !== "true") await toggle.click();
+    await expect(page.getByTestId("gbc-review-issues-list")).toBeVisible();
     await page.getByTestId("gbc-review-issue-card-issue-ignore-1").click();
     await page.getByTestId("gbc-review-issue-ignore-issue-ignore-1").click();
     await page.getByTestId("gbc-review-ignore-reason-rounding").check();
     await page.getByTestId("gbc-review-ignore-save").click();
     await expect.poll(() => ignoreCalls).toBe(1);
-    await expect(page.getByTestId("gbc-review-issue-card-issue-ignore-1")).toHaveCount(0);
+    await expect(page.getByTestId("gbc-review-state-progress")).toContainText("已判定 1 / 1");
+    await expect(page.getByTestId("gbc-review-issue-card-issue-ignore-1")).toBeVisible();
   });
 
   test("department page can batch delete selected reports", async ({ page }) => {

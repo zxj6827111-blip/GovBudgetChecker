@@ -1,6 +1,7 @@
 """PostgreSQL connection management with schema support."""
 
 import asyncio
+import math
 import os
 import asyncpg
 from typing import Optional
@@ -152,10 +153,26 @@ class DatabaseConnection:
             return
 
         try:
-            await pool.close()
+            close_timeout_seconds = float(os.getenv("GOVBUDGET_POOL_CLOSE_TIMEOUT") or 5.0)
+            if not math.isfinite(close_timeout_seconds) or close_timeout_seconds < 0:
+                raise ValueError("pool close timeout must be finite and non-negative")
+        except ValueError:
+            # 停机时池引用已清除。配置错误也要继续释放连接，且不把配置原值写入日志。
+            logger.warning("Invalid GOVBUDGET_POOL_CLOSE_TIMEOUT; using 5 seconds")
+            close_timeout_seconds = 5.0
+        try:
+            await asyncio.wait_for(pool.close(), timeout=close_timeout_seconds)
+        except asyncio.TimeoutError:
+            logger.warning(
+                "Database connection pool close timed out after %.1fs; terminating pool",
+                close_timeout_seconds,
+            )
+            terminate_pool("close timeout")
+            return
         except (RuntimeError, AttributeError, OSError):
             logger.exception("Database connection pool close failed; terminating pool")
             terminate_pool("close failure")
+            return
         logger.info("Database connection pool closed")
     
     @classmethod

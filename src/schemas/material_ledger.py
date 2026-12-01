@@ -383,6 +383,7 @@ class DepartmentGroupSet(BaseModel):
 class DepartmentMatrixData(BaseModel):
     department: DepartmentRef
     fiscal_year: int
+    reporting_year: Optional[int] = None
     groups: DepartmentGroupSet
 
 

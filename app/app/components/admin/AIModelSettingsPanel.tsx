@@ -68,7 +68,10 @@ export default function AIModelSettingsPanel() {
     try {
       const res = await fetch("/api/admin/ai-models/test", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload(p)) });
       const data = await res.json();
-      setTestResults(old => ({ ...old, [p.id]: res.ok && data.ok ? `${data.message} · ${data.latency_ms} ms` : data.detail || data.message || "连接失败" }));
+      const message = res.ok
+        ? (data.ok ? `${data.message} · ${data.latency_ms} ms` : data.message)
+        : (typeof data.detail === "string" ? data.detail : undefined);
+      setTestResults(old => ({ ...old, [p.id]: message || "连接失败" }));
     } catch { setTestResults(old => ({ ...old, [p.id]: "连接失败，请检查服务和网络" })); }
     finally { setTesting(null); }
   }

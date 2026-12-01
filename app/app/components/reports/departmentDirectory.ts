@@ -174,6 +174,16 @@ export function reportCardView(index: ReportDirectoryIndex, view: ReportViewStat
 }
 
 /**
+ * 仅在“下属单位”总览（如部门下属单位列表、或本身仍有下级单位的节点）展示下属单位目录；
+ * 进入具体单一单位或部门本级详情（cardView === true）后直接展示该主体的年度预算/决算卡片。
+ */
+export function reportShowSubordinateDirectory(index: ReportDirectoryIndex, view: ReportViewState): boolean {
+  const selected = index.byId.get(view.organizationId);
+  if (!selected || isReportRegion(selected)) return false;
+  return view.reportTab === "units" && !reportCardView(index, view);
+}
+
+/**
  * 由地址还原页面视图，只在授权组织树内取值，地址不能扩大材料可见范围。
  * 目录首页：唯一的市级入口直接进入；只有区级目录时进入区级范围，唯一的区直接进入。
  */

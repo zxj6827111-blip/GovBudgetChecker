@@ -406,6 +406,8 @@ _RULE_LEVEL_PATTERNS = (
 
 #: “说明里没有这段表述”类文本 → 用说明章节标题定位页码（找到才写，找不到写 null）。
 _SECTION_HINTS = (
+    ("政府性基金", ("政府性基金预算财政拨款收入支出决算表", "政府性基金预算财政拨款收入支出决算情况说明")),
+    ("国有资本经营", ("国有资本经营预算财政拨款收入支出决算表", "国有资本经营预算财政拨款收入支出决算情况说明")),
     ("基本支出", ("基本支出情况说明", "基本支出")),
     ("功能分类", ("支出决算情况说明", "功能分类")),
     ("人员经费", ("基本支出情况说明", "人员经费")),
@@ -585,6 +587,23 @@ def rule_level_entry(text: Any, rule_id: Any = None, doc: Any = None) -> Dict[st
             "candidates": [],
         }
     if any(token in value for token in ("未在表内定位到同名同级", "基本支出表未列")):
+        for scope_label, table_code in (
+            ("政府性基金", "FIN_08_gov_fund"),
+            ("国有资本经营", "FIN_09_state_capital"),
+        ):
+            if scope_label in value:
+                page = (
+                    table_page(doc, table_code) or _section_page(doc, value)
+                    if doc is not None else None
+                )
+                return {
+                    "reason_codes": ["subject_name_unlocated"],
+                    "blocked_by": [],
+                    "missing_operands": [table_missing_operand(
+                        table_code=table_code, role=value[:40] or "表内科目", page=page,
+                        row_key=None, column="科目名称", fund_scope=scope_label, stage="决算")],
+                    "candidates": [],
+                }
         page = _section_page(doc, value) if doc is not None else None
         return {
             "reason_codes": ["subject_name_unlocated"],

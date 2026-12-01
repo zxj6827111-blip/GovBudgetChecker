@@ -115,3 +115,36 @@ def test_storage_loads_utf8_sig_json(tmp_path: Path, monkeypatch):
     departments = storage.get_by_level("department")
     assert len(departments) == 1
     assert departments[0].name == "上海市普陀区人民政府办公室"
+
+
+def test_non_batch_lookups_do_not_copy_full_catalog_lists(tmp_path: Path, monkeypatch):
+    """[P2-H] 非 batch_read 路径下 get_by_id / get_job_org 等查询不得触发全量列表拷贝。"""
+    _patch_storage_paths(tmp_path, monkeypatch)
+    storage = org_storage_module.OrganizationStorage()
+    storage.add(
+        org_storage_module.Organization(
+            id="dept-fast", name="上海市普陀区测试局", level="department", parent_id=None
+        )
+    )
+    storage.link_job("job-fast", "dept-fast")
+
+    snapshot_calls = 0
+    real_snapshot = storage._snapshot_current_locked
+
+    def _counted_snapshot():
+        nonlocal snapshot_calls
+        snapshot_calls += 1
+        return real_snapshot()
+
+    monkeypatch.setattr(storage, "_snapshot_current_locked", _counted_snapshot)
+
+    assert storage.get_by_id("dept-fast").name == "上海市普陀区测试局"
+    assert storage.get_job_org("job-fast").org_id == "dept-fast"
+    assert storage.get_children(None)[0].id == "dept-fast"
+    assert storage.get_org_jobs("dept-fast") == ["job-fast"]
+    assert snapshot_calls == 0
+
+    with storage.batch_read():
+        assert storage.get_by_id("dept-fast") is not None
+        assert storage.get_job_org("job-fast").org_id == "dept-fast"
+    assert snapshot_calls == 1

@@ -454,10 +454,15 @@ def test_cmm001_resolved_on_finals(final_replays, alias):
 def test_finals_unresolved_total_le_11(final_replays):
     """R17 重核原文：三份表四的结转金额为空，不能当作零报通过。
 
-    仅允许三个有冻结原文证据的 V33-242 回升；其余 RC-04 基线仍 ≤11。
+    逐条核对新增的原文取数缺口；其余 RC-04 基线仍 ≤11。
     """
     total = sum(r["summary"]["unresolved_total"] for r in final_replays.values())
     added = 0
+    # 宜川第 28 页“占 76.23”原文缺百分号，整组无法复算。
+    share_gap = next(x for x in final_replays['yichuan']['summary']['unresolved_rules'] if x['rule_id'] == 'CMM-020')
+    assert share_gap['status'] == 'insufficient_data'
+    assert share_gap['detail'] == '第28页占比列表待核：占比原文“占76.23”缺少可核验的百分比。'
+    added += 1
     for alias in ['yichuan', 'shiquan', 'wenlv']:
         unresolved = final_replays[alias]['summary']['unresolved_rules']
         item = next(x for x in unresolved if x['rule_id'] == 'V33-242')

@@ -126,6 +126,21 @@ def test_bound_legacy_ignore_migrates_then_completion_lock_rejects_mutation(job)
     assert exc.value.status_code == 409
 
 
+def test_first_full_status_read_migrates_bound_legacy_ignore_without_recursion(job):
+    p, _ = job
+    runtime.write_json_file(
+        p / "ignored_issues.json", {"issue_ids": ["i"], "analysis_revision": "rev1"}
+    )
+    payload = runtime.get_job_status_payload("j")
+    assert not (p / "ignored_issues.json").exists()
+    assert list(p.glob("ignored_issues.migrated.*.json"))
+    assert payload["result"]["issues"]["all"] == []
+    assert payload["ignored_issue_ids"] == ["i"]
+    snapshot = workflow.get_job_problem_snapshot("j")
+    assert snapshot["ignored_issue_ids"] == ["i"]
+    assert snapshot["decisions"] == {"i": "no_issue"}
+
+
 def test_detail_rule_recomputes_current_facts_and_rejects_missing_mapping():
     rows = [
         ["科目编码", "科目名称", "本年支出合计", "基本支出", "项目支出"],

@@ -7,7 +7,7 @@
  */
 "use client";
 
-import type { JobDetailRecord, JobSummaryRecord } from "../../../lib/uiAdapters";
+import { inferReportSubjectType, type JobDetailRecord, type JobSummaryRecord } from "../../../lib/uiAdapters";
 import {
   extractCheckSubject,
   extractFindingVersions,
@@ -41,7 +41,11 @@ export function MetadataTab({ job, detail }: MetadataTabProps) {
     <div className="h-full overflow-y-auto px-4 py-3" data-testid="gbc-review-metadata-tab">
       <div className="mb-1 text-xs font-semibold uppercase tracking-wide text-slate-400">文档信息</div>
       <MetadataRow label="报告年度" value={formatMetadataYear(job.report_year)} testId="gbc-review-metadata-year" />
-      <MetadataRow label="文档类型" value={formatMetadataReportKind(job.report_kind)} testId="gbc-review-metadata-report-kind" />
+      <MetadataRow
+        label="文档类型"
+        value={formatMetadataReportKind(job.report_kind, inferReportSubjectType(job))}
+        testId="gbc-review-metadata-report-kind"
+      />
       <MetadataRow
         label="所属组织"
         value={String(job.organization_name ?? "").trim() || "未关联"}

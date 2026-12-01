@@ -303,11 +303,9 @@ async function expectGateBlockers(page: Page, text: string | null) {
   await page.getByTestId("gbc-review-info-panel-close").click();
 }
 
-/** 问题列表按需展开：断言列表行之前先展开（已展开时不重复点击）。 */
+/** 问题列表在 Plan A 右栏手风琴中默认展开。 */
 async function openIssueList(page: Page) {
-  const toggle = page.getByTestId("gbc-review-toggle-list");
-  if ((await toggle.getAttribute("aria-expanded")) !== "true") await toggle.click();
-  await expect(page.getByTestId("gbc-review-list-panel")).toBeVisible();
+  await expect(page.getByTestId("gbc-review-issues-list")).toBeVisible();
 }
 
 test.describe("Review lifecycle (WP3-A)", () => {
@@ -327,22 +325,30 @@ test.describe("Review lifecycle (WP3-A)", () => {
     await expect(page.getByTestId("gbc-review-lifecycle-badge")).toContainText("复核中");
     expect(state.startCalls).toBeGreaterThan(0);
     await expectGateBlockers(page, "还有 1 项问题待处理");
-    await expect(page.getByTestId("gbc-review-complete")).toBeDisabled();
+    await expect(page.getByTestId("gbc-review-complete")).toContainText("还剩 1 条");
 
-    // 2. 逐个确认问题
-    const issuesTab = page.getByTestId("gbc-review-tab-issues");
-    await issuesTab.click();
+    // 2. 逐个确认问题；判完最后一条后自动弹出完成确认弹窗
     await openIssueList(page);
     await page.getByTestId("gbc-review-issue-card-FIN-1").click();
     await page.getByTestId("gbc-review-issue-confirm-FIN-1").click();
+    await expect(page.getByTestId("gbc-review-complete-dialog")).toBeVisible();
+    await page.keyboard.press("Escape");
     await expectStatusCounts(page, "已确认 1");
     await expectGateBlockers(page, null);
     await expect(page.getByTestId("gbc-review-complete")).toBeEnabled();
 
-    // 3. 完成复核必须真的打到后端（整改前这里只是 router.push("/queue")）
+    // 3. 完成复核打开确认弹窗并显式提交到后端（不重复拉取 10MB+ 的旧任务详情）
+    let jobReloadsAfterComplete = 0;
+    await page.route(`**/api/jobs/${JOB_ID}`, async (route) => {
+      if (state.completeCalls > 0) jobReloadsAfterComplete += 1;
+      await route.fallback();
+    });
     await page.getByTestId("gbc-review-complete").click();
+    await page.getByTestId("gbc-review-complete-confirm").click();
     await expect(page.getByTestId("gbc-review-completed-summary")).toContainText("已完成复核");
     expect(state.completeCalls).toBe(1);
+    expect(jobReloadsAfterComplete).toBe(0);
+    await page.unroute(`**/api/jobs/${JOB_ID}`);
 
     // 4. 刷新之后"已完成复核"仍然是持久化事实（本轮的立项缺陷就是这个）
     await page.reload();
@@ -358,10 +364,12 @@ test.describe("Review lifecycle (WP3-A)", () => {
     await expect(page.getByTestId("gbc-review-lifecycle-badge")).toContainText("复核中");
 
     await expect(page.getByTestId("gbc-review-lifecycle-badge")).toContainText("复核中");
-    await expect(page.getByTestId("gbc-review-complete")).toBeDisabled();
+    await expect(page.getByTestId("gbc-review-complete")).toContainText("还剩 1 条");
     await page.getByTestId("gbc-review-issue-ignore-FIN-1").click();
     await page.getByTestId("gbc-review-ignore-reason-rounding").check();
     await page.getByTestId("gbc-review-ignore-save").click();
+    await expect(page.getByTestId("gbc-review-complete-dialog")).toBeVisible();
+    await page.keyboard.press("Escape");
     await expectStatusCounts(page, "已忽略 1");
     await expectGateBlockers(page, null);
     await expect(page.getByTestId("gbc-review-complete")).toBeEnabled();
@@ -383,6 +391,8 @@ test.describe("Review lifecycle (WP3-A)", () => {
 
     await expectGateBlockers(page, "还有 1 项问题待处理");
     await page.getByTestId("gbc-review-issue-confirm-FIN-1").click();
+    await expect(page.getByTestId("gbc-review-complete-dialog")).toBeVisible();
+    await page.keyboard.press("Escape");
     await expectStatusCounts(page, "已确认 1");
     await page.getByTestId("gbc-review-state-progress").click();
     // 正式问题处理完成后，完成门禁不再有阻塞；技术诊断只显示为范围说明。
@@ -419,7 +429,7 @@ test.describe("Review lifecycle (WP3-A)", () => {
       await openIssueList(page);
       await expect(page.getByTestId("gbc-review-issue-card-FIN-1")).not.toContainText("已确认");
       await expectStatusCounts(page, "待处理 1");
-      await expect(page.getByTestId("gbc-review-complete")).toBeDisabled();
+      await expect(page.getByTestId("gbc-review-complete")).toContainText("还剩 1 条");
       expect(state.completeCalls).toBe(0);
     });
   }

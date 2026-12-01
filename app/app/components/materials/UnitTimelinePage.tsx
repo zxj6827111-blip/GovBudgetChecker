@@ -125,7 +125,7 @@ export function UnitTimelinePage({ unitId }: UnitTimelinePageProps) {
       <div className="mt-3">
         <SectionTitle
           title={`${data?.unit.unit_name ?? unitId} · 单位年度材料时间轴`}
-          desc="一个单位按财政年度查看预算和决算；发布日期与财政年度分开记录。"
+          desc="一个单位按自然年度查看当年预算与上年度决算；材料卡片保留原件真实财政年度。"
         />
       </div>
 
@@ -139,11 +139,10 @@ export function UnitTimelinePage({ unitId }: UnitTimelinePageProps) {
         className="mt-4 rounded-card border border-warning-200 bg-warning-50 px-4 py-3 text-xs text-warning-700"
         data-testid="gbc-material-timeline-caveat"
       >
-        <p className="font-medium">不要用「上半年 = 预算、下半年 = 决算」来归类。</p>
+        <p className="font-medium">自然年度口径：本年度 = 本年度预算 + 上一年度决算。</p>
         <p className="mt-1">
-          例如 2024 年度单位预算发布于 2024-02-27，而 2024 年度单位决算发布于 2025-08-20，
-          两者都属于「财政年度 2024」。本页因此只按财政年度排列，并把网页发布日期
-          单独展示在材料来源里。
+          例如「2026 年度」包含 2026 年预算和 2025 年决算；材料卡片内保留原件真实财政年度，
+          并把网页发布日期单独展示在材料来源里。
         </p>
       </div>
 
@@ -189,13 +188,13 @@ export function UnitTimelinePage({ unitId }: UnitTimelinePageProps) {
         ) : (
           <>
             <div className="mt-4">
-              <Card title="财政年度材料" desc="按财政年度降序，与网页发布日期无关">
+              <Card title="自然年度材料" desc="按自然年度降序（当年预算 + 上年决算）">
                 <div className="overflow-x-auto" data-testid="gbc-material-timeline-table">
                   <table className="w-full min-w-[1100px] border-collapse">
                     <thead>
                       <tr>
                         <th className="w-[140px] whitespace-nowrap border-b border-border bg-surface-100 px-4 py-2.5 text-left text-xs font-semibold uppercase tracking-wide text-slate-500">
-                          财政年度
+                          自然年度
                         </th>
                         <th className="border-b border-border bg-surface-100 px-4 py-2.5 text-left text-xs font-semibold uppercase tracking-wide text-slate-500">
                           预算材料
@@ -213,15 +212,17 @@ export function UnitTimelinePage({ unitId }: UnitTimelinePageProps) {
                     </thead>
                     <tbody>
                       {rows.map((row) => (
-                        <tr key={row.fiscalYear} data-testid={`gbc-material-timeline-year-${row.fiscalYear}`}>
+                        <tr key={row.reportingYear} data-testid={`gbc-material-timeline-year-${row.reportingYear}`}>
                           <td className="border-b border-border px-4 py-3 align-top">
                             <div
                               className="text-lg font-semibold text-slate-900"
-                              data-testid={`gbc-material-timeline-year-label-${row.fiscalYear}`}
+                              data-testid={`gbc-material-timeline-year-label-${row.reportingYear}`}
                             >
-                              {row.fiscalYear}
+                              {row.reportingYear}
                             </div>
-                            <div className="text-xs text-slate-400">财政年度</div>
+                            <div className="text-xs text-slate-400">
+                              含 {row.reportingYear} 预算 / {row.reportingYear - 1} 决算
+                            </div>
                           </td>
                           <td className="border-b border-border px-4 py-3 align-top">
                             <TimelineCellView
@@ -258,7 +259,7 @@ export function UnitTimelinePage({ unitId }: UnitTimelinePageProps) {
               <div className="mt-4">
                 <Card
                   title={UNRESOLVED_YEAR_LABEL}
-                  desc="识别不到财政年度的材料：它们不属于任何一个具体年度，因此单列"
+                  desc="识别不到自然年度的材料：年份或文种待确认的材料不属于任何一个具体自然年度，因此单列"
                   data-testid="gbc-material-timeline-unresolved"
                 >
                   <div className="space-y-2">

@@ -1176,3 +1176,78 @@ def test_not_due_confirmed_separates_confirmed_from_unknown_deadline(client, fak
     assert confirmed_row["not_due_confirmed"] == 1 and confirmed_row["due_at_unknown"] == 0
     assert unknown_row["not_due_confirmed"] == 0 and unknown_row["due_at_unknown"] == 1
     assert unknown_row["not_due"] == 1, "底层 not_due 计数保持不变"
+
+
+def test_material_ledger_endpoints_support_reporting_year_natural_grouping(client, fake_db, org_tree):
+    fake_db.slots.extend(
+        [
+            make_slot(
+                id="slot-b26",
+                slot_key="key-b26",
+                jurisdiction_org_id=org_tree["district"],
+                department_org_id=org_tree["dept"],
+                department_name=DEPT_NAME,
+                subject_org_id=org_tree["dept"],
+                subject_org_name=DEPT_NAME,
+                subject_kind="department",
+                material_scope="department_summary",
+                fiscal_year=2026,
+                report_kind="budget",
+                status="completed",
+                status_reason="review_completed",
+            ),
+            make_slot(
+                id="slot-f25",
+                slot_key="key-f25",
+                jurisdiction_org_id=org_tree["district"],
+                department_org_id=org_tree["dept"],
+                department_name=DEPT_NAME,
+                subject_org_id=org_tree["dept"],
+                subject_org_name=DEPT_NAME,
+                subject_kind="department",
+                material_scope="department_summary",
+                fiscal_year=2025,
+                report_kind="final",
+                status="uploaded",
+                status_reason="awaiting_analysis",
+            ),
+            make_slot(
+                id="slot-f24",
+                slot_key="key-f24",
+                jurisdiction_org_id=org_tree["district"],
+                department_org_id=org_tree["dept"],
+                department_name=DEPT_NAME,
+                subject_org_id=org_tree["dept"],
+                subject_org_name=DEPT_NAME,
+                subject_kind="department",
+                material_scope="department_summary",
+                fiscal_year=2024,
+                report_kind="final",
+                status="completed",
+                status_reason="review_completed",
+            ),
+        ]
+    )
+
+    coverage = client.get("/api/materials/coverage?reporting_year=2026")
+    assert coverage.status_code == 200
+    assert coverage.json()["data"]["summary"]["slot_total"] == 2
+
+    district_resp = client.get(
+        f"/api/materials/districts/{org_tree['district']}/departments?reporting_year=2026"
+    )
+    assert district_resp.status_code == 200
+    assert district_resp.json()["data"]["items"][0]["slot_total"] == 2
+
+    matrix_resp = client.get(
+        f"/api/materials/departments/{org_tree['dept']}/matrix?reporting_year=2026"
+    )
+    assert matrix_resp.status_code == 200
+    matrix_data = matrix_resp.json()["data"]
+    assert matrix_data["reporting_year"] == 2026
+    row = matrix_data["groups"]["department_summary"][0]
+    assert row["budget"]["slot"]["fiscal_year"] == 2026
+    assert row["final"]["slot"]["fiscal_year"] == 2025
+
+    missing_year = client.get(f"/api/materials/departments/{org_tree['dept']}/matrix")
+    assert missing_year.status_code == 422

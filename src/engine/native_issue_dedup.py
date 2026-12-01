@@ -435,6 +435,45 @@ def _source_spans(item):
     return ''.join(_compact(value) for value in result)
 
 
+def _dedupe_refs_by_identity(field, refs):
+    """展示引用按物理格去重，计算引用还须保留每条关系中的操作数身份。"""
+    result, seen = [], set()
+    for item in refs:
+        if not isinstance(item, dict):
+            continue
+        identity = None
+        if field == 'operand_refs':
+            uid = item.get('fact_uid')
+            if uid:
+                identity = ('uid', uid, item.get('role') or '')
+        elif field == 'table_refs':
+            page = item.get('physical_page') or item.get('page')
+            bbox = item.get('bbox')
+            role = item.get('role') or item.get('operand_role') or ''
+            if page and isinstance(bbox, (list, tuple)) and len(bbox) >= 4:
+                identity = ('box', int(page), role, tuple(round(float(x), 1) for x in bbox[:4]))
+            elif page and (item.get('span') or item.get('quote')):
+                identity = ('span', int(page), role, _compact(item.get('span') or item.get('quote')))
+        elif field == 'native_blank_sources':
+            page = item.get('physical_page') or item.get('page')
+            cell_id = item.get('source_cell_id')
+            if page and cell_id:
+                identity = ('blank_src', int(page), cell_id, item.get('indicator') or '')
+        elif field == 'native_blank_operands':
+            obs = item.get('observation') if isinstance(item.get('observation'), dict) else {}
+            page = obs.get('physical_page') or item.get('physical_page')
+            cell_id = obs.get('source_cell_id') or item.get('source_cell_id')
+            if page and cell_id:
+                identity = ('blank_op', int(page), cell_id, item.get('role') or '',
+                            item.get('relation_id') or '', item.get('operand_id') or '')
+        if identity is None:
+            identity = ('json', json.dumps(item, sort_keys=True, ensure_ascii=False, default=str))
+        if identity not in seen:
+            seen.add(identity)
+            result.append(deepcopy(item))
+    return result
+
+
 def _claim_position(item, token, doc):
     """相同声明必须定位到同一个原文出现位置，不能仅靠相同页码。"""
     pages = getattr(doc, 'page_texts', None) if doc is not None else None
@@ -450,12 +489,32 @@ def _claim_position(item, token, doc):
             chars.append(char)
     source = ''.join(chars)
     matches = [match for match in re.finditer(re.escape(token), source)]
-    if len(matches) != 1:
-        return None
-    match = matches[0]
-    raw_start = text.positions[positions[match.start()]]
-    raw_end = text.positions[positions[match.end() - 1]] + 1
-    return raw_start, raw_end
+    if len(matches) == 1:
+        match = matches[0]
+        raw_start = text.positions[positions[match.start()]]
+        raw_end = text.positions[positions[match.end() - 1]] + 1
+        return raw_start, raw_end
+    if len(matches) > 1:
+        # 同一增减句在多段出现时（如一、总表说明与四、财政拨款说明），用本条证据的更大唯一上下文 span 消歧。
+        ref_spans = [
+            ''.join(c for c in _compact(ref.get('span') or ref.get('quote')) if c not in '“”"「」')
+            for ref in (_location(item).get('table_refs') or [])
+            if isinstance(ref, dict) and (ref.get('span') or ref.get('quote'))
+        ]
+        candidates = list(ref_spans)
+        if len(ref_spans) >= 2:
+            candidates.append(''.join(ref_spans))
+        for span in candidates:
+            if not span or token not in span or source.count(span) != 1:
+                continue
+            span_start = source.index(span)
+            inner_idx = span.index(token)
+            tok_start = span_start + inner_idx
+            tok_end = tok_start + len(token)
+            raw_start = text.positions[positions[tok_start]]
+            raw_end = text.positions[positions[tok_end - 1]] + 1
+            return raw_start, raw_end
+    return None
 
 
 def _business(item, source, claim_start):
@@ -881,7 +940,7 @@ def _merged(group, doc=None, *, key=None):
     # 后果的完整定位仍留在 related_findings 中。算式类仍须合并全部操作数证明。
     proof_members = [primary] if key and key[0] == 'table_missing' else group
     for field in ('operand_refs', 'table_refs', 'native_blank_sources', 'native_blank_operands'):
-        refs = _unique([ref for item in proof_members for ref in _location(item).get(field) or []])
+        refs = _dedupe_refs_by_identity(field, [ref for item in proof_members for ref in _location(item).get(field) or []])
         if refs:
             location[field] = _repair_literal_refs(refs, doc) if field == 'table_refs' else refs
         elif field == 'operand_refs' and all(isinstance(_location(item).get(field),list) for item in proof_members):

@@ -746,13 +746,16 @@ def cluster_rounding(rule, issues):
                  for index, issue in enumerate(group)]
         cases = [case for case in cases if case]
         table_code = str(group[0].location.get('table_code') or '').strip() or None
-        title = group[0].location.get('table')
-        if not title:
-            from .fact_table_projection import TABLE_CODES
-            title = next((name for name, code in TABLE_CODES.items()
-                          if name.startswith(('收', '支', '财政', '一般公共', '政府', '国有'))
-                          and code == _table_key), None)
-        title = title or _table_key or '当前表格'
+        from .fact_table_projection import TABLE_CODES
+        code_to_name = {}
+        for name, code in TABLE_CODES.items():
+            if name.startswith(('收', '支', '财政', '一般公共', '政府', '国有')) and code not in code_to_name:
+                code_to_name[code] = name
+        raw_title = str(group[0].location.get('table') or '').strip()
+        title = (
+            raw_title if raw_title and raw_title not in TABLE_CODES.values()
+            else code_to_name.get(_table_key) or code_to_name.get(table_code or '') or raw_title or '当前表格'
+        )
         message = f'{title}共{len(group)}处合计相差{diff}万元，可能为显示取整误差。差异位置：'
         if cases:
             message += '\n' + '\n'.join(case['summary'] for case in cases)
@@ -784,11 +787,19 @@ def _rounding_case(issue, index, diff):
 
     parent = next((ref for ref in refs if ref.get('role') == 'parent'), refs[0])
     children = [ref for ref in refs if ref is not parent]
-    table = str(location.get('table') or location.get('table_code') or '')
+    raw_table = str(location.get('table') or location.get('table_code') or '').strip()
+    from .fact_table_projection import TABLE_CODES
+    table = next(
+        (name for name, tc in TABLE_CODES.items()
+         if tc == raw_table and name.startswith(('收', '支', '财政', '一般公共', '政府', '国有'))),
+        raw_table,
+    )
     row_label = (str(parent.get('subject_name') or '').strip()
                  or str(parent.get('subject_code') or '').strip()
                  or str(parent.get('row') or '').strip()
                  or '合计行')
+    if row_label == 'total':
+        row_label = '合计行'
     code = str(location.get('code') or parent.get('subject_code') or '').strip()
     if code and code != 'total' and code not in row_label:
         row_label = f'{code} {row_label}'
@@ -821,7 +832,8 @@ def _rounding_case(issue, index, diff):
     )
     if parent_amount is not None and children and all(value is not None for value in child_amounts):
         children_total = sum(child_amounts, Decimal('0'))
-        detail = (f'{row_label}合计{parent_amount:.2f}万元；明细{child_detail}，'
+        total_prefix = row_label if row_label.endswith('合计') else f'{row_label}合计'
+        detail = (f'{total_prefix}{parent_amount:.2f}万元；明细{child_detail}，'
                   f'明细合计{children_total:.2f}万元')
     else:
         detail = f'{row_label}与明细（{child_detail or "未识别到"}）勾稽'

@@ -152,6 +152,11 @@ def test_unresolved_total_le_15(replays):
     assert len(CORE_RULES) == 8
     total = sum(len(r["unresolved"]) for r in replays.values())
     planned_missing = 0
+    # 冻结原文的 76.23 缺百分号，整组留待核验。
+    share_gap = replays["yichuan"]["unresolved"]["CMM-020"]
+    assert share_gap["status"] == "insufficient_data"
+    assert share_gap["detail"] == "第28页占比列表待核：占比原文“占76.23”缺少可核验的百分比。"
+    planned_missing += 1
     for alias in ("golden", "yichuan", "wenlv", "shiquan"):
         item = replays[alias]["unresolved"]["V33-TREND-COMPLETION-RATE"]
         assert "预算分母" in item["detail"]

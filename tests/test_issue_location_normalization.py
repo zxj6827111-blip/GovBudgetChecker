@@ -128,3 +128,16 @@ def test_rule_runner_applies_rule_specific_title_and_suggestion() -> None:
     assert "第1页" in finding.suggestion
     assert finding.display is not None
     assert finding.display.summary == "说明5功能分类类款项名称与T5不一致"
+
+
+def test_infer_rule_title_preserves_quoted_colon_and_parens() -> None:
+    from src.utils.rule_text import infer_rule_title
+
+    unit_msg = "第8页《支出决算表》表头缺失金额单位标注，应补标“单位：万元”。"
+    assert infer_rule_title("V33-001", unit_msg) == "第8页《支出决算表》表头缺失金额单位标注，应补标“单位：万元”。"
+
+    parens_msg = "括号未闭合：左括号“（”后缺少对应的右括号“）”。"
+    assert infer_rule_title("CMM-002", parens_msg) == "括号未闭合"
+
+    sg_msg = "三公经费披露完整性：「因公出国（境）费」在三公经费支出决算情况说明中未细化披露。"
+    assert infer_rule_title("V33-SG-COMPLETION", sg_msg) == "三公经费披露完整性"

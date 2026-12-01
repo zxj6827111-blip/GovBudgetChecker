@@ -8,7 +8,9 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-from src.engine.diagnostic_fields import _section_page
+import pytest
+
+from src.engine.diagnostic_fields import _section_page, rule_level_entry
 
 
 def _doc(pages):
@@ -135,3 +137,35 @@ def test_r206_arabic_part_number_toc_entries_form_run():
             "本年收入合计1,039.92万元。主要原因：人员退休。\n")
     doc = _doc([toc, body])
     assert _section_page(doc, "说明文本中未提取到项目支出") == 2
+
+
+@pytest.mark.parametrize(
+    ("scope_label", "expected_table_code", "expected_page"),
+    [
+        ("政府性基金", "FIN_08_gov_fund", 3),
+        ("国有资本经营", "FIN_09_state_capital", 4),
+    ],
+)
+def test_fund_subject_unlocated_rule_level_entry_avoids_general_public_page(
+    scope_label: str,
+    expected_table_code: str,
+    expected_page: int,
+):
+    """即使未走 record_gap，基金/国资科目未定位文本也不能因“功能分类”误命中前面的一般公共预算表页。"""
+    doc = _doc([
+        "封面\n2025年度单位决算\n",
+        "一般公共预算财政拨款支出决算表\n单位：万元\n功能分类\n",
+        "政府性基金预算财政拨款收入支出决算表\n单位：万元\n",
+        "国有资本经营预算财政拨款收入支出决算表\n单位：万元\n",
+        "八、政府性基金预算财政拨款收入支出决算情况说明\n",
+        "九、国有资本经营预算财政拨款收入支出决算情况说明\n",
+    ])
+    text = f"{scope_label}：说明项「城乡社区支出（类）…（项）」未在表内定位到同名同级的功能分类项"
+    entry = rule_level_entry(text, rule_id="V33-TXT-FUND-DETAIL", doc=doc)
+    assert entry["reason_codes"] == ["subject_name_unlocated"]
+    assert len(entry["missing_operands"]) == 1
+    operand = entry["missing_operands"][0]
+    assert operand["source"] == "table"
+    assert operand["table_code"] == expected_table_code
+    assert operand["page"] == expected_page
+    assert operand["page"] != 2

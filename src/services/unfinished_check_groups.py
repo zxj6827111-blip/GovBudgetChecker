@@ -21,6 +21,9 @@ _QUOTED_PHRASE = re.compile(r"[“「《]([^”」》]{4,40})[”」》]")
 _GENERIC_QUOTES = {"本年支出", "本年收入", "基本支出", "项目支出", "合计", "总计"}
 _AMOUNT_CELL_COUNT = re.compile(r"(\d+)\s*个金额格")
 _PAGE_WRITTEN_TERM = re.compile(r"正文第\s*(\d+)\s*页写[“\"「]([^”\"」]{2,36})[”\"」]")
+_NEAR_SUBJECT_ROWS_RE = re.compile(r"表内近似科目：([^）)；;]+)")
+_CODE_NAME_ITEM_RE = re.compile(r"^(\d{3,9})\s*(.+)$")
+_NARRATIVE_ITEM_PAGE_RE = re.compile(r"说明项「([^」]+)」（第(\d+)页）")
 
 _TABLE_ALIAS_MAP: Dict[str, Tuple[str, ...]] = {
     "FIN_01_income_expenditure_total": ("收入支出决算总表", "收支总表"),
@@ -189,6 +192,172 @@ def _line_union_boxes(
     return merged
 
 
+def _is_cell_boundary(
+    boxes: Sequence[Tuple[float, float, float, float]],
+    left_idx: int,
+    right_idx: int,
+) -> bool:
+    lb, rb = boxes[left_idx], boxes[right_idx]
+    lmy = (lb[1] + lb[3]) * 0.5
+    rmy = (rb[1] + rb[3]) * 0.5
+    return abs(rmy - lmy) > 5.0 or rb[0] < lb[0] - 5.0 or (rb[0] - lb[2]) > 5.0
+
+
+def _union_span_box(
+    boxes: Sequence[Tuple[float, float, float, float]],
+    start: int,
+    end: int,
+) -> Optional[List[float]]:
+    """把指定字符区间合并为一个紧贴文字的矩形框。"""
+    valid = [
+        b for b in boxes[max(0, start):min(len(boxes), end)]
+        if b[2] > b[0] and b[3] > b[1]
+    ]
+    if not valid:
+        return None
+    x0 = max(0.0, min(b[0] for b in valid) - 2.0)
+    y0 = max(0.0, min(b[1] for b in valid) - 1.5)
+    x1 = max(b[2] for b in valid) + 2.0
+    y1 = max(b[3] for b in valid) + 1.5
+    if x1 <= x0 or y1 <= y0:
+        return None
+    return [round(x0, 2), round(y0, 2), round(x1, 2), round(y1, 2)]
+
+
+def _find_isolated_code_span(
+    compact: str,
+    boxes: Sequence[Tuple[float, float, float, float]],
+    code: str,
+) -> Optional[Tuple[int, int]]:
+    """按单元格边界查找纯科目编码，排除金额与更长编码的子串误命中。"""
+    pos = 0
+    while True:
+        start = compact.find(code, pos)
+        if start < 0:
+            return None
+        end = start + len(code)
+        pos = start + 1
+        left_ok = start == 0 or not compact[start - 1].isdigit() or _is_cell_boundary(boxes, start - 1, start)
+        right_ok = end == len(compact) or not compact[end].isdigit() or _is_cell_boundary(boxes, end - 1, end)
+        if not (left_ok and right_ok):
+            continue
+        if end < len(compact) and compact[end] == ".":
+            continue
+        return start, end
+
+
+def _resolve_near_subject_row_bboxes(
+    compact: str,
+    boxes: Sequence[Tuple[float, float, float, float]],
+    details: Sequence[str],
+) -> List[List[float]]:
+    """把「表内近似科目：code1 name1、code2 name2」精准框出到每条科目行。"""
+    if not compact or len(compact) != len(boxes):
+        return []
+    pairs: List[Tuple[str, str]] = []
+    seen_codes: set[str] = set()
+    for text in details:
+        for match in _NEAR_SUBJECT_ROWS_RE.finditer(str(text or "")):
+            for raw_item in match.group(1).split("、"):
+                item = raw_item.strip()
+                if not item:
+                    continue
+                parsed = _CODE_NAME_ITEM_RE.match(item)
+                if not parsed:
+                    continue
+                code, name = parsed.group(1), parsed.group(2).strip()
+                if code in seen_codes:
+                    continue
+                seen_codes.add(code)
+                pairs.append((code, name))
+    if not pairs:
+        return []
+
+    resolved: List[List[float]] = []
+    seen_boxes: set[Tuple[float, ...]] = set()
+    for code, name in pairs:
+        span: Optional[Tuple[int, int]] = None
+        needle = _compact_nfkc(code + name)
+        if needle:
+            idx = compact.find(needle)
+            if idx >= 0:
+                span = (idx, idx + len(needle))
+        if span is None:
+            span = _find_isolated_code_span(compact, boxes, code)
+        if span is None:
+            continue
+        box = _union_span_box(boxes, span[0], span[1])
+        if box is None:
+            continue
+        key = tuple(box)
+        if key not in seen_boxes:
+            seen_boxes.add(key)
+            resolved.append(box)
+            if len(resolved) >= 4:
+                break
+    return resolved
+
+
+def _resolve_related_locations(
+    pdf_path: Optional[str | Path],
+    group: Mapping[str, Any],
+    details: Sequence[str],
+    page_texts: Sequence[str],
+) -> List[Dict[str, Any]]:
+    """提取同条核对关联的其他原文页（如第28页说明原文）及其高亮坐标。"""
+    primary_page = group.get("page")
+    max_page = len(page_texts) if page_texts else None
+    stat_mtime_ns: Optional[int] = None
+    path_str = ""
+    if pdf_path:
+        path = Path(pdf_path)
+        try:
+            stat_mtime_ns = path.stat().st_mtime_ns
+            path_str = str(path)
+        except OSError:
+            stat_mtime_ns = None
+
+    locations: List[Dict[str, Any]] = []
+    seen: set[Tuple[int, str]] = set()
+    for text in details:
+        for match in _NARRATIVE_ITEM_PAGE_RE.finditer(str(text or "")):
+            phrase = match.group(1).strip()
+            target_page = int(match.group(2))
+            if target_page < 1 or target_page == primary_page:
+                continue
+            if max_page is not None and target_page > max_page:
+                continue
+            key = (target_page, "说明原文")
+            if key in seen:
+                continue
+            seen.add(key)
+
+            evidence: List[Dict[str, Any]] = []
+            if stat_mtime_ns is not None and path_str:
+                compact, boxes = _page_char_index(path_str, stat_mtime_ns, target_page)
+                if compact and len(compact) == len(boxes):
+                    needle = _compact_nfkc(phrase)
+                    idx = compact.find(needle) if len(needle) >= 3 else -1
+                    if idx >= 0:
+                        end = idx + len(needle)
+                        # 向右把紧随科目名称后的金额句号一并框入（如“50,000.00万元。”）
+                        limit = min(len(compact), end + 28)
+                        for pos in range(end, limit):
+                            end = pos + 1
+                            if compact[pos] == "。":
+                                break
+                        evidence = [
+                            {"page": target_page, "bbox": box}
+                            for box in _line_union_boxes(boxes, idx, end)
+                        ]
+            locations.append({
+                "page": target_page,
+                "label": "说明原文",
+                "evidence": evidence,
+            })
+    return locations
+
+
 def _find_span_in_compact(
     compact: str,
     boxes: Sequence[Tuple[float, float, float, float]],
@@ -217,12 +386,6 @@ def _find_span_in_compact(
     if subject:
         subj_c = _compact_nfkc(subject)
         if subj_c.isdigit():
-            def _is_cell_boundary(left_idx: int, right_idx: int) -> bool:
-                lb, rb = boxes[left_idx], boxes[right_idx]
-                lmy = (lb[1] + lb[3]) * 0.5
-                rmy = (rb[1] + rb[3]) * 0.5
-                return abs(rmy - lmy) > 5.0 or rb[0] < lb[0] - 5.0 or (rb[0] - lb[2]) > 5.0
-
             fallback_hit: Optional[Tuple[int, int]] = None
             pos = 0
             while True:
@@ -231,8 +394,8 @@ def _find_span_in_compact(
                     break
                 end = start + len(subj_c)
                 pos = start + 1
-                left_ok = start == 0 or not compact[start - 1].isdigit() or _is_cell_boundary(start - 1, start)
-                right_ok = end == len(compact) or not compact[end].isdigit() or _is_cell_boundary(end - 1, end)
+                left_ok = start == 0 or not compact[start - 1].isdigit() or _is_cell_boundary(boxes, start - 1, start)
+                right_ok = end == len(compact) or not compact[end].isdigit() or _is_cell_boundary(boxes, end - 1, end)
                 if not (left_ok and right_ok):
                     continue
                 if end < len(compact) and compact[end] == ".":
@@ -342,6 +505,9 @@ def _resolve_group_pdf_bboxes(
     except OSError:
         return []
     compact, boxes = _page_char_index(str(path), stat.st_mtime_ns, page)
+    near_boxes = _resolve_near_subject_row_bboxes(compact, boxes, details)
+    if near_boxes:
+        return near_boxes
     span = _find_span_in_compact(compact, boxes, group, details)
     if span is None:
         return []
@@ -696,8 +862,12 @@ def _compose_guidance(
 
     first_clean = _humanize_detail(details[0], table_names) if details else ""
     plain = first_clean or "系统在该位置取数不足，未能自动完成相关检查。"
+    related_locations = group.get("related_locations") or []
     if page == 1 and any(cid in _PAGE_ONE_OBLIGATIONS for cid in (group.get("check_ids") or ())):
         hint = covered_hint if covered_by_issue else "请对照左侧第 1 页封面与归档单位名称、报告文种（部门/单位、预算/决算）核对一致后表态。"
+    elif related_locations and not covered_by_issue:
+        other_pages = "、".join(f"第 {loc['page']} 页" for loc in related_locations if loc.get("page"))
+        hint = f"请分别点击下方定位按钮，对照左侧{page_note}表内科目与{other_pages}说明原文核对一致后表态。"
     else:
         hint = covered_hint if covered_by_issue else f"请对照左侧{page_note}原文核对对应数据及勾稽关系后表态。"
     return plain, hint
@@ -1144,6 +1314,9 @@ def build_unfinished_check_groups(
             if len(page_tables) == 1 and page_tables[0].get("bbox"):
                 group["evidence"] = [{"page": group["page"], "bbox": page_tables[0]["bbox"]}]
                 group["location_level"] = "table"
+        related_locations = _resolve_related_locations(pdf_path, group, check_details, page_texts)
+        if related_locations:
+            group["related_locations"] = related_locations
 
         blocking_ids = [cid for cid in group["check_ids"] if cid in blocking_set]
         covered_ids = [cid for cid in group["check_ids"] if cid in covered_set]

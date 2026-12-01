@@ -133,6 +133,23 @@ async def _warm_job_list_caches() -> None:
         await asyncio.to_thread(collect_metrics_cached, runtime.UPLOAD_ROOT)
     except Exception:
         logger.exception("Metrics cache warm-up failed")
+    # 复核清单摘要缓存：后台预热一次已完成材料的问题数/补核数，避免首屏回源大结果列。
+    if os.getenv("DATABASE_URL", "").strip():
+        conn = None
+        try:
+            from src.services.review_worklist_service import warm_review_worklist_cache
+
+            conn = await DatabaseConnection.acquire()
+            warmed_slots = await warm_review_worklist_cache(conn)
+            logger.info("Review worklist cache warmed for %d slots", int(warmed_slots))
+        except Exception:
+            logger.warning("Review worklist cache warm-up skipped", exc_info=True)
+        finally:
+            if conn is not None:
+                try:
+                    await DatabaseConnection.release(conn)
+                except Exception:
+                    logger.warning("Failed to release warm-up DB connection", exc_info=True)
 
 
 def _start_job_list_warmup() -> None:

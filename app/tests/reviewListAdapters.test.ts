@@ -51,3 +51,110 @@ const lifecycle: ReviewLifecycleDataRecord = {
 assert.equal(resolveReviewBadge(lifecycle)?.label, "已完成复核", "旧失效记录不能覆盖当前已完成状态");
 assert.equal(hasCompletedReviewForCurrentBasis({ ...lifecycle, current_document_version_id: 3, current_analysis: { ...lifecycle.current_analysis, document_version_id: 3 } }), false, "同一分析令牌也不能跨文件版本继承完成状态");
 console.log("reviewListAdapters.test.ts passed");
+
+// Extended Plan A assertions: severity/updated sort & sessionStorage sequence persistence
+{
+  const {
+    buildSequenceStartingAt,
+    filterReviewList,
+    reviewListFilters,
+    reviewListPath,
+    saveReviewSequence,
+    loadReviewSequence,
+  } = require("../app/components/review-workbench/reviewListAdapters");
+
+  const parsedSeverity = reviewListFilters(new URLSearchParams("status=todo&sort=severity&page=2"));
+  assert.equal(parsedSeverity.sort, "severity");
+  assert.equal(reviewListPath(parsedSeverity), "/review?sort=severity&page=2");
+
+  const parsedUpdated = reviewListFilters(new URLSearchParams("sort=updated"));
+  assert.equal(parsedUpdated.sort, "updated");
+  assert.equal(reviewListPath(parsedUpdated), "/review?sort=updated");
+
+  const baseItem = {
+    document_version_id: 1,
+    filename: "doc.pdf",
+    organization_id: "org-1",
+    organization_name: "单位",
+    department_name: "部门",
+    fiscal_year: 2026,
+    report_kind: "budget",
+    review_status: "pending" as const,
+    pending_findings: 2,
+    pending_checks: 0,
+    reviewer: null,
+    reviewed_at: null,
+  };
+  const newerLow = {
+    ...baseItem,
+    item_id: "low",
+    slot_id: "s-low",
+    job_id: "j-low",
+    pending_by_severity: { low: 2 },
+    updated_at: "2026-11-20T00:00:00Z",
+  };
+  const olderHigh = {
+    ...baseItem,
+    item_id: "high",
+    slot_id: "s-high",
+    job_id: "j-high",
+    pending_by_severity: { high: 1 },
+    updated_at: "2026-11-10T00:00:00Z",
+  };
+
+  assert.deepEqual(
+    filterReviewList([newerLow, olderHigh], { ...parsedSeverity, sort: "severity" }).map((i: { job_id: string | null }) => i.job_id),
+    ["j-high", "j-low"],
+  );
+  assert.deepEqual(
+    filterReviewList([newerLow, olderHigh], { ...parsedUpdated, sort: "updated" }).map((i: { job_id: string | null }) => i.job_id),
+    ["j-low", "j-high"],
+  );
+
+  assert.deepEqual(buildSequenceStartingAt(["j1", "j2", "j3"], "j2"), ["j2", "j1", "j3"]);
+  assert.deepEqual(buildSequenceStartingAt(["j1", "j2", "j3"], "j9"), ["j9"]);
+  assert.deepEqual(buildSequenceStartingAt(["j1", "j2"], "j1", true), ["j1"]);
+
+  // SSR (no window) graceful fallback
+  saveReviewSequence(["j1", "j2"], "/review");
+  assert.equal(loadReviewSequence(), null);
+
+  // Mock window.sessionStorage roundtrip
+  const store = new Map<string, string>();
+  const globalAny = globalThis as unknown as { window?: unknown };
+  const prevWindow = globalAny.window;
+  globalAny.window = {
+    sessionStorage: {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, val: string) => { store.set(key, val); },
+    },
+  };
+  try {
+    saveReviewSequence(["j1", "j2", "j1"], "/review?sort=severity");
+    assert.deepEqual(loadReviewSequence(), {
+      jobIds: ["j1", "j2"],
+      returnTo: "/review?sort=severity",
+    });
+  } finally {
+    if (prevWindow === undefined) delete globalAny.window;
+    else globalAny.window = prevWindow;
+  }
+  console.log("reviewListAdapters.test.ts (Plan A extended) passed");
+}
+
+// Natural reporting year grouping: 2026 includes 2026 budget + 2025 final
+{
+  const mixedItems: ReviewListItem[] = [
+    { ...item("b26", 2026), report_kind: "budget" },
+    { ...item("f25", 2025), report_kind: "final" },
+    { ...item("f24", 2024), report_kind: "final" },
+  ];
+  assert.deepEqual(
+    filterReviewList(mixedItems, reviewListFilters(new URLSearchParams("year=2026"))).map((entry) => entry.job_id),
+    ["b26", "f25"],
+  );
+  assert.deepEqual(
+    filterReviewList(mixedItems, reviewListFilters(new URLSearchParams("year=2025"))).map((entry) => entry.job_id),
+    ["f24"],
+  );
+}
