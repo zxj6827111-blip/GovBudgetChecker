@@ -169,3 +169,39 @@ def test_ambiguous_source_reference_uses_legacy(detail_versions):
     current["review_report"]["issues"] = []
     current["result"]["ai_findings"] = [{**current["result"]["rule_findings"][0], "source": "ai"}]
     assert review_detail.review_summary(current, {})["review_view"] == "legacy"
+
+
+
+@pytest.mark.parametrize("revision", [10, "old.invalid", "x" * 129])
+def test_unusable_revision_reference_uses_legacy(client, detail_versions, revision):
+    current, _ = detail_versions
+    current["analysis_revision"] = revision
+    response = client.get("/api/jobs/task?view=summary", headers={"X-Session-Token": "admin"})
+    assert response.status_code == 200
+    assert response.json()["review_view"] == "legacy"
+
+
+def test_short_evidence_keeps_its_own_value_and_excerpt(detail_versions):
+    current, _ = detail_versions
+    issue = current["result"]["rule_findings"][0]
+    issue["location"] = {"table_refs": [
+        {"page": 24, "current_value": "111.00", "text_snippet": "第一页"},
+        {"page": 25, "value": "222.00", "text": "第二页"},
+    ]}
+    light = review_detail.review_summary(current, {})
+    refs = light["result"]["rule_findings"][0]["location"]["table_refs"]
+    assert [(r["page"], r.get("current_value") or r.get("value")) for r in refs] == [(24, "111.00"), (25, "222.00")]
+    assert refs[0]["text_snippet"] == "第一页"
+    assert refs[1]["text"] == "第二页"
+
+
+
+def test_legacy_grouped_issues_are_resolved_for_evidence(detail_versions):
+    current, _ = detail_versions
+    issue = current["review_report"]["issues"][0]
+    current["review_report"] = {}
+    current["result"] = {"issues": {"error": [issue]}}
+    assert review_detail.issue_evidence(current, "same-id")["item"] == issue
+    assert review_detail.review_summary(current, {})["review_view"] == "summary"
+    issue.pop("id")
+    assert review_detail.review_summary(current, {})["review_view"] == "legacy"

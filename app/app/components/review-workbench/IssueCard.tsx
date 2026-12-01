@@ -284,7 +284,9 @@ export function IssueCard({
         || (!problem.expenditureContext && groups.length === 0 && !structuredBreakdown)
       ),
   );
-  const evidenceRefs = onLoadEvidence ? (problem.evidenceRefs ?? []) : selectCardEvidenceRefs(problem);
+  const evidenceRefs = onLoadEvidence
+    ? (problem.manualReviewType === "merge_conflict" ? [] : problem.evidenceRefs ?? [])
+    : selectCardEvidenceRefs(problem);
   const hasCalculationDetails = Boolean(problem.expenditureContext) || groups.length > 0 || Boolean(structuredBreakdown);
   const visibleEvidenceRefs = !showAllEvidenceRefs && evidenceRefs.length > 6 ? evidenceRefs.slice(0, 4) : evidenceRefs;
   const summary = detailSummary(problem.title, problem.description, isBudgetProblem(problem));
@@ -573,7 +575,8 @@ export function IssueCard({
           {evidenceRefs.length > 0 ? (
             <div className="space-y-1.5">
               {visibleEvidenceRefs.map((ref, index) => {
-                const display = buildEvidenceRefDisplay(ref, evidenceRefs.length, quote, verified);
+                // 摘要只包含部分引用，不能把整条问题的引文贴到某一个定位上。
+                const display = buildEvidenceRefDisplay(ref, evidenceRefs.length, onLoadEvidence ? "" : quote, verified);
                 const location = /^第 \d+ 页$/.test(ref.locationText) ? "" : ref.locationText.replace(/^第 \d+ 页 · /, "");
                 const locText = [`第 ${ref.page} 页`, location].filter(Boolean).join(" · ");
                 const letter = formatEvidenceBadgeLabel(index, evidenceRefs.length);

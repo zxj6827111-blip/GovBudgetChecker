@@ -498,7 +498,7 @@ async def get_job_detail(
     else:
         _, _, user, _ = await run_in_threadpool(require_job_access, request, job_id, include_detail=False)
     authorized = time.perf_counter()
-    if view in {"evidence", "diagnostics"} and not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", expected_revision or ""):
+    if view in {"evidence", "diagnostics"} and not review_detail.valid_revision_reference(expected_revision):
         raise HTTPException(422, "a valid expected analysis revision is required")
     if view == "evidence" and (not issue_id or len(issue_id) > 512):
         raise HTTPException(422, "a valid issue reference is required")

@@ -51,6 +51,7 @@ def _sync_job_review_report(normalized_job_id: str) -> None:
             "human_decisions": status_payload["human_decisions"],
             "review_report": status_payload["review_report"],
         },
+        expected_analysis_revision=str(status_payload.get("analysis_revision") or ""),
     )
 
 
@@ -94,6 +95,9 @@ async def mutate_workflow(request: Request, background_tasks: BackgroundTasks):
     action = str(body.get("action") or "").strip()
     actor = str(user.get("username") or "")
     if action == "update_issue":
+        expected_revision = body.get("expected_analysis_revision")
+        if expected_revision is not None and (not isinstance(expected_revision, str) or not expected_revision.strip()):
+            raise HTTPException(status_code=400, detail="expected_analysis_revision must be a non-empty string")
         _state = await issue_workflow_store.update_issue(
             user,
             job_id=str(body.get("job_id") or ""),
@@ -101,6 +105,7 @@ async def mutate_workflow(request: Request, background_tasks: BackgroundTasks):
             status=str(body.get("status") or ""),
             note=body.get("note") if isinstance(body.get("note"), str) else None,
             reason_code=body.get("reason_code") if isinstance(body.get("reason_code"), str) else None,
+            expected_analysis_revision=expected_revision,
         )
         normalized_job_id = str(body.get("job_id") or "").strip()
         _schedule_sync_job_review_report(background_tasks, normalized_job_id)

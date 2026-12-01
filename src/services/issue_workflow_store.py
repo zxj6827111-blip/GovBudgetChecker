@@ -1878,6 +1878,18 @@ def _invalidate_job_summary_cache_workflow_only(job_id: str) -> None:
         runtime.invalidate_job_summary_cache(job_id)
 
 
+def _require_same_analysis(payload: Mapping[str, Any], expected_revision: Optional[str]) -> None:
+    # 相同问题 ID 可以出现在两次分析中，必须比较用户看到的版本。
+    if expected_revision is not None and str(payload.get("analysis_revision") or "") != expected_revision:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "analysis_basis_changed",
+                "message": "分析结果已更新，请重新加载本份材料后处理问题。",
+            },
+        )
+
+
 def _update_issue_local(
     user: Dict[str, Any],
     *,
@@ -1886,11 +1898,13 @@ def _update_issue_local(
     normalized_status: str,
     note: Optional[str],
     reason_code: Optional[str],
+    expected_analysis_revision: Optional[str] = None,
 ) -> Dict[str, Any]:
     with _state_lock():
         state = _read_state()
         _require_issue_mutable(state, normalized_job_id)
         payload, issue, resolved_from = _job_issue_and_alias(user, normalized_job_id, normalized_issue_id)
+        _require_same_analysis(payload, expected_analysis_revision)
         _migrate_legacy_ignored_locked(state, normalized_job_id)
         record = _decision_record(payload, issue, status=normalized_status,
                                   actor=str(user.get("username") or user.get("user_id") or user.get("id") or "").strip() or None,
@@ -1911,6 +1925,7 @@ async def update_issue(
     status: str,
     note: Optional[str],
     reason_code: Optional[str] = None,
+    expected_analysis_revision: Optional[str] = None,
 ) -> Dict[str, Any]:
     normalized_job_id = str(job_id or "").strip()
     normalized_issue_id = str(issue_id or "").strip()
@@ -1928,6 +1943,7 @@ async def update_issue(
         normalized_status=normalized_status,
         note=note,
         reason_code=reason_code,
+        expected_analysis_revision=expected_analysis_revision,
     )
     await persist_workflow_state(next_state)
     return next_state
@@ -1970,6 +1986,7 @@ def _cross_job_batch_update_local(
             expected_rev = entry.get("expected_decision_revision")
             payload, issue, resolved_from = _job_issue_and_alias(user, job_id, issue_id)
             _require_issue_mutable(state, job_id)
+            _require_same_analysis(payload, entry.get("expected_analysis_revision"))
             if not str(payload.get("analysis_revision") or "").strip():
                 raise HTTPException(
                     status_code=409,
@@ -2148,6 +2165,11 @@ async def cross_job_batch_update(
         job_id = str(raw.get("job_id") or "").strip()
         issue_id = str(raw.get("issue_id") or "").strip()
         fingerprint = str(raw.get("fingerprint") or raw.get("expected_fingerprint") or "").strip()
+        expected_analysis_revision = raw.get("expected_analysis_revision")
+        if expected_analysis_revision is not None and (
+            not isinstance(expected_analysis_revision, str) or not expected_analysis_revision.strip()
+        ):
+            raise HTTPException(status_code=400, detail="expected_analysis_revision must be a non-empty string")
         raw_expected_rev = raw.get("expected_decision_revision")
         if raw_expected_rev is None and "decision_revision" in raw:
             raw_expected_rev = raw.get("decision_revision")
@@ -2171,6 +2193,7 @@ async def cross_job_batch_update(
                 "issue_id": issue_id,
                 "fingerprint": fingerprint,
                 "expected_decision_revision": expected_decision_revision,
+                "expected_analysis_revision": expected_analysis_revision,
             }
         )
 

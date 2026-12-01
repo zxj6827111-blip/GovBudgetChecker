@@ -721,11 +721,15 @@ def job_state_lock(job_dir: Path):
 _JOB_STATE_THREAD_LOCKS: Dict[str, Any] = {}
 
 
-def merge_job_status(job_dir: Path, patch: Dict[str, Any]) -> Dict[str, Any]:
-    """Merge patch into job status and persist it (under the job state lock)."""
+def merge_job_status(
+    job_dir: Path, patch: Dict[str, Any], *, expected_analysis_revision: Optional[str] = None,
+) -> Dict[str, Any]:
+    """在任务锁内合并状态；带版本条件的后台补写只更新原分析。"""
     status_file = job_dir / "status.json"
     with job_state_lock(Path(job_dir)):
         current = read_json_file(status_file, default={})
+        if expected_analysis_revision is not None and str(current.get("analysis_revision") or "") != expected_analysis_revision:
+            return current
         current.update(patch)
         write_json_file(status_file, current)
     with _WORKFLOW_PAYLOAD_CACHE_LOCK:

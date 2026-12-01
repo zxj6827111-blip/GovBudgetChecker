@@ -456,6 +456,33 @@ export function ReviewWorkbenchPage({
     [jobId, scheduleInvalidateReviewWorklist],
   );
 
+  /**
+   * 装载问题工作流状态（`/api/workflow` 是问题人工处理状态的**唯一**路径）。
+   *
+   * 只保留当前任务的记录：同一个 store 里混着全部任务的问题决定，
+   * 不过滤会让另一份材料的"已确认"显示在本页上。
+   */
+  const loadWorkflow = useCallback(async () => {
+    if (analysisRevision) return;
+    const seq = ++workflowLoadSeqRef.current;
+    setWorkflowReady(false);
+    try {
+      const payload = await readReviewJson<WorkflowStateResponse>(`/api/workflow?job_id=${encodeURIComponent(jobId)}`);
+      if (seq !== workflowLoadSeqRef.current) return;
+      if (!payload.issues || Array.isArray(payload.issues) || typeof payload.issues !== "object") {
+        throw new Error("工作流响应缺少问题状态。");
+      }
+      const next = workflowViewForJob(payload, jobId);
+      setWorkflowIssues(next.issues);
+      setWorkflowNotes(next.notes);
+      setPriorDecisions(next.priorDecisions);
+      setWorkflowError(null);
+      setWorkflowReady(true);
+    } catch (error) {
+      if (seq === workflowLoadSeqRef.current) setWorkflowError(describeReviewReadError(error));
+    }
+  }, [analysisRevision, jobId]);
+
   const loadJobDetail = useCallback(
     async (options: { silent?: boolean } = {}) => {
       if (!jobId) {
@@ -496,12 +523,23 @@ export function ReviewWorkbenchPage({
         const nextProblems = toUiProblems({ ...jobDetail, structured_ingest: boundStructured }, {
           includeEvidencePreview: jobDetail.review_view !== "summary",
         }).map(problem => ({ ...problem, jobId: loadedJobId }));
-        if (detailRef.current?.analysis_revision !== jobDetail.analysis_revision) {
+        const previous = detailRef.current;
+        if (previous?.analysis_revision !== jobDetail.analysis_revision) {
           evidenceReadRef.current?.abort();
           setEvidenceByIssue({});
           setEvidenceRequest(null);
           setSelectedEvidenceRefKey(null);
           setDiagnosticFocus(null);
+          if (previous && !analysisRevision) {
+            initialSelectDoneRef.current = null;
+            setSelectedProblemId(null);
+            setNoteDialogProblem(null);
+            setCompleteModalOpen(false);
+            setLastIssueDecision(null);
+            setUndoToastOpen(false);
+            pendingAutoCompletePromptRef.current = false;
+            void loadWorkflow();
+          }
         }
         detailRef.current = jobDetail;
         setDetail(jobDetail);
@@ -516,7 +554,7 @@ export function ReviewWorkbenchPage({
         if (seq === loadSeqRef.current && !controller.signal.aborted) setLoading(false);
       }
     },
-    [analysisRevision, jobId, loadReviewContext, preferSummary],
+    [analysisRevision, jobId, loadReviewContext, loadWorkflow, preferSummary],
   );
 
   const loadProblemEvidence = useCallback(async (problem: Problem) => {
@@ -543,31 +581,6 @@ export function ReviewWorkbenchPage({
       if (!controller.signal.aborted) {
         setEvidenceRequest({ id: problem.id, error: describeReviewReadError(error) });
       }
-    }
-  }, [analysisRevision, jobId]);
-
-  /**
-   * 装载问题工作流状态（`/api/workflow` 是问题人工处理状态的**唯一**路径）。
-   *
-   * 只保留当前任务的记录：同一个 store 里混着全部任务的问题决定，
-   * 不过滤会让另一份材料的"已确认"显示在本页上。
-   */
-  const loadWorkflow = useCallback(async () => {
-    if (analysisRevision) return;
-    const seq = ++workflowLoadSeqRef.current;
-    setWorkflowReady(false);
-    try {
-      const payload = await readReviewJson<WorkflowStateResponse>(`/api/workflow?job_id=${encodeURIComponent(jobId)}`);
-      if (seq !== workflowLoadSeqRef.current) return;
-      if (!payload.issues) throw new Error("工作流响应缺少问题状态。");
-      const next = workflowViewForJob(payload, jobId);
-      setWorkflowIssues(next.issues);
-      setWorkflowNotes(next.notes);
-      setPriorDecisions(next.priorDecisions);
-      setWorkflowError(null);
-      setWorkflowReady(true);
-    } catch (error) {
-      if (seq === workflowLoadSeqRef.current) setWorkflowError(describeReviewReadError(error));
     }
   }, [analysisRevision, jobId]);
 
@@ -1013,6 +1026,7 @@ export function ReviewWorkbenchPage({
   const mutateWorkflow = useCallback(
     async (problem: Problem, status: string, note?: string, reasonCode?: string): Promise<boolean> => {
       if (!workflowReady || workflowMutationRef.current || reviewBusy || isReanalyzing || reviewContext.kind !== "available" || reviewContext.review.current_analysis.job_uuid !== jobId || !canDecideObligations(reviewContext.review)) return false;
+      const displayedRevision = detailRef.current?.analysis_revision;
       workflowMutationRef.current = true;
       setSubmittingIssueId(problem.id);
       setReviewNotice(null);
@@ -1026,6 +1040,8 @@ export function ReviewWorkbenchPage({
             job_id: jobId,
             issue_id: problem.id,
             status,
+            ...(typeof displayedRevision === "string" && displayedRevision.trim()
+              ? { expected_analysis_revision: displayedRevision } : {}),
             note: typeof note === "string" ? note : workflowNotes[problem.id] ?? null,
             ...(reasonCode ? { reason_code: reasonCode } : {}),
           }),
@@ -1132,21 +1148,28 @@ export function ReviewWorkbenchPage({
       detail: string;
       selectedSimilar: SimilarFindingItem[];
     }): Promise<boolean> => {
-      if (workflowMutationRef.current || analysisRevision || reviewBusy || isReanalyzing || reviewContext.kind !== "available" || !canDecideObligations(reviewContext.review)) {
+      if (!workflowReady || workflowMutationRef.current || analysisRevision || reviewBusy || isReanalyzing
+          || reviewContext.kind !== "available" || reviewContext.review.current_analysis.job_uuid !== jobId
+          || !canDecideObligations(reviewContext.review)) {
         return false;
       }
       const userNote = stripIgnoreReason(workflowNotes[currentProblem.id] ?? "");
       const note = composeDecisionNote({ code: reasonCode, label, detail: reasonDetail }, userNote);
       const currentRev = workflowIssues[currentProblem.id]?.decision_revision;
+      const displayedRevision = detailRef.current?.analysis_revision;
+      const revisionGuard = typeof displayedRevision === "string" && displayedRevision.trim()
+        ? { expected_analysis_revision: displayedRevision } : {};
       const batchItems = [
         {
           job_id: jobId,
           issue_id: currentProblem.id,
+          ...revisionGuard,
           ...(typeof currentRev === "number" ? { expected_decision_revision: currentRev } : {}),
         },
         ...selectedSimilar.map((item) => ({
           job_id: item.job_id,
           issue_id: item.issue_id,
+          ...(item.job_id === jobId ? revisionGuard : {}),
           ...(item.fingerprint ? { fingerprint: item.fingerprint } : {}),
           ...(typeof item.decision_revision === "number"
             ? { expected_decision_revision: item.decision_revision }
@@ -1225,7 +1248,8 @@ export function ReviewWorkbenchPage({
         setSubmittingIssueId((prev) => (prev === currentProblem.id ? null : prev));
       }
     },
-    [analysisRevision, isReanalyzing, jobId, loadReviewContext, loadWorkflow, reviewBusy, reviewContext, workflowIssues, workflowNotes],
+    [analysisRevision, isReanalyzing, jobId, loadReviewContext, loadWorkflow, reviewBusy, reviewContext,
+      scheduleInvalidateReviewWorklist, workflowIssues, workflowNotes, workflowReady],
   );
 
   const handleUndoIssueDecision = useCallback(async (): Promise<boolean> => {
@@ -1369,10 +1393,8 @@ export function ReviewWorkbenchPage({
    */
   const handleCompleteReview = useCallback(
     async (options?: { willNavigateNext?: boolean }): Promise<boolean> => {
-      if (analysisRevision) return false;
-      if (reviewContext.kind !== "available") {
-        return false;
-      }
+      if (analysisRevision || !workflowReady || reviewBusy || reviewContext.kind !== "available"
+          || reviewContext.review.current_analysis.job_uuid !== jobId) return false;
       const result = await submitReviewAction(reviewContext.review.slot_id, "complete", {
         deferWorklistInvalidation: options?.willNavigateNext,
       });
@@ -1387,7 +1409,7 @@ export function ReviewWorkbenchPage({
       }
       return false;
     },
-    [analysisRevision, loadReviewContext, loadWorkflow, reviewContext, submitReviewAction],
+    [analysisRevision, jobId, loadReviewContext, loadWorkflow, reviewBusy, reviewContext, submitReviewAction, workflowReady],
   );
 
   const handleStartReview = useCallback(async () => {
@@ -1395,12 +1417,14 @@ export function ReviewWorkbenchPage({
     if (reviewContext.kind !== "available" || reviewContext.review.current_analysis.job_uuid !== jobId) return;
     const result = await submitReviewAction(reviewContext.review.slot_id, "start");
     if (result.ok) await Promise.all([loadReviewContext(), loadWorkflow()]);
-  }, [jobId, loadReviewContext, loadWorkflow, reviewContext, submitReviewAction]);
+  }, [analysisRevision, jobId, loadReviewContext, loadWorkflow, reviewContext, submitReviewAction]);
 
   // 查看检查缺口是只读入口，进入问题工作台时才自动开启复核会话。
   useEffect(() => {
     if (
       analysisRevision || activeTab === "checks" || reviewBusy ||
+      loading || !detail || detail.job_id !== jobId ||
+      !isUiTaskFinished(normalizeUiTaskStatus(detail.status)) ||
       reviewContext.kind !== "available" ||
       reviewContext.review.current_analysis.job_uuid !== jobId ||
       !canStartReview(reviewContext.review)
@@ -1411,7 +1435,7 @@ export function ReviewWorkbenchPage({
     if (autoStartedReviewKeyRef.current === startKey) return;
     autoStartedReviewKeyRef.current = startKey;
     void handleStartReview();
-  }, [activeTab, analysisRevision, handleStartReview, jobId, reviewBusy, reviewContext]);
+  }, [activeTab, analysisRevision, detail, handleStartReview, jobId, loading, reviewBusy, reviewContext]);
 
   /** 重新复核：显式 reopen（旧完成记录转失效，另起一条新会话）。 */
   const handleReopenReview = useCallback(async () => {
@@ -1518,7 +1542,7 @@ export function ReviewWorkbenchPage({
       }
       return false;
     },
-    [jobId, loadReviewContext, loadWorkflow, obligationItems, reviewContext],
+    [analysisRevision, jobId, loadReviewContext, loadWorkflow, obligationItems, reviewContext],
   );
 
   /**
@@ -1603,7 +1627,7 @@ export function ReviewWorkbenchPage({
         return false;
       }
     },
-    [jobId, loadReviewContext, loadWorkflow, reviewContext],
+    [analysisRevision, jobId, loadReviewContext, loadWorkflow, reviewContext],
   );
 
   /**
@@ -2691,10 +2715,10 @@ export function ReviewWorkbenchPage({
           <div className="relative min-h-0 flex-1 overflow-hidden">
             {activeTab === "issues" ? (
               <IssuesTab
+                key={`${jobId}:${detail.analysis_revision ?? ""}`}
                 evidenceRequest={evidenceRequest}
                 onLoadEvidence={summaryMode ? problem => void loadProblemEvidence(problem) : undefined}
                 loadedEvidence={evidenceByIssue}
-                key={jobId}
                 jobId={jobId}
                 reportKind={detail.report_kind}
                 problems={reviewProblems}
@@ -2887,7 +2911,7 @@ export function ReviewWorkbenchPage({
         isCompleted={completeButton.completed}
         completedSummary={completedSummary}
         isSubmitting={reviewBusy}
-        canComplete={Boolean(reviewData?.completion_gate?.can_complete)}
+        canComplete={workflowReady && Boolean(reviewData?.completion_gate?.can_complete)}
         pendingItems={pendingNumbered}
         pendingManualChecks={pendingManualCheckDialogItems}
         hasBlockingObligationGate={hasBlockingObligationGate}

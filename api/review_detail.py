@@ -1,10 +1,15 @@
 """复核工作台的读取投影。分析产物、完整详情与下载契约各自保留。"""
 
+import re
 from collections.abc import Mapping
 from hashlib import blake2s
 from itertools import islice
 
 from src.schemas.review_report import review_queue_counts, review_report_counts
+
+
+def valid_revision_reference(value):
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value) is not None
 
 
 def _object(value):
@@ -94,10 +99,11 @@ def _issue_summary(issue):
     table_refs = _records(location.get("table_refs"))
     ref_fields = """
         role page physical_page bbox location_level verification_status
-        table table_code field indicator row subject_code subject_name quote span
+        table table_code section field indicator row code subject_code subject subject_name
+        quote span text text_snippet current_value value
     """
     compact_refs = [
-        _limit_fields(_pick(ref, ref_fields), "quote span", 180)
+        _limit_fields(_pick(ref, ref_fields), "quote span text text_snippet", 180)
         for ref in table_refs[:4]
     ]
     if not any(ref.get("quote") or ref.get("span") for ref in compact_refs):
@@ -116,7 +122,7 @@ def _issue_summary(issue):
             and ref.get("verification_status") == "verified"
         )
         item["location"]["native_blank_calculation_refs"] = [
-            _limit_fields(_pick(ref, ref_fields + " blank_as_zero current_value source_cell_id"), "quote span", 180)
+            _limit_fields(_pick(ref, ref_fields + " blank_as_zero source_cell_id"), "quote span text text_snippet", 180)
             for ref in islice(blank_refs, 2)
         ]
     checks = location.get("detail_sum_checks")
@@ -178,7 +184,9 @@ def _issue_buckets(payload):
         for key in keys:
             records = source.get(key)
             if container == "result" and key == "issues" and isinstance(records, Mapping):
-                records = records.get("all")
+                records = records.get("all") if isinstance(records.get("all"), list) else [
+                    item for bucket in ("error", "warn", "info") for item in _records(records.get(bucket))
+                ]
             for item in _records(records):
                 if key != "manual_review" or item.get("record_type") != "unfinished_check":
                     yield container, key, item
@@ -190,7 +198,7 @@ def legacy_issue_references(payload):
     seen_sources = set()
     for container, bucket, item in _issue_buckets(payload):
         identity = str(item.get("id") or "").strip()
-        if not identity:
+        if not identity or len(identity) > 512:
             return True
         if container == "review_report":
             canonical.add(identity)
@@ -213,7 +221,7 @@ def issue_evidence(payload, issue_id):
 
 
 def review_summary(payload, structured):
-    if legacy_issue_references(payload) or not payload.get("analysis_revision"):
+    if not valid_revision_reference(payload.get("analysis_revision")) or legacy_issue_references(payload):
         return {"review_view": "legacy", "reason": "stable_reference_unavailable",
                 "job_id": payload["job_id"], "analysis_revision": payload.get("analysis_revision")}
 

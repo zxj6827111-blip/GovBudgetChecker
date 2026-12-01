@@ -297,3 +297,68 @@ def test_batch_update_issues_updates_multiple_findings_and_syncs_report(client: 
     synced_by_id = {entry["issue_id"]: entry for entry in synced_report["human_decisions"]}
     assert synced_by_id["issue-2"]["status"] == "no_issue"
 
+
+
+
+def test_same_issue_id_cannot_receive_a_decision_from_an_older_analysis(client: TestClient):
+    job_id = "job-version-check"
+    org = _create_org("version-check")
+    _create_job(job_id, "seed", org, "shared-id")
+    token = _create_scoped_user(client, "version_reviewer", org)
+    status_file = runtime.UPLOAD_ROOT / job_id / "status.json"
+    status = runtime.read_json_file(status_file)
+    status["analysis_revision"] = "new-analysis"
+    status["result"]["issues"]["all"][0]["title"] = "新版同 ID 问题"
+    runtime.write_json_file(status_file, status)
+    request = {
+        "action": "update_issue", "job_id": job_id, "issue_id": "shared-id",
+        "status": "confirmed", "note": "旧分析中的金额",
+        "expected_analysis_revision": f"rev-{job_id}",
+    }
+
+    rejected = client.post("/api/workflow", headers=_headers(token), json=request)
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"]["error"] == "analysis_basis_changed"
+    rejected_batch = client.post("/api/workflow", headers=_headers(token), json={
+        "action": "cross_job_batch_update", "status": "confirmed",
+        "items": [{
+            "job_id": job_id, "issue_id": "shared-id",
+            "expected_analysis_revision": f"rev-{job_id}",
+        }],
+    })
+    assert rejected_batch.status_code == 409, rejected_batch.text
+    assert rejected_batch.json()["detail"]["error"] == "analysis_basis_changed"
+
+    workflow = client.get(f"/api/workflow?job_id={job_id}", headers=_headers(token))
+    assert workflow.json()["issues"] == {}
+
+    request.update(expected_analysis_revision="new-analysis", note="核实新版金额")
+    accepted = client.post("/api/workflow", headers=_headers(token), json=request)
+    assert accepted.status_code == 200, accepted.text
+    issue = accepted.json()["issues"][f"{job_id}::shared-id"]
+    assert issue["status"] == "confirmed"
+    assert issue["note"] == "核实新版金额"
+
+
+
+def test_background_review_report_does_not_overwrite_a_new_analysis(client: TestClient, monkeypatch):
+    from api.routes import workflow
+    from src.schemas import review_report
+
+    job_id = "job-report-sync"
+    org = _create_org("report-sync")
+    _create_job(job_id, "seed", org, "issue-shared")
+    status_file = runtime.UPLOAD_ROOT / job_id / "status.json"
+    old = runtime.read_json_file(status_file)
+    new = {**old, "analysis_revision": "new-analysis", "review_report": {"analysis_revision": "new-analysis"}}
+    old_report = {"analysis_revision": old["analysis_revision"]}
+
+    def publish_while_report_builds(_payload):
+        runtime.write_json_file(status_file, new)
+        return old_report
+
+    monkeypatch.setattr(review_report, "build_review_report", publish_while_report_builds)
+    workflow._sync_job_review_report(job_id)
+    persisted = runtime.read_json_file(status_file)
+    assert persisted["analysis_revision"] == "new-analysis"
+    assert persisted["review_report"] == {"analysis_revision": "new-analysis"}
