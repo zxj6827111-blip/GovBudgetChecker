@@ -115,6 +115,9 @@ export interface IssuesTabProps {
   selectedProblemId: string | null;
   onSelectProblem: (problemId: string | null, options?: { keepLayout?: boolean }) => void;
   selectedEvidenceRefKey: string | null;
+  evidenceRequest?: { id: string; error?: string } | null;
+  loadedEvidence?: Record<string, Problem>;
+  onLoadEvidence?: (problem: Problem) => void;
   workflowStatusByIssueId: Record<string, string>;
   workflowRecords?: Record<string, WorkflowIssueRecord>;
   workflowNotes: Record<string, string>;
@@ -227,6 +230,9 @@ export function IssuesTab({
   selectedProblemId,
   onSelectProblem,
   selectedEvidenceRefKey,
+  evidenceRequest,
+  loadedEvidence,
+  onLoadEvidence,
   workflowStatusByIssueId,
   workflowRecords = {},
   workflowNotes,
@@ -714,6 +720,8 @@ export function IssuesTab({
                   ) : (
                     <IssueCard
                       problem={problem}
+                      onLoadEvidence={onLoadEvidence && !loadedEvidence?.[problem.id] ? () => onLoadEvidence(problem) : undefined}
+                      evidenceRequest={evidenceRequest?.id === problem.id ? evidenceRequest : undefined}
                       itemNumber={badgeNumber}
                       workflowStatus={status}
                       workflowNote={workflowNotes[problem.id]}
@@ -982,6 +990,8 @@ export function IssuesTab({
                       >
                         <IssueCard
                           problem={problem}
+                          onLoadEvidence={onLoadEvidence && !loadedEvidence?.[problem.id] ? () => onLoadEvidence(problem) : undefined}
+                          evidenceRequest={evidenceRequest?.id === problem.id ? evidenceRequest : undefined}
                           itemNumber={`R${idx + 1}`}
                           workflowStatus={status}
                           workflowNote={workflowNotes[problem.id]}

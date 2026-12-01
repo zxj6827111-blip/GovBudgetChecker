@@ -761,7 +761,7 @@ export interface WorkflowStatusCounts {
  */
 export function computeWorkflowStatusCounts(
   problems: Problem[],
-  workflowRecords: Record<string, WorkflowIssueRecord>,
+  workflowRecords: Record<string, WorkflowIssueRecord | string>,
 ): WorkflowStatusCounts {
   const formalProblems = problems.filter(isFormalProblem);
   let confirmed = 0;
@@ -769,7 +769,8 @@ export function computeWorkflowStatusCounts(
   let inPackage = 0;
   let needsReview = 0;
   for (const problem of formalProblems) {
-    const status = workflowRecords[problem.id]?.status;
+    const record = workflowRecords[problem.id];
+    const status = typeof record === "string" ? record : record?.status;
     if (status === "confirmed") {
       confirmed += 1;
     } else if (status === "no_issue") {

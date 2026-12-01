@@ -213,6 +213,8 @@ export interface IssueCardProps {
   isReference?: boolean;
   onCollapse?: () => void;
   selectedEvidenceRefKey?: string | null;
+  onLoadEvidence?: () => void;
+  evidenceRequest?: { error?: string };
   onSelectEvidenceRef?: (refKey: string) => void;
   onSelectPage?: (page: number) => void;
   cascadedChecks?: ObligationCascadeItemRecord[];
@@ -242,6 +244,8 @@ export function IssueCard({
   isReference = false,
   onCollapse,
   selectedEvidenceRefKey,
+  onLoadEvidence,
+  evidenceRequest,
   onSelectEvidenceRef,
   onSelectPage,
   cascadedChecks,
@@ -264,10 +268,10 @@ export function IssueCard({
   const sourceBadge = sourceBadgeInfo(problem);
   const degraded = isProblemDegraded(problem);
   const sources = sourceLabel(problem);
-  const groups = buildCalculationGroups(problem);
+  const groups = onLoadEvidence ? [] : buildCalculationGroups(problem);
   const horizontalGroups = groups.filter((group) => group.direction === "horizontal");
   const verticalGroups = groups.filter((group) => group.direction !== "horizontal");
-  const structuredBreakdown = !problem.expenditureContext && groups.length === 0
+  const structuredBreakdown = !onLoadEvidence && !problem.expenditureContext && groups.length === 0
     ? buildStructuredIssueBreakdown(problem)
     : null;
   const comparison = buildAmountComparison(problem, groups);
@@ -280,7 +284,9 @@ export function IssueCard({
         || (!problem.expenditureContext && groups.length === 0 && !structuredBreakdown)
       ),
   );
-  const evidenceRefs = selectCardEvidenceRefs(problem);
+  const evidenceRefs = onLoadEvidence
+    ? (problem.manualReviewType === "merge_conflict" ? [] : problem.evidenceRefs ?? [])
+    : selectCardEvidenceRefs(problem);
   const hasCalculationDetails = Boolean(problem.expenditureContext) || groups.length > 0 || Boolean(structuredBreakdown);
   const visibleEvidenceRefs = !showAllEvidenceRefs && evidenceRefs.length > 6 ? evidenceRefs.slice(0, 4) : evidenceRefs;
   const summary = detailSummary(problem.title, problem.description, isBudgetProblem(problem));
@@ -458,6 +464,21 @@ export function IssueCard({
         </p>
       ) : null}
 
+      {onLoadEvidence ? (
+        <div className="mb-3 flex flex-wrap items-center gap-2 text-xs">
+          <button
+            type="button"
+            className="rounded-md border border-border px-3 py-1.5 text-primary-700 hover:bg-surface-100 disabled:opacity-50"
+            data-testid="gbc-review-load-evidence"
+            disabled={Boolean(evidenceRequest && !evidenceRequest.error)}
+            onClick={onLoadEvidence}
+          >
+            {evidenceRequest?.error ? "重试读取证据" : evidenceRequest ? "正在读取证据…" : "查看完整证据"}
+          </button>
+          {evidenceRequest?.error ? <span role="alert">{evidenceRequest.error}</span> : null}
+        </div>
+      ) : null}
+
       {/* 第一视觉焦点：所有能出对账表的问题直接在最上方展示结构化对账表 */}
       {problem.expenditureContext ? (
         <div className="mt-1">
@@ -554,7 +575,8 @@ export function IssueCard({
           {evidenceRefs.length > 0 ? (
             <div className="space-y-1.5">
               {visibleEvidenceRefs.map((ref, index) => {
-                const display = buildEvidenceRefDisplay(ref, evidenceRefs.length, quote, verified);
+                // 摘要只包含部分引用，不能把整条问题的引文贴到某一个定位上。
+                const display = buildEvidenceRefDisplay(ref, evidenceRefs.length, onLoadEvidence ? "" : quote, verified);
                 const location = /^第 \d+ 页$/.test(ref.locationText) ? "" : ref.locationText.replace(/^第 \d+ 页 · /, "");
                 const locText = [`第 ${ref.page} 页`, location].filter(Boolean).join(" · ");
                 const letter = formatEvidenceBadgeLabel(index, evidenceRefs.length);

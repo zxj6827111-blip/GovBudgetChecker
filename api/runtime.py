@@ -721,11 +721,15 @@ def job_state_lock(job_dir: Path):
 _JOB_STATE_THREAD_LOCKS: Dict[str, Any] = {}
 
 
-def merge_job_status(job_dir: Path, patch: Dict[str, Any]) -> Dict[str, Any]:
-    """Merge patch into job status and persist it (under the job state lock)."""
+def merge_job_status(
+    job_dir: Path, patch: Dict[str, Any], *, expected_analysis_revision: Optional[str] = None,
+) -> Dict[str, Any]:
+    """在任务锁内合并状态；带版本条件的后台补写只更新原分析。"""
     status_file = job_dir / "status.json"
     with job_state_lock(Path(job_dir)):
         current = read_json_file(status_file, default={})
+        if expected_analysis_revision is not None and str(current.get("analysis_revision") or "") != expected_analysis_revision:
+            return current
         current.update(patch)
         write_json_file(status_file, current)
     with _WORKFLOW_PAYLOAD_CACHE_LOCK:
@@ -3541,6 +3545,7 @@ def get_job_status_payload(
     include_review_report: bool = True,
     enrich_pdf: bool = True,
     copy_result: bool = True,
+    for_workbench: bool = False,
 ) -> Dict[str, Any]:
     """Read job status payload by id."""
     job_dir = resolve_job_dir(job_id)
@@ -3577,6 +3582,10 @@ def get_job_status_payload(
         structured = read_structured_ingest_payload(job_dir)
         if structured:
             payload.setdefault("structured_ingest", structured)
+        if for_workbench:
+            # 旧工作台在无快照绑定时优先读侧车。投影复用这次文件读取，
+            # 同时保留报告构建所用的原始嵌入值。
+            payload["_review_structured_sidecar"] = structured
         payload = _lift_result_payload(payload, copy_values=copy_result)
         if use_fast_cache:
             post_cache_key = _workflow_payload_cache_key(job_dir)
@@ -3623,7 +3632,9 @@ def get_job_status_payload(
                 pass
             from src.schemas.review_report import build_review_report
 
-            payload["review_report"] = build_review_report(payload)
+            payload["review_report"] = (
+                build_review_report(payload, for_workbench=True) if for_workbench else build_review_report(payload)
+            )
         return payload
     except Exception as e:
         raise HTTPException(

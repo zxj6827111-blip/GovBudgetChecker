@@ -15,11 +15,20 @@ export async function GET(
     return auth.response;
   }
 
+  if (request.nextUrl.searchParams.get("view") === "summary" && process.env.GBC_REVIEW_DETAIL_VIEW === "full") {
+    // 运行时回退无需重构建页面。受权工作台收到显式回退标识后执行旧读取。
+    return NextResponse.json({ review_view: "legacy", reason: "summary_disabled" }, {
+      headers: { "Cache-Control": "private, no-store" },
+    });
+  }
+
   const jobId = encodeURIComponent((await params).job_id);
   try {
     const url = new URL(`${apiBase}/api/jobs/${jobId}`);
-    const revision = request.nextUrl.searchParams.get("analysis_revision");
-    if (revision) url.searchParams.set("analysis_revision", revision);
+    for (const name of ["analysis_revision", "view", "expected_revision", "issue_id", "cursor", "check_id"]) {
+      const value = request.nextUrl.searchParams.get(name);
+      if (value) url.searchParams.set(name, value);
+    }
     const res = await fetchWithTimeout(url.toString(), {
       cache: "no-store",
       headers: auth.headers,
@@ -29,13 +38,15 @@ export async function GET(
       status: res.status,
       headers: {
         "Content-Type": res.headers.get("content-type") ?? "application/json",
+        "Cache-Control": "private, no-store",
+        ...(res.headers.has("Server-Timing") ? { "Server-Timing": res.headers.get("Server-Timing")! } : {}),
       },
     });
   } catch (error) {
     console.error("Failed to fetch job detail:", error);
     return NextResponse.json(
       { detail: "backend service unavailable" },
-      { status: 502 },
+      { status: error instanceof Error && error.name === "AbortError" ? 504 : 502 },
     );
   }
 }

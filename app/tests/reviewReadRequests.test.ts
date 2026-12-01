@@ -49,6 +49,18 @@ async function main() {
     await Promise.resolve();
     reply(6, { issues: {} });
     assert.deepEqual(await retried, { issues: {} });
+
+    const summary = readReviewJson("/api/jobs/a?view=summary");
+    const summaryRejected = assert.rejects(summary, /aborted/);
+    await Promise.resolve();
+    invalidateReviewReads("a");
+    await summaryRejected;
+
+    const controller = new AbortController();
+    const evidence = readReviewJson("/api/jobs/a?view=evidence&issue_id=one", controller.signal);
+    const evidenceRejected = assert.rejects(evidence, /aborted/);
+    controller.abort();
+    await evidenceRejected;
     console.log("reviewReadRequests.test.ts passed");
   } finally {
     globalThis.fetch = original;

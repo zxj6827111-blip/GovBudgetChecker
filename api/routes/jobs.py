@@ -4,18 +4,20 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional
 import time
+import hashlib
 import os
 import re
 import logging
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from typing import Literal
 from uuid import UUID
 
-from api import job_list_query, runtime
+from api import job_list_query, review_detail, runtime
 from api.auth_utils import (
     require_admin,
     require_job_access,
@@ -36,7 +38,7 @@ router = APIRouter()
 logger = logging.getLogger(__name__)
 
 
-async def published_job_view(job_id,payload,user):
+async def published_job_view(job_id,payload,user,*,for_workbench=False):
     """当前结果以数据库为准；重算进度与正在展示的报告版本分别绑定。"""
     if not os.getenv('DATABASE_URL'):return payload
     from src.services.analysis_fact_snapshot import read_database_result
@@ -50,6 +52,8 @@ async def published_job_view(job_id,payload,user):
     if payload.get('status')in runtime.ACTIVE_ANALYSIS_STATUSES|{'error','cancelled'}:
         view={**payload,'result':published.get('result'),'analysis_revision':published.get('analysis_revision'),
               'structured_ingest':published.get('structured_ingest'),'review_report':published.get('review_report')}
+        if for_workbench:
+            view['fact_snapshot'] = published.get('fact_snapshot')
     else:
         view={**published,'job_id':job_id}
     from src.services.document_scope import pending_reanalysis
@@ -78,12 +82,14 @@ async def published_job_view(job_id,payload,user):
     ):
         from src.schemas.review_report import build_review_report
 
-        view['review_report'] = build_review_report(
-            {
-                **published,
-                'job_id': job_id,
-                'human_decisions': view.get('human_decisions') or [],
-            }
+        report_payload = {
+            **published,
+            'job_id': job_id,
+            'human_decisions': view.get('human_decisions') or [],
+        }
+        view['review_report'] = (
+            await run_in_threadpool(build_review_report, report_payload, for_workbench=True)
+            if for_workbench else build_review_report(report_payload)
         )
     return view
 
@@ -473,8 +479,30 @@ def _load_light_job_payload(job_id: str) -> Dict[str, Any]:
 
 
 @router.get("/api/jobs/{job_id}")
-async def get_job_detail(job_id: str, request: Request, analysis_revision: Optional[str] = None):
-    _, _, user, _ = await run_in_threadpool(require_job_access, request, job_id, include_detail=False)
+async def get_job_detail(
+    job_id: str,
+    request: Request,
+    analysis_revision: Optional[str] = None,
+    view: Optional[Literal["full", "summary", "evidence", "diagnostics"]] = None,
+    expected_revision: Optional[str] = None,
+    issue_id: Optional[str] = None,
+    cursor: Optional[str] = None,
+    check_id: Optional[str] = None,
+):
+    started = time.perf_counter()
+    for_workbench = view in {"summary", "evidence", "diagnostics"}
+    if for_workbench:
+        _, _, user = await run_in_threadpool(require_login, request)
+        access = await run_in_threadpool(runtime.get_job_access_context, job_id)
+        if not await run_in_threadpool(user_can_access_job, user, access):
+            raise HTTPException(403, "job access denied")
+    else:
+        _, _, user, _ = await run_in_threadpool(require_job_access, request, job_id, include_detail=False)
+    authorized = time.perf_counter()
+    if view in {"evidence", "diagnostics"} and not review_detail.valid_revision_reference(expected_revision):
+        raise HTTPException(422, "a valid expected analysis revision is required")
+    if view == "evidence" and (not issue_id or len(issue_id) > 512):
+        raise HTTPException(422, "a valid issue reference is required")
     if analysis_revision:
         if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}',analysis_revision):
             raise HTTPException(422,'invalid analysis revision')
@@ -486,12 +514,27 @@ async def get_job_detail(job_id: str, request: Request, analysis_revision: Optio
         except RuntimeError as error:raise HTTPException(503,'historical analysis database unavailable')from error
         except ValueError as error:raise HTTPException(409,'historical analysis integrity failed')from error
         if not user_can_access_job(user,payload):raise HTTPException(403,'无权访问该历史分析版本')
+        if for_workbench and (
+            payload.get("job_id") != job_id or payload.get("analysis_revision") != analysis_revision
+        ):
+            raise HTTPException(409, "historical analysis identity mismatch")
         # 历史 revision 也要带出当时的人工确认，否则页面只能看到数据库里有记录，
         # 用户无法核对旧备注/操作人/时间。只投影与该 revision 或身份匹配的记录。
         try:
             from src.services.issue_workflow_store import project_job_issue_decisions
 
-            payload["human_decisions"] = project_job_issue_decisions(job_id, payload)
+            decisions = await run_in_threadpool(project_job_issue_decisions, job_id, payload)
+            if for_workbench:
+                # 旧文件快照可能是唯一审计来源，只合并明确属于选中分析版本的决定。
+                archived_decisions = {
+                    item.get("issue_id"): item for item in payload.get("human_decisions") or []
+                    if isinstance(item, dict) and item.get("analysis_revision") == analysis_revision
+                }
+                archived_decisions.update({
+                    item.get("issue_id"): item for item in decisions if item.get("analysis_revision") == analysis_revision
+                })
+                decisions = list(archived_decisions.values())
+            payload["human_decisions"] = decisions
         except Exception:
             logger.warning("historical human decisions projection skipped", exc_info=True)
             payload.setdefault("human_decisions", [])
@@ -501,14 +544,21 @@ async def get_job_detail(job_id: str, request: Request, analysis_revision: Optio
         ):
             from src.schemas.review_report import build_review_report
 
-            payload["review_report"] = build_review_report({**payload, "job_id": job_id})
+            report_payload = {**payload, "job_id": job_id}
+            payload["review_report"] = (
+                await run_in_threadpool(build_review_report, report_payload, for_workbench=True)
+                if for_workbench else build_review_report(report_payload)
+            )
     elif os.getenv('DATABASE_URL'):
         light_payload = await run_in_threadpool(_load_light_job_payload, job_id)
-        view = await published_job_view(job_id, light_payload, user)
-        if view is light_payload:
-            payload = await run_in_threadpool(runtime.get_job_status_payload, job_id)
+        published = (
+            await published_job_view(job_id, light_payload, user, for_workbench=True)
+            if for_workbench else await published_job_view(job_id, light_payload, user)
+        )
+        if published is light_payload:
+            payload = await _read_file_detail(job_id, for_workbench)
         else:
-            payload = view
+            payload = published
             if "page_count" not in payload:
                 meta_pages = ((payload.get("result") or {}).get("meta") or {}).get("pages")
                 if isinstance(meta_pages, int) and meta_pages > 0:
@@ -516,14 +566,89 @@ async def get_job_detail(job_id: str, request: Request, analysis_revision: Optio
                 elif "page_count" in light_payload:
                     payload["page_count"] = light_payload["page_count"]
     else:
-        payload = await run_in_threadpool(runtime.get_job_status_payload, job_id)
+        payload = await _read_file_detail(job_id, for_workbench)
         payload = await published_job_view(job_id, payload, user)
     payload.setdefault("job_id", job_id)
+    if for_workbench and not await run_in_threadpool(user_can_access_job, user, payload):
+        raise HTTPException(403, "job access denied")
     try:
-        payload["filename"] = runtime.find_first_pdf(runtime.UPLOAD_ROOT / job_id).name
+        source_pdf = runtime.find_first_pdf(runtime.UPLOAD_ROOT / job_id)
+        payload["filename"] = source_pdf.name
     except Exception:
+        source_pdf = None
         payload.setdefault("filename", "")
-    return payload
+    if not for_workbench:
+        return payload
+    if analysis_revision and re.fullmatch(r"[a-fA-F0-9]{64}", str(payload.get("checksum") or "")):
+        if source_pdf is None:
+            raise HTTPException(404, "historical original PDF unavailable")
+        def source_digest():
+            with source_pdf.open("rb") as stream:
+                return hashlib.file_digest(stream, "sha256").hexdigest()
+        try:
+            pdf_sha256 = await run_in_threadpool(source_digest)
+        except OSError as error:
+            raise HTTPException(503, "historical original PDF unreadable") from error
+        if pdf_sha256 != payload["checksum"].lower():
+            raise HTTPException(409, "historical original PDF checksum mismatch")
+
+    loaded = time.perf_counter()
+    revision = payload.get("analysis_revision")
+    structured = payload.get("structured_ingest") or {}
+    structured_revision = (structured.get("fact_snapshot") or {}).get("revision_id")
+    if analysis_revision and structured_revision and structured_revision != revision:
+        raise HTTPException(409, "historical structured data version mismatch")
+    if expected_revision and expected_revision != revision:
+        raise HTTPException(409, "analysis version changed")
+    if view == "evidence":
+        projection = review_detail.issue_evidence(payload, issue_id)
+        if projection is None:
+            raise HTTPException(404, "issue reference not found in this analysis version")
+    elif view == "diagnostics":
+        if check_id is not None:
+            if not check_id.strip() or len(check_id) > 512 or cursor:
+                raise HTTPException(422, "a valid check reference is required")
+            projection = review_detail.unfinished_check_detail(payload, check_id)
+            if projection is None:
+                raise HTTPException(404, "unfinished check not found in this analysis version")
+        else:
+            try:
+                projection = await run_in_threadpool(review_detail.review_diagnostics, payload, cursor)
+            except ValueError as error:
+                raise HTTPException(409, "diagnostics cursor no longer valid") from error
+    else:
+        if not analysis_revision and not structured_revision:
+            if "_review_structured_sidecar" in payload:
+                sidecar = payload["_review_structured_sidecar"]
+            elif os.getenv("DATABASE_URL"):
+                job_dir = runtime.resolve_job_dir(job_id)
+                sidecar = await run_in_threadpool(runtime.read_structured_ingest_payload, job_dir)
+            else:
+                sidecar = None
+            if sidecar:
+                structured = sidecar
+        # 同次数据可以来自旧文件，结构化快照也必须绑定所显示的分析版本。
+        summary_snapshot = (structured.get("fact_snapshot") or {}).get("revision_id")
+        if summary_snapshot and summary_snapshot != revision:
+            structured = {}
+        projection = await run_in_threadpool(review_detail.review_summary, payload, structured)
+
+    projected = time.perf_counter()
+    response = JSONResponse({**projection, "analysis_revision": revision}, headers={"Cache-Control": "private, no-store"})
+    encoded = time.perf_counter()
+    response.headers["Server-Timing"] = (
+        f"access;dur={(authorized-started)*1000:.1f}, "
+        f"load;dur={(loaded-authorized)*1000:.1f}, "
+        f"projection;dur={(projected-loaded)*1000:.1f}, "
+        f"encode;dur={(encoded-projected)*1000:.1f}"
+    )
+    return response
+
+
+async def _read_file_detail(job_id: str, for_workbench: bool):
+    if for_workbench:
+        return await run_in_threadpool(runtime.get_job_status_payload, job_id, copy_result=False, for_workbench=True)
+    return await run_in_threadpool(runtime.get_job_status_payload, job_id)
 
 
 @router.get('/api/jobs/{job_id}/analysis-versions')

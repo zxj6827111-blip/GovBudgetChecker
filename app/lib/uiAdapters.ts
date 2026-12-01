@@ -1480,9 +1480,9 @@ export function toUiProblems(detail: JobDetailRecord, options: { includeEvidence
       const groupedDetailSums = Array.isArray(rawLocation.detail_sum_checks) && rawLocation.detail_sum_checks.length > 1;
       const baseTitle = groupedDetailSums ? title : String(display.summary ?? issue.rule_name ?? title).trim() || title;
       const snippet = String(evidence?.quote ?? evidence?.text_snippet ?? evidence?.text ?? issue.text_snippet ?? "").trim();
-      const firstRefQuote = Array.isArray(rawLocation.table_refs)
+      const firstRefQuote = (Array.isArray(rawLocation.table_refs)
         ? rawLocation.table_refs.filter(isRecord).map((r) => String(r.quote ?? r.span ?? "").trim()).find(Boolean)
-        : undefined;
+        : undefined) || (typeof rawLocation.summary_table_quote === "string" ? rawLocation.summary_table_quote : undefined);
       const issueRuleId = String(issue.rule_id ?? issue.rule ?? "");
       const issueTableCode = String(rawLocation.table_code ?? "").trim();
       const issueIsBudget = isDocBudget || /^BUD[-_]/i.test(issueRuleId) || /^BUD_/i.test(issueTableCode);
@@ -1791,6 +1791,7 @@ export interface ReviewDiagnosticItem {
   obligationId?: string;
   evidence?: { page: number; bbox?: number[] }[];
   rootIssueIds?: string[];
+  hasMoreDetail?: boolean;
 }
 
 export interface UnfinishedCheckRelatedLocation {
@@ -1992,9 +1993,11 @@ function resolveDiagnosticPage(item: Record<string, unknown>, message: string): 
       ? item.page_numbers.map((value) => toNumber(value)).find((value) => value > 0) ?? 0
       : 0;
   const cells = Array.isArray(item.cells) ? item.cells.filter(isRecord) : [];
-  const cellPage = cells.map((cell) => toNumber(cell.page)).find((value) => value > 0) ?? 0;
+  const cellPage = toNumber(item.first_cell_page) || (cells.map((cell) => toNumber(cell.page)).find((value) => value > 0) ?? 0);
   const direct = toNumber(location.page ?? item.page_number ?? item.page ?? (listPage || cellPage));
   if (direct > 0) return Math.floor(direct);
+  const summaryBlockedPage = toNumber(item.blocked_page);
+  if (summaryBlockedPage > 0) return Math.floor(summaryBlockedPage);
   const blockedBy = Array.isArray(item.blocked_by) ? item.blocked_by.filter(isRecord) : [];
   for (const blk of blockedBy) {
     const blkPage = toNumber(blk.page);
@@ -2051,7 +2054,8 @@ export function extractReviewDiagnostics(
       : undefined;
     const page = resolveDiagnosticPage(item, rawMessage);
     const evidence: NonNullable<ReviewDiagnosticItem["evidence"]> = [];
-    for (const record of [item.cells, item.missing_operands].flatMap((value) =>
+    const evidenceFields = Array.isArray(item.summary_evidence) ? [item.summary_evidence] : [item.cells, item.missing_operands];
+    for (const record of evidenceFields.flatMap((value) =>
       Array.isArray(value) ? value.filter(isRecord) : [])) {
       const physicalPage = toNumber(record.page ?? record.physical_page);
       if (!Number.isInteger(physicalPage) || physicalPage <= 0) continue;
@@ -2080,6 +2084,7 @@ export function extractReviewDiagnostics(
       obligationId,
       ...(evidence.length ? { evidence } : {}),
       ...(Array.isArray(item.root_issue_ids) ? { rootIssueIds: item.root_issue_ids.map(String) } : {}),
+      ...(item.has_more_detail === true ? { hasMoreDetail: true } : {}),
     };
   });
 }

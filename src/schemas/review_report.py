@@ -272,6 +272,7 @@ def build_review_report(
     payload: Mapping[str, Any],
     *,
     resolve_pdf_bboxes: bool = True,
+    for_workbench: bool = False,
 ) -> Dict[str, Any]:
     """Build the canonical report from a terminal job payload without guessing."""
     job_id = str(payload.get("job_id") or "")
@@ -580,7 +581,7 @@ def build_review_report(
         issues=confirmed_issues,
         tips=tips,
         manual_review=[normalize_manual_review(item) for item in manual_review],
-        check_receipts=_mapping_list(meta.get("check_receipts")),
+        check_receipts=[] if for_workbench else _mapping_list(meta.get("check_receipts")),
         obligation_coverage=coverage if isinstance(coverage, (dict, list)) else None,
         human_decisions=human_decisions,
         merge_conflicts=merge_conflicts,
@@ -589,7 +590,8 @@ def build_review_report(
             result.get("delivery_suppressions") or meta.get("delivery_suppressions")),
         diagnostics=diagnostics,
     )
-    output = report.to_dict()
+    # 轻详情继续按白名单投影；无需深拷贝整个报告及其原始证据。
+    output = vars(report).copy() if for_workbench else report.to_dict()
     output["conclusion"].update(review_report_counts(output, payload.get("ignored_issue_ids") or []))
     output["conclusion"]["issue_total"] = output["conclusion"]["review_issue_total"]
     from src.schemas.review_lifecycle import RESOLVED_ISSUE_STATUSES

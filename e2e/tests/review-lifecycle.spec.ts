@@ -309,6 +309,56 @@ async function openIssueList(page: Page) {
 }
 
 test.describe("Review lifecycle (WP3-A)", () => {
+  test("复核上下文先返回时等待问题详情就绪，再自动开始一次", async ({ page }) => {
+    const state = freshState({ completionBlockers: [{ code: "pending_findings", count: 1 }] });
+    await page.context().addCookies([sessionCookie]);
+    await installMocks(page, state);
+    let detailReleased = false;
+    let startedBeforeDetail = false;
+    await page.route(url => url.pathname === `/api/jobs/${JOB_ID}`, async route => {
+      await new Promise(resolve => setTimeout(resolve, 450));
+      detailReleased = true;
+      await route.fallback();
+    });
+    await page.route(`**/api/reviews/${SLOT_ID}/start`, async route => {
+      if (!detailReleased) startedBeforeDetail = true;
+      await route.fallback();
+    });
+
+    await page.goto(`/review?job=${JOB_ID}`);
+    await expect(page.getByTestId("gbc-review-lifecycle-badge")).toContainText("复核中");
+    expect(startedBeforeDetail).toBe(false);
+    expect(state.startCalls).toBe(1);
+  });
+
+  test("详情被拒绝时复核上下文不会触发自动开始", async ({ page }) => {
+    const state = freshState();
+    await page.context().addCookies([sessionCookie]);
+    await installMocks(page, state);
+    await page.route(url => url.pathname === `/api/jobs/${JOB_ID}`, async route => {
+      await new Promise(resolve => setTimeout(resolve, 300));
+      await route.fulfill({ status: 403, json: { detail: "job access denied" } });
+    });
+    await page.goto(`/review?job=${JOB_ID}`);
+    await expect(page.getByText("没有权限读取这项复核数据。")).toBeVisible();
+    expect(state.startCalls).toBe(0);
+  });
+
+  test("工作流状态不可用时保留问题并禁止完成", async ({ page }) => {
+    const state = freshState({ activeSession: buildSession() });
+    await page.context().addCookies([sessionCookie]);
+    await installMocks(page, state);
+    await page.route(url => url.pathname === "/api/workflow", route =>
+      route.fulfill({ status: 503, json: { detail: "workflow unavailable" } }),
+    );
+    await page.goto(`/review?job=${JOB_ID}`);
+    await expect(page.getByText(/问题决定：.*HTTP 503/)).toBeVisible();
+    await expect(page.getByTestId("gbc-review-issue-card-FIN-1")).toBeVisible();
+    await expect(page.getByTestId("gbc-review-complete")).toBeDisabled();
+    await expect(page.getByTestId("gbc-review-issue-confirm-FIN-1")).toHaveCount(0);
+    expect(state.completeCalls).toBe(0);
+  });
+
   test("主链路：进入自动开始复核→确认问题→完成→刷新仍显示已完成", async ({ page }) => {
     const state = freshState({ completionBlockers: [{ code: "pending_findings", count: 1 }] });
     await page.context().addCookies([sessionCookie]);
@@ -339,7 +389,8 @@ test.describe("Review lifecycle (WP3-A)", () => {
 
     // 3. 完成复核打开确认弹窗并显式提交到后端（不重复拉取 10MB+ 的旧任务详情）
     let jobReloadsAfterComplete = 0;
-    await page.route(`**/api/jobs/${JOB_ID}`, async (route) => {
+    const allDetailRequests = (url: URL) => url.pathname === `/api/jobs/${JOB_ID}`;
+    await page.route(allDetailRequests, async (route) => {
       if (state.completeCalls > 0) jobReloadsAfterComplete += 1;
       await route.fallback();
     });
@@ -348,7 +399,7 @@ test.describe("Review lifecycle (WP3-A)", () => {
     await expect(page.getByTestId("gbc-review-completed-summary")).toContainText("已完成复核");
     expect(state.completeCalls).toBe(1);
     expect(jobReloadsAfterComplete).toBe(0);
-    await page.unroute(`**/api/jobs/${JOB_ID}`);
+    await page.unroute(allDetailRequests);
 
     // 4. 刷新之后"已完成复核"仍然是持久化事实（本轮的立项缺陷就是这个）
     await page.reload();
