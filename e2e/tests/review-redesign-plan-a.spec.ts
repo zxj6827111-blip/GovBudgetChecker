@@ -1,9 +1,4 @@
-import { mkdirSync } from "node:fs";
-import path from "node:path";
 import { expect, test, type Page } from "../../app/node_modules/playwright/test";
-
-const SCREENSHOT_DIR =
-  "/Users/zhangxingjin/.gemini/antigravity/brain/db1e15b4-efcc-4680-8cdd-824f5eedaae4/scratch";
 
 const sessionCookie = {
   name: "gbc_session",
@@ -554,7 +549,6 @@ async function installPlanAMocks(page: Page) {
 
 test.describe("Plan A 人工复核 1:1 还原与全流程验收", () => {
   test.beforeEach(async ({ context }) => {
-    mkdirSync(SCREENSHOT_DIR, { recursive: true });
     await context.addCookies([sessionCookie]);
   });
 
@@ -568,7 +562,7 @@ test.describe("Plan A 人工复核 1:1 还原与全流程验收", () => {
     await expect(page.getByTestId("gbc-review-tab-batch")).toBeVisible();
     await expect(page.getByTestId("gbc-review-list-row-job-pa-1")).toContainText("严重 1");
     await expect(page.getByTestId("gbc-review-list-row-job-pa-1")).toContainText("0/5");
-    await page.screenshot({ path: path.join(SCREENSHOT_DIR, "review-list-1280.png") });
+    await page.screenshot({ path: test.info().outputPath("review-list-1280.png") });
 
     // Worklist tab shows batchable count badge; row click opens right preview drawer
     await expect(page.getByTestId("gbc-review-tab-batch-count")).toContainText("1");
@@ -577,7 +571,7 @@ test.describe("Plan A 人工复核 1:1 还原与全流程验收", () => {
     await expect(page.getByTestId("gbc-review-preview-drawer")).toContainText("2026年 · 预算公开 · 16 页");
     await expect(page.getByTestId("gbc-review-preview-drawer")).toContainText("涉及页码：P3 P5 P6 P8");
     await expect(page.getByTestId("gbc-review-preview-drawer")).toContainText("三公经费合计不等于三项之和");
-    await page.screenshot({ path: path.join(SCREENSHOT_DIR, "review-preview-1280.png") });
+    await page.screenshot({ path: test.info().outputPath("review-preview-1280.png") });
     await page.keyboard.press("Escape");
     await expect(page.getByTestId("gbc-review-preview-drawer")).toHaveCount(0);
 
@@ -606,7 +600,7 @@ test.describe("Plan A 人工复核 1:1 还原与全流程验收", () => {
     await page.getByTestId("gbc-review-pdf-fit-page").click();
     await page.getByTestId("gbc-review-pdf-fit-width").click();
 
-    await page.screenshot({ path: path.join(SCREENSHOT_DIR, "workbench-1280x720.png") });
+    await page.screenshot({ path: test.info().outputPath("workbench-1280x720.png") });
 
     // 3. Hotkeys: '?' modal + Esc
     await page.keyboard.press("Shift+?");
@@ -660,7 +654,7 @@ test.describe("Plan A 人工复核 1:1 还原与全流程验收", () => {
     await page.waitForTimeout(150);
     const overflow1536 = await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth);
     expect(overflow1536).toBe(true);
-    await page.screenshot({ path: path.join(SCREENSHOT_DIR, "workbench-1536x864.png") });
+    await page.screenshot({ path: test.info().outputPath("workbench-1536x864.png") });
   });
 
   test("跨材料同类问题批量忽略：严重/较重禁用批量，一般/轻微支持跨材料批处理与撤回", async ({ page }) => {
@@ -671,7 +665,7 @@ test.describe("Plan A 人工复核 1:1 还原与全流程验收", () => {
     await page.getByTestId("gbc-review-tab-batch").click();
     await expect(page.getByTestId("gbc-review-batch-tab")).toBeVisible();
     await expect(page.getByTestId("gbc-review-batch-locked-R-CRIT")).toBeVisible();
-    await page.screenshot({ path: path.join(SCREENSHOT_DIR, "review-batch-1280.png") });
+    await page.screenshot({ path: test.info().outputPath("review-batch-1280.png") });
 
     // R-MED group allows select all -> batch ignore -> Undo via Z hotkey
     await page.getByTestId("gbc-review-batch-select-group-R-MED").click();
