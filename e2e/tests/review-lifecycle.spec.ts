@@ -389,7 +389,8 @@ test.describe("Review lifecycle (WP3-A)", () => {
 
     // 3. 完成复核打开确认弹窗并显式提交到后端（不重复拉取 10MB+ 的旧任务详情）
     let jobReloadsAfterComplete = 0;
-    await page.route(`**/api/jobs/${JOB_ID}`, async (route) => {
+    const allDetailRequests = (url: URL) => url.pathname === `/api/jobs/${JOB_ID}`;
+    await page.route(allDetailRequests, async (route) => {
       if (state.completeCalls > 0) jobReloadsAfterComplete += 1;
       await route.fallback();
     });
@@ -398,7 +399,7 @@ test.describe("Review lifecycle (WP3-A)", () => {
     await expect(page.getByTestId("gbc-review-completed-summary")).toContainText("已完成复核");
     expect(state.completeCalls).toBe(1);
     expect(jobReloadsAfterComplete).toBe(0);
-    await page.unroute(`**/api/jobs/${JOB_ID}`);
+    await page.unroute(allDetailRequests);
 
     // 4. 刷新之后"已完成复核"仍然是持久化事实（本轮的立项缺陷就是这个）
     await page.reload();

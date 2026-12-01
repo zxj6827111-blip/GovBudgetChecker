@@ -24,6 +24,11 @@ export function reviewJobReadPath(
   return `/api/jobs/${encodeURIComponent(jobId)}${query.size ? `?${query}` : ""}`;
 }
 
+export function unfinishedCheckPath(jobId: string, historyRevision: string | undefined, revision: string, checkId: string) {
+  const path = reviewJobReadPath(jobId, historyRevision, "diagnostics", revision);
+  return `${path}&${new URLSearchParams({ check_id: checkId })}`;
+}
+
 export function mapReviewEvidence(detail: JobDetailRecord, evidence: ReviewEvidence, issueId: string) {
   const { container, bucket, item } = evidence;
   if (evidence.analysis_revision !== detail.analysis_revision || String(item.id) !== issueId) {

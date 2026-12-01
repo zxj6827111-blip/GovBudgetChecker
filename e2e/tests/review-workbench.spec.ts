@@ -832,7 +832,7 @@ test.describe("Review workbench (Task 6)", () => {
     const workflowIssuesState: MockOptions["workflowIssuesState"] = {};
     await page.context().addCookies([sessionCookie]);
     await installReviewWorkbenchMocks(page, { reportYear: 2026, workflowUpdates, workflowIssuesState });
-    await page.route(`**/api/jobs/${nextJob}`, (route) => route.fulfill({
+    await page.route(url => url.pathname === `/api/jobs/${nextJob}`, (route) => route.fulfill({
       contentType: "application/json",
       body: JSON.stringify({ ...buildJobDetail({ reportYear: 2026, workflowUpdates, workflowIssuesState }), job_id: nextJob }),
     }));
@@ -881,7 +881,7 @@ test.describe("Review workbench (Task 6)", () => {
     // 为 null 的场景——Playwright 的路由匹配是"后注册的先尝试"，因此更具体的
     // 覆盖路由必须在通用路由之后注册，才能真正生效覆盖掉通用响应。
     await installReviewWorkbenchMocks(page, { reportYear: 2026, workflowUpdates, workflowIssuesState });
-    await page.route(`**/api/jobs/${JOB_ID}`, async (route) => {
+    await page.route(url => url.pathname === `/api/jobs/${JOB_ID}`, async (route) => {
       const detail = buildJobDetail({ reportYear: 2026, workflowUpdates, workflowIssuesState });
       await route.fulfill({
         status: 200,

@@ -50,8 +50,8 @@ import type { Problem } from "@/lib/mock";
 import { describeBlockers, invalidationReasonLabel } from "@/lib/reviewLifecyclePresentation";
 import type { JobDetailRecord, StructuredIngestRecord } from "@/lib/uiAdapters";
 import { invalidateReviewWorklist, resetReviewWorklistDataCache } from "@/lib/reviewWorklistEvents";
-import { describeReviewReadError, readReviewJson, invalidateReviewReads } from "@/lib/reviewReadRequests";
-import { mapReviewEvidence, reviewJobReadPath, type ReviewEvidence } from "@/lib/reviewDetail";
+import { describeReviewReadError, readReviewJson, invalidateReviewReads, ReviewReadError } from "@/lib/reviewReadRequests";
+import { mapReviewEvidence, reviewJobReadPath, unfinishedCheckPath, type ReviewEvidence } from "@/lib/reviewDetail";
 import { reviewDetailPath, safeReviewReturnPath } from "./reviewListAdapters";
 import { selectCorrectionTargets } from "../../../lib/textCorrectionTargets";
 import { ReviewDetailNavigation, type ReviewSequenceInfo } from "./ReviewDetailNavigation";
@@ -664,11 +664,6 @@ export function ReviewWorkbenchPage({
     return result;
   }, [workflowIssues]);
 
-  const statusCounts = useMemo(
-    () => computeWorkflowStatusCounts(problems, workflowIssues),
-    [problems, workflowIssues],
-  );
-
   const aiScope = useMemo<AiScopeView | undefined>(() => {
     if (!detail || !detail.result) return undefined;
     const meta = detail.result.meta && typeof detail.result.meta === "object" && !Array.isArray(detail.result.meta)
@@ -744,6 +739,20 @@ export function ReviewWorkbenchPage({
     () => summaryMode ? diagnostics?.items : extractReviewDiagnostics(detail),
     [detail, diagnostics?.items, summaryMode],
   );
+  const loadUnfinishedCheckDetail = useCallback(async (checkId: string, signal: AbortSignal) => {
+    if (!diagnosticRevision) throw new ReviewReadError(409);
+    const response = await readReviewJson<{ analysis_revision: string; check: Record<string, unknown> }>(
+      unfinishedCheckPath(jobId, analysisRevision, diagnosticRevision, checkId), signal,
+    );
+    const current = detailRef.current;
+    if (!current || response.analysis_revision !== diagnosticRevision
+        || current.analysis_revision !== diagnosticRevision || String(response.check?.id) !== checkId) {
+      throw new ReviewReadError(409);
+    }
+    const [check] = extractReviewDiagnostics({ ...current, review_report: { diagnostics: [response.check] } });
+    if (!check) throw new ReviewReadError(404);
+    return check.message;
+  }, [analysisRevision, diagnosticRevision, jobId]);
   const unfinishedChecks = useMemo(() => extractReviewDiagnostics(detail, "unfinished_checks"), [detail]);
   const unfinishedGroups = useMemo(() => extractUnfinishedCheckGroups(detail, unfinishedChecks), [detail, unfinishedChecks]);
   const obligationAuthorityLive = Boolean(obligationBlock?.available);
@@ -856,6 +865,11 @@ export function ReviewWorkbenchPage({
       return { ...workflowStatusByIssueId, ...obligationStatusEntries(obligationBlock) };
     },
     [analysisRevision, historicalDecisions.statuses, workflowStatusByIssueId, obligationBlock],
+  );
+  // 问题卡、顶部进度和待判数量使用同一版本的决定。
+  const statusCounts = useMemo(
+    () => computeWorkflowStatusCounts(problems, reviewStatusById),
+    [problems, reviewStatusById],
   );
 
   const sourceFindings = useMemo<SourceFindingViews | undefined>(() => {
@@ -2815,9 +2829,10 @@ export function ReviewWorkbenchPage({
               />
             ) : activeTab === "checks" ? (
               <UnfinishedChecksTab
-                key={initialGroupId ?? "all"}
+                key={`${diagnosticRevision ?? "legacy"}:${initialGroupId ?? "all"}`}
                 reportKind={detail.report_kind}
                 checks={unfinishedChecks}
+                onLoadCheckDetail={summaryMode ? loadUnfinishedCheckDetail : undefined}
                 groups={unfinishedGroups}
                 initialGroupId={initialGroupId}
                 related={relatedProblems}

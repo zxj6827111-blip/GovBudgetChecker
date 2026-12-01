@@ -1,6 +1,7 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { describeReviewReadError } from "@/lib/reviewReadRequests";
 import type { Problem } from "../../../lib/mock";
 import {
   isProblemSubjectBound,
@@ -94,8 +95,56 @@ export function resolveGroupMode(
   return "notice_only";
 }
 
+type LoadCheckDetail = (checkId: string, signal: AbortSignal) => Promise<string>;
+
+function UnfinishedCheckDescription({
+  check,
+  reportKind,
+  onLoad,
+}: {
+  check: ReviewDiagnosticItem;
+  reportKind?: string | null;
+  onLoad?: LoadCheckDetail;
+}) {
+  const controllerRef = useRef<AbortController | null>(null);
+  const [request, setRequest] = useState<{ loading?: boolean; error?: string; message?: string }>({});
+  useEffect(() => () => controllerRef.current?.abort(), []);
+  async function load() {
+    if (!onLoad) return;
+    controllerRef.current?.abort();
+    const controller = new AbortController();
+    controllerRef.current = controller;
+    setRequest({ loading: true });
+    try {
+      const message = await onLoad(check.id, controller.signal);
+      if (!controller.signal.aborted) setRequest({ message });
+    } catch (error) {
+      if (!controller.signal.aborted) setRequest({ error: describeReviewReadError(error) });
+    }
+  }
+
+  return (
+    <>
+      <p className="mt-1 whitespace-pre-line text-xs leading-relaxed text-slate-600">
+        {readableObligationReason(
+          (request.message ?? check.message).split(/[；;]\s*结构[：:]/u, 1)[0],
+          reportKind && reportKind !== "unknown" ? reportKind : check.title,
+        )}
+      </p>
+      {check.hasMoreDetail && onLoad && request.message === undefined ? (
+        <button type="button" className="mt-1 text-xs text-primary-700 underline" disabled={request.loading}
+          data-testid={`gbc-unfinished-check-detail-${check.id}`} onClick={() => void load()}>
+          {request.loading ? "正在读取…" : request.error ? "重试读取完整说明" : "查看完整说明"}
+        </button>
+      ) : null}
+      {request.error ? <p role="alert" className="text-xs text-warning-800">{request.error}</p> : null}
+    </>
+  );
+}
+
 export function UnfinishedChecksTab({
   checks,
+  onLoadCheckDetail,
   groups,
   initialGroupId,
   related,
@@ -108,6 +157,7 @@ export function UnfinishedChecksTab({
   reportKind,
 }: {
   checks: ReviewDiagnosticItem[];
+  onLoadCheckDetail?: LoadCheckDetail;
   groups: UnfinishedCheckGroup[];
   initialGroupId: string | null;
   related: Map<string, Problem[]>;
@@ -379,12 +429,9 @@ export function UnfinishedChecksTab({
                 <li key={check.id} className="py-1.5">
                   <details open={groupChecks.length === 1}>
                     <summary className="cursor-pointer text-sm">{check.title}</summary>
-                    <p className="mt-1 whitespace-pre-line text-xs leading-relaxed text-slate-600">
-                      {readableObligationReason(
-                        check.message.split(/[；;]\s*结构[：:]/u, 1)[0],
-                        reportKind && reportKind !== "unknown" ? reportKind : check.title,
-                      )}
-                    </p>
+                    {open ? (
+                      <UnfinishedCheckDescription check={check} reportKind={reportKind} onLoad={onLoadCheckDetail} />
+                    ) : null}
                   </details>
                 </li>
               ))}

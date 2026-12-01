@@ -487,6 +487,7 @@ async def get_job_detail(
     expected_revision: Optional[str] = None,
     issue_id: Optional[str] = None,
     cursor: Optional[str] = None,
+    check_id: Optional[str] = None,
 ):
     started = time.perf_counter()
     for_workbench = view in {"summary", "evidence", "diagnostics"}
@@ -604,10 +605,17 @@ async def get_job_detail(
         if projection is None:
             raise HTTPException(404, "issue reference not found in this analysis version")
     elif view == "diagnostics":
-        try:
-            projection = await run_in_threadpool(review_detail.review_diagnostics, payload, cursor)
-        except ValueError as error:
-            raise HTTPException(409, "diagnostics cursor no longer valid") from error
+        if check_id is not None:
+            if not check_id.strip() or len(check_id) > 512 or cursor:
+                raise HTTPException(422, "a valid check reference is required")
+            projection = review_detail.unfinished_check_detail(payload, check_id)
+            if projection is None:
+                raise HTTPException(404, "unfinished check not found in this analysis version")
+        else:
+            try:
+                projection = await run_in_threadpool(review_detail.review_diagnostics, payload, cursor)
+            except ValueError as error:
+                raise HTTPException(409, "diagnostics cursor no longer valid") from error
     else:
         if not analysis_revision and not structured_revision:
             if "_review_structured_sidecar" in payload:

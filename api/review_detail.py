@@ -3,7 +3,8 @@
 import re
 from collections.abc import Mapping
 from hashlib import blake2s
-from itertools import islice
+from itertools import chain, islice
+from math import isfinite
 
 from src.schemas.review_report import review_queue_counts, review_report_counts
 
@@ -163,6 +164,48 @@ def _diagnostic_summary(item):
     return result
 
 
+def _unfinished_check_summary(item, *, include_boxes=False):
+    """提供分组、计数与关联所需的短记录，避免同一页的操作数反复出现在首屏。"""
+    summary = _limit_fields(_pick(item, """
+        id record_type code title message detail reason location table_code obligation_id
+        page page_number pages page_numbers cause_kind root_issue_ids suggestion recommended_action
+    """), "message detail reason suggestion", 500)
+    if "location" in summary:
+        summary["location"] = _pick(summary["location"], "page table")
+    operands = _records(item.get("missing_operands"))
+    cells = _records(item.get("cells"))
+    # 主定位取首个 cell，先保留该位置，再压缩同页数量可能很大的操作数。
+    first_cell = next((ref for ref in cells if _page({"page": ref.get("page")}) > 0), None)
+    if first_cell is not None:
+        summary["first_cell_page"] = first_cell["page"]
+    pages = {}
+    boxes = {}
+    for ref in chain(cells, operands):
+        raw_page = ref.get("page") if ref.get("page") is not None else ref.get("physical_page")
+        page = _page({"page": raw_page})
+        if page <= 0 or not page.is_integer():
+            continue
+        page = int(page)
+        pages.setdefault(page, {"page": page})
+        bbox = ref.get("bbox")
+        if include_boxes and isinstance(bbox, list) and len(bbox) == 4 and all(
+            type(coordinate) in (int, float) and isfinite(coordinate) for coordinate in bbox
+        ) and bbox[2] > bbox[0] and bbox[3] > bbox[1]:
+            boxes.setdefault((page, *bbox), {"page": page, "bbox": bbox})
+    if pages:
+        # 旧无分组的快照用这些框直接定位，保留该页原有的有效框。
+        summary["summary_evidence"] = [*pages.values(), *boxes.values()]
+    for ref in _records(item.get("blocked_by")):
+        page = _page({"page": ref.get("page")})
+        ref_page = re.search(r"第\s*(\d+)\s*页", str(ref.get("ref") or ""))
+        if page > 0 or ref_page:
+            summary["blocked_page"] = page if page > 0 else int(ref_page[1])
+            break
+    if item.get("id") and any(summary.get(key) != item.get(key) for key in ("detail", "message", "reason")):
+        summary["has_more_detail"] = True
+    return summary
+
+
 def _decision_summary(item):
     return _pick(item, "issue_id status note actor updated_at decided_at analysis_revision decision_revision inherited reason_code")
 
@@ -289,14 +332,18 @@ def review_summary(payload, structured):
                 result_summary[field] = [_issue_summary(issue) for issue in _records(records)]
 
     report_summary = _pick(report, "schema_version analysis_revision processing_summary review_summary")
-    for field in ("issues", "tips", "manual_review", "unfinished_checks"):
+    for field in ("issues", "tips", "manual_review"):
         if field in report:
-            project = {
-                "manual_review": _manual_summary, "unfinished_checks": _diagnostic_summary,
-            }.get(field, _issue_summary)
+            project = _manual_summary if field == "manual_review" else _issue_summary
             report_summary[field] = [project(item) for item in _records(report[field])]
-    if "unfinished_check_groups" in report:
-        report_summary["unfinished_check_groups"] = [_check_group(item) for item in _records(report["unfinished_check_groups"])]
+    groups = report.get("unfinished_check_groups")
+    if "unfinished_checks" in report:
+        report_summary["unfinished_checks"] = [
+            _unfinished_check_summary(item, include_boxes=not isinstance(groups, list))
+            for item in _records(report["unfinished_checks"])
+        ]
+    if isinstance(groups, list):
+        report_summary["unfinished_check_groups"] = [_check_group(item) for item in _records(groups)]
 
     summary["result"] = result_summary
     summary["review_report"] = report_summary
@@ -340,6 +387,16 @@ def _check_group(group):
     return result
 
 
+def unfinished_check_detail(payload, check_id):
+    for item in _records(_report(payload).get("unfinished_checks")):
+        if str(item.get("id") or "") == check_id:
+            check = _pick(item, "id record_type code title detail message reason table_code obligation_id")
+            if isinstance(item.get("location"), Mapping):
+                check["location"] = _pick(item["location"], "table")
+            return {"check": check}
+    return None
+
+
 def review_diagnostics(payload, cursor):
     """游标只用于实际浏览的诊断清单，固定为未完成/结构化优先、原顺序不变。"""
     items = _records(_report(payload).get("diagnostics"))
@@ -357,7 +414,10 @@ def review_diagnostics(payload, cursor):
             raise ValueError("invalid diagnostics cursor")
     end = min(offset + 40, len(items))
     return {
-        "diagnostics": [_diagnostic_summary(item) for item in items[offset:end]],
+        "diagnostics": [
+            _unfinished_check_summary(item) if item.get("record_type") == "unfinished_check"
+            else _diagnostic_summary(item) for item in items[offset:end]
+        ],
         "diagnostic_total": len(items),
         "next_cursor": f"{token}.{end}" if end < len(items) else None,
     }

@@ -205,3 +205,76 @@ def test_legacy_grouped_issues_are_resolved_for_evidence(detail_versions):
     assert review_detail.review_summary(current, {})["review_view"] == "summary"
     issue.pop("id")
     assert review_detail.review_summary(current, {})["review_view"] == "legacy"
+
+
+def test_large_unfinished_operand_lists_stay_out_of_first_screen(client, detail_versions):
+    current, _ = detail_versions
+    check = {
+        "id": "rule:large",
+        "record_type": "unfinished_check",
+        "detail": "材料未完成核对。" * 800,
+        "root_issue_ids": ["same-id"],
+        "cells": [{"page": 8, "bbox": [1, 2, 3, 4]}],
+        "missing_operands": [
+            {"physical_page": 9, "bbox": [index, 2, index + 1, 4], "raw_value": "内部原文"} for index in range(11000)
+        ],
+    }
+    current["review_report"].update(
+        unfinished_checks=[check],
+        diagnostics=[check],
+        unfinished_check_groups=[{
+            "id": "group-1", "title": "核对材料", "page": 8,
+            "check_ids": ["rule:large"], "blocking_obligation_ids": ["obligation-1"],
+            "related_issue_ids": ["same-id"], "handling_mode": "manual_required",
+            "evidence": [{"page": 8, "bbox": [1, 2, 3, 4]}],
+            "related_locations": [{"page": 9, "evidence": [{"page": 9, "bbox": [5, 6, 7, 8]}]}],
+        }],
+    )
+    headers = {"X-Session-Token": "admin"}
+    compact = client.get("/api/jobs/task?view=summary", headers=headers)
+    assert compact.status_code == 200
+    assert len(compact.content) < 10_000
+    report = compact.json()["review_report"]
+    record = report["unfinished_checks"][0]
+    assert record["id"] == "rule:large"
+    assert record["root_issue_ids"] == ["same-id"]
+    assert record["first_cell_page"] == 8
+    assert record["summary_evidence"] == [{"page": 8}, {"page": 9}]
+    assert "missing_operands" not in record
+    assert record["has_more_detail"] is True
+    group = report["unfinished_check_groups"][0]
+    assert group["blocking_obligation_ids"] == ["obligation-1"]
+    assert group["related_issue_ids"] == ["same-id"]
+    assert group["evidence"] == [{"page": 8, "bbox": [1, 2, 3, 4]}]
+    assert group["related_locations"][0]["evidence"] == [{"page": 9, "bbox": [5, 6, 7, 8]}]
+
+    base = "/api/jobs/task?view=diagnostics&expected_revision=revision-B"
+    diagnostics = client.get(base, headers=headers)
+    assert len(diagnostics.content) < 8_000
+    check_url = base + "&check_id=rule:large"
+    response = client.get(check_url, headers=headers)
+    assert response.status_code == 200
+    assert response.json()["check"]["detail"] == check["detail"]
+    assert "missing_operands" not in response.json()["check"]
+    assert client.get(check_url).status_code == 401
+    assert client.get(check_url, headers={"X-Session-Token": "other"}).status_code == 403
+    assert client.get(base + "&check_id=absent", headers=headers).status_code == 404
+    assert client.get(check_url.replace("revision-B", "revision-A"), headers=headers).status_code == 409
+    assert client.get(check_url + "&cursor=another-list", headers=headers).status_code == 422
+
+    full = client.get("/api/jobs/task?view=full", headers=headers)
+    assert len(full.json()["review_report"]["unfinished_checks"][0]["missing_operands"]) == 11000
+
+
+def test_ungrouped_legacy_checks_keep_all_distinct_original_boxes(detail_versions):
+    current, _ = detail_versions
+    references = [
+        {"page": 8, "bbox": [1, 2, 3, 4]},
+        {"page": 8, "bbox": [3, 4, 5, 6]},
+        {"page": 9, "bbox": [5, 6, 7, 8]},
+    ]
+    current["review_report"]["unfinished_checks"] = [{
+        "id": "legacy-check", "cells": [references[0]], "missing_operands": references + references,
+    }]
+    compact = review_detail.review_summary(current, {})["review_report"]["unfinished_checks"][0]
+    assert [ref for ref in compact["summary_evidence"] if ref.get("bbox")] == references
