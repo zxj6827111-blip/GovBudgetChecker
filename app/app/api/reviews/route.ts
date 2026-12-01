@@ -1,3 +1,4 @@
+import { jsonBodyResponse } from "@/lib/largeJsonResponse";
 import { NextRequest, NextResponse } from "next/server";
 
 import { apiBase } from "@/lib/apiBase";
@@ -40,7 +41,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       headers: auth.headers,
     });
     const text = await response.text();
-    return new NextResponse(text, {
+    return jsonBodyResponse(request, text, {
       status: response.status,
       headers: {
         "Content-Type": response.headers.get("content-type") ?? "application/json",

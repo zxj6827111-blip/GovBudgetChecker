@@ -1,3 +1,4 @@
+import { jsonDataResponse } from "@/lib/largeJsonResponse";
 import { NextRequest, NextResponse } from "next/server";
 import { apiBase } from "@/lib/apiBase";
 import { fetchWithTimeout } from "@/lib/fetchWithTimeout";
@@ -7,7 +8,7 @@ import { LocalDataError, getLocalStructuredIngest } from "@/lib/localData";
 export const dynamic = "force-dynamic";
 
 export async function GET(
-  _request: NextRequest,
+  request: NextRequest,
   { params }: { params: Promise<{ job_id: string }> }
 ) {
   const auth = await requireBackendAuthHeaders();
@@ -29,7 +30,7 @@ export async function GET(
       data = { raw: text };
     }
     if (res.ok) {
-      return NextResponse.json(data, { status: res.status });
+      return jsonDataResponse(request, data, { status: res.status });
     }
   } catch (error) {
     console.error("Failed to fetch structured ingest payload:", error);
@@ -37,7 +38,7 @@ export async function GET(
 
   try {
     const localData = await getLocalStructuredIngest((await params).job_id);
-    return NextResponse.json(localData, { status: 200 });
+    return jsonDataResponse(request, localData, { status: 200 });
   } catch (error) {
     if (error instanceof LocalDataError) {
       return NextResponse.json({ detail: error.message }, { status: error.status });
