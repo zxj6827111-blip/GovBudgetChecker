@@ -3541,6 +3541,7 @@ def get_job_status_payload(
     include_review_report: bool = True,
     enrich_pdf: bool = True,
     copy_result: bool = True,
+    for_workbench: bool = False,
 ) -> Dict[str, Any]:
     """Read job status payload by id."""
     job_dir = resolve_job_dir(job_id)
@@ -3577,6 +3578,10 @@ def get_job_status_payload(
         structured = read_structured_ingest_payload(job_dir)
         if structured:
             payload.setdefault("structured_ingest", structured)
+        if for_workbench:
+            # 旧工作台在无快照绑定时优先读侧车。投影复用这次文件读取，
+            # 同时保留报告构建所用的原始嵌入值。
+            payload["_review_structured_sidecar"] = structured
         payload = _lift_result_payload(payload, copy_values=copy_result)
         if use_fast_cache:
             post_cache_key = _workflow_payload_cache_key(job_dir)
@@ -3623,7 +3628,9 @@ def get_job_status_payload(
                 pass
             from src.schemas.review_report import build_review_report
 
-            payload["review_report"] = build_review_report(payload)
+            payload["review_report"] = (
+                build_review_report(payload, for_workbench=True) if for_workbench else build_review_report(payload)
+            )
         return payload
     except Exception as e:
         raise HTTPException(

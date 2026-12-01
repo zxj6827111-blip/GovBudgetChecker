@@ -134,6 +134,11 @@ export interface ReviewInfoPanelProps {
   focusSection?: "ai" | null;
   /** 技术诊断与未完成检查明细（v3）。 */
   diagnostics?: ReviewDiagnosticItem[];
+  diagnosticsLoading?: boolean;
+  diagnosticsError?: string;
+  onRetryDiagnostics?: () => void;
+  diagnosticTotal?: number;
+  onMoreDiagnostics?: () => void;
   /** 点击诊断页码跳转到左侧 PDF 原文对应页。 */
   onJumpToPage?: (page: number, item: ReviewDiagnosticItem) => void;
 }
@@ -153,6 +158,11 @@ export function ReviewInfoPanel({
   onRecheck,
   focusSection = null,
   diagnostics = [],
+  diagnosticsLoading,
+  diagnosticsError,
+  onRetryDiagnostics,
+  diagnosticTotal,
+  onMoreDiagnostics,
   onJumpToPage,
 }: ReviewInfoPanelProps) {
   const aiSectionRef = useRef<HTMLElement>(null);
@@ -226,9 +236,13 @@ export function ReviewInfoPanel({
             <p>当前没有未完成的检查义务；完整覆盖状态以报告处理摘要为准。</p>
           )}
           <p className="mt-1 text-xs text-slate-500">这是整体检查覆盖度，与 AI 文字检查是否执行完成分开记录。</p>
+          {diagnosticsLoading ? <p role="status">正在读取检查明细…</p> : null}
+          {diagnosticsError ? (
+            <p role="alert">{diagnosticsError} <button type="button" className="underline" onClick={onRetryDiagnostics}>重试</button></p>
+          ) : null}
           {diagnostics.length > 0 ? (
             <div className="mt-3 space-y-2" data-testid="gbc-review-diagnostics-list">
-              <div className="text-xs font-medium text-slate-700">具体未完成项与技术说明（{diagnostics.length} 项）</div>
+              <div className="text-xs font-medium text-slate-700">具体未完成项与技术说明（{diagnosticTotal ?? diagnostics.length} 项）</div>
               <ul className="space-y-1.5">
                 {[
                   ...diagnostics.filter((item) => item.recordType === "unfinished_check" || item.recordType === "structured_review"),
@@ -263,6 +277,9 @@ export function ReviewInfoPanel({
                   </li>
                 ))}
               </ul>
+              {onMoreDiagnostics && !diagnosticsError ? (
+                <button type="button" className={BUTTON} disabled={diagnosticsLoading} onClick={onMoreDiagnostics}>读取更多检查明细</button>
+              ) : null}
             </div>
           ) : null}
         </section>

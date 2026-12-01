@@ -1480,9 +1480,9 @@ export function toUiProblems(detail: JobDetailRecord, options: { includeEvidence
       const groupedDetailSums = Array.isArray(rawLocation.detail_sum_checks) && rawLocation.detail_sum_checks.length > 1;
       const baseTitle = groupedDetailSums ? title : String(display.summary ?? issue.rule_name ?? title).trim() || title;
       const snippet = String(evidence?.quote ?? evidence?.text_snippet ?? evidence?.text ?? issue.text_snippet ?? "").trim();
-      const firstRefQuote = Array.isArray(rawLocation.table_refs)
+      const firstRefQuote = (Array.isArray(rawLocation.table_refs)
         ? rawLocation.table_refs.filter(isRecord).map((r) => String(r.quote ?? r.span ?? "").trim()).find(Boolean)
-        : undefined;
+        : undefined) || (typeof rawLocation.summary_table_quote === "string" ? rawLocation.summary_table_quote : undefined);
       const issueRuleId = String(issue.rule_id ?? issue.rule ?? "");
       const issueTableCode = String(rawLocation.table_code ?? "").trim();
       const issueIsBudget = isDocBudget || /^BUD[-_]/i.test(issueRuleId) || /^BUD_/i.test(issueTableCode);
