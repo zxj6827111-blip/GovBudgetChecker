@@ -4,6 +4,7 @@ import type { Problem } from "../lib/mock";
 import type { JobDetailRecord, JobSummaryRecord } from "../lib/uiAdapters";
 import {
   computeOverlayBoxAtScale,
+  computePdfPrefetchPages,
   computeWorkflowStatusCounts,
   workflowViewForJob,
   countFormalProblems,
@@ -12,12 +13,17 @@ import {
   extractCheckSubject,
   extractFindingVersions,
   extractTotalPageCount,
+  formatCompleteButtonLabel,
   formatMetadataReportKind,
   formatMetadataYear,
   formatVersionList,
   isProblemDegraded,
+  isAiCandidateProblem,
+  canReviewProblem,
+  effectiveDisplaySeverity,
   resolveProblemTargetPage,
   shouldDrawProblemOverlay,
+  computeSiblingBadgeOffsets,
   resolveWorkbenchHeaderBadge,
   sortProblemsForReview,
   ThumbnailLoadScheduler,
@@ -388,6 +394,8 @@ function runSyncAssertions(): void {
 
   assert.equal(formatMetadataReportKind("budget"), "部门预算");
   assert.equal(formatMetadataReportKind("final"), "部门决算");
+  assert.equal(formatMetadataReportKind("final", "unit"), "单位决算", "单位材料不得显示成部门决算");
+  assert.equal(formatMetadataReportKind("budget", "unit"), "单位预算", "单位材料不得显示成部门预算");
   assert.equal(formatMetadataReportKind("unknown"), "未识别到", "REGRESSION: 类型未识别到必须显示'未识别到'，不得猜测成具体类型");
   assert.equal(formatMetadataReportKind(undefined), "未识别到");
 
@@ -513,6 +521,123 @@ async function main(): Promise<void> {
   await testLazyLoadDoesNotFetchUnrequestedPages();
   await testFailedPageIsCachedAsErrorNotRetriedInLoop();
   runSyncAssertions();
+  const offsets = computeSiblingBadgeOffsets([
+    { id: "m1", box: { leftPct: 12.0, topPct: 18.0 } },
+    { id: "m2", box: { leftPct: 12.2, topPct: 18.1 } },
+    { id: "m3", box: { leftPct: 12.1, topPct: 18.0 } },
+    { id: "m4", box: { leftPct: 45.0, topPct: 60.0 } },
+  ]);
+  assert.equal(offsets.get("m1"), 0);
+  assert.equal(offsets.get("m2"), 22);
+  assert.equal(offsets.get("m3"), 44);
+  assert.equal(offsets.get("m4"), 0);
+
+  const prefetchOrder = computePdfPrefetchPages({
+    currentPage: 5,
+    totalPages: 40,
+    highlightedProblemId: "p2",
+    extraEvidencePages: [14],
+    pageMarkers: [
+      { problem: { id: "p1", page: 2 }, status: "pending" },
+      { problem: { id: "p2", page: 5 }, status: "pending" },
+      { problem: { id: "p3", page: 28 }, status: "pending" },
+      { problem: { id: "p4", page: 19 }, status: "confirmed" },
+      { problem: { id: "p5", page: 33 }, status: "pending" },
+      { problem: { id: "p6", page: 99 }, status: "pending" },
+      { problem: { id: "p7", page: 5 }, status: "pending" },
+    ],
+    limit: 10,
+  });
+  assert.deepEqual(prefetchOrder, [28, 33, 2, 14, 6, 4]);
+  assert.deepEqual(
+    computePdfPrefetchPages({
+      currentPage: 1,
+      totalPages: 1,
+      pageMarkers: [{ problem: { id: "p1", page: 1 }, status: "pending" }],
+    }),
+    [],
+  );
+
+  assert.equal(
+    formatCompleteButtonLabel({ reviewBusy: true, completed: false, requiredPending: 2, manualCheckPending: 1 }),
+    "提交中…",
+  );
+  assert.equal(
+    formatCompleteButtonLabel({ reviewBusy: false, completed: true, requiredPending: 0, manualCheckPending: 0 }),
+    "重新复核",
+  );
+  assert.equal(
+    formatCompleteButtonLabel({ reviewBusy: false, completed: false, requiredPending: 3, manualCheckPending: 2 }),
+    "完成本份（剩 3 条 + 2 处核对）",
+  );
+  assert.equal(
+    formatCompleteButtonLabel({ reviewBusy: false, completed: false, requiredPending: 3, manualCheckPending: 0 }),
+    "完成本份（还剩 3 条）",
+  );
+  assert.equal(
+    formatCompleteButtonLabel({ reviewBusy: false, completed: false, requiredPending: 0, manualCheckPending: 1 }),
+    "完成本份（还剩 1 处待核对）",
+  );
+  assert.equal(
+    formatCompleteButtonLabel({ reviewBusy: false, completed: false, requiredPending: 0, manualCheckPending: 0 }),
+    "完成本份",
+  );
+
+  // --- 方案 B：大模型独立分区、可确认判定与原始严重度还原 ----------------
+  const makeTestProblem = (overrides: Partial<Problem>): Problem => ({
+    id: "p",
+    ruleId: "R",
+    title: "t",
+    severity: "manual_review",
+    category: "cat",
+    description: "d",
+    suggestion: "s",
+    snippet: "q",
+    evidenceImage: "",
+    status: "pending",
+    source: "ai",
+    ...overrides,
+  });
+
+  const aiHigh = makeTestProblem({
+    id: "ai-high",
+    manualReviewType: "ai_candidate",
+    originalSeverity: "high",
+    evidenceStatus: "complete",
+  });
+  const aiDegraded = makeTestProblem({
+    id: "ai-degraded",
+    manualReviewType: "ai_candidate",
+    originalSeverity: "high",
+    evidenceStatus: "degraded_missing_evidence",
+  });
+  const tipItem = makeTestProblem({
+    id: "tip-1",
+    source: "rule",
+    severity: "info",
+  });
+  const formalRule = makeTestProblem({
+    id: "rule-formal",
+    source: "rule",
+    severity: "high",
+    evidenceStatus: "complete",
+  });
+
+  assert.equal(isAiCandidateProblem(aiHigh), true);
+  assert.equal(canReviewProblem(aiHigh), true);
+  assert.equal(effectiveDisplaySeverity(aiHigh), "high");
+
+  // 证据不足被降级的 AI 发现仍留在底部「仅供参考」，不得升格到 AI 独立分区。
+  assert.equal(isAiCandidateProblem(aiDegraded), false);
+  assert.equal(canReviewProblem(aiDegraded), false);
+  assert.equal(effectiveDisplaySeverity(aiDegraded), "manual_review");
+
+  assert.equal(isAiCandidateProblem(tipItem), false);
+  assert.equal(canReviewProblem(tipItem), false);
+  assert.equal(isAiCandidateProblem(formalRule), false);
+  assert.equal(canReviewProblem(formalRule), true);
+  assert.equal(effectiveDisplaySeverity(formalRule), "high");
+
   console.log("reviewWorkbenchAdapters.test.ts passed");
 }
 

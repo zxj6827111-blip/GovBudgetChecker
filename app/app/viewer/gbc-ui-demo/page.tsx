@@ -483,11 +483,13 @@ function materialSubjectLabel(job: MaterialSource): string {
   const docType = String(job.doc_type ?? "").toLowerCase();
   if (/单位预算|单位决算|单位公开|单位/.test(filename)) return "单位";
   if (/部门预算|部门决算|部门公开|（部门）|\(部门\)|部门/.test(filename)) return "部门";
-  if (/unit|单位/.test(docType)) return "单位";
-  if (/dept|department|部门/.test(docType)) return "部门";
   if (/本级/.test(filename)) return "单位";
+  // 组织层级是归档事实，优先于 doc_type：dept_final/dept_budget 是统一技术枚举，
+  // 单位材料同样使用它，不能据此把单位判成部门。
   if (job.organization_level === "department") return "部门";
   if (job.organization_level === "unit") return "单位";
+  if (/unit|单位/.test(docType)) return "单位";
+  if (/dept|department|部门/.test(docType)) return "部门";
   return "主体待识别";
 }
 

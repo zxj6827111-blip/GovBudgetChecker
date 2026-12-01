@@ -83,6 +83,10 @@ def test_same_blank_field_with_same_claim_in_two_places_is_one_item_with_two_ori
     grouped = deduplicate_native_issues([first,second],doc)
     assert len(grouped) == 1 and len(grouped[0].location['table_refs']) == 2
     assert len(grouped[0].location['check_relation_ids']) == 2
+    operands = grouped[0].location['native_blank_operands']
+    assert {ref['relation_id'] for ref in operands} == {'claim:one', 'claim:two'}
+    assert len({ref['operand_id'] for ref in operands}) == 2
+    assert len(grouped[0].location['native_blank_sources']) == 1  # 物理格仍只展示一份。
     finding = _issue_to_dict(grouped[0],1,doc)
     bind_rule_sources({'rule_findings':[finding]},page_texts=doc.page_texts,
                       source_file_hash=doc.fact_context.file_hash,artifact=doc.parse_artifact,

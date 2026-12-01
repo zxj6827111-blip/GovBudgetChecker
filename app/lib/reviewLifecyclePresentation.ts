@@ -91,8 +91,7 @@ export function blockerLabel(code: string, count?: number | null): string {
     return `还有 ${n} 项问题标记为待复核`;
   }
   if (key === "blocking_obligations" && hasCount) {
-    // 补核已并入「必须处理」：告诉用户**去哪里**处理，而不只是"不能完成"。
-    return `本次分析还有 ${n} 项内部检查未完成（技术处理范围，不影响已展示问题的复核）`;
+    return `还有 ${n} 项内部检查未完成，需人工核对后才能完成本份`;
   }
 
   return (

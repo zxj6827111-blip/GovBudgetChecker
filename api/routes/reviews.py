@@ -36,6 +36,7 @@ import logging
 from typing import Any, Callable, Awaitable, Optional
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request
+from starlette.concurrency import run_in_threadpool
 
 from api import material_access, runtime
 from api.auth_utils import require_login, user_can_access_job
@@ -48,12 +49,16 @@ from src.schemas.review_lifecycle import (
     ReviewLifecycleResponse,
     ReviewMutationResponse,
 )
-from src.services import review_context_query, review_lifecycle_service
+from src.services import review_batch_query, review_context_query, review_lifecycle_service
 from src.services.audit_log import append_audit_event
 from src.services.material_detail_query_service import MaterialDetailQueryService
 from src.schemas.review_worklist import ReviewWorklistResponse
 from src.services.review_worklist_query import build_worklist_counts_view, parse_worklist_filters
-from src.services.review_worklist_service import load_review_worklist, load_review_worklist_page
+from src.services.review_worklist_service import (
+    invalidate_worklist_summary_cache,
+    load_review_worklist,
+    load_review_worklist_page,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -176,7 +181,7 @@ async def get_review_by_job(
     只是不能点「完成复核」（§七十三）。开/完成接口遇到同样情形才返回 409。
     """
     _, _, user = require_login(request)
-    if not _job_access_ok(user, job_uuid):
+    if not await run_in_threadpool(_job_access_ok, user, job_uuid):
         raise HTTPException(status_code=403, detail="job access denied")
 
     data = await _with_connection(
@@ -246,11 +251,152 @@ async def get_review_worklist(request: Request) -> Any:
         ))
         return {"ok": True, "data": page_view}
 
+    sort = request.query_params.get("sort")
     data = await _with_connection(lambda conn: load_review_worklist(
         conn, jobs=jobs, visible_org_ids=scope.visible_org_ids,
-        job_accessible=_accessible, viewer=viewer,
+        job_accessible=_accessible, viewer=viewer, sort=sort,
     ))
     return ReviewWorklistResponse(data=data)
+
+
+@router.get("/api/reviews/similar-findings")
+async def get_similar_findings(
+    request: Request,
+    rule_id: str = Query(..., min_length=1),
+    exclude_job_id: Optional[str] = Query(default=None),
+    exclude_issue_id: Optional[str] = Query(default=None),
+) -> Any:
+    """查询同一检查规则下的跨材料待判定同类问题。"""
+    _, _, user = require_login(request)
+    scope = material_access.build_access_scope(user)
+
+    def _accessible(job_id: str) -> bool:
+        return _job_access_ok(user, job_id)
+
+    active_items, results_by_job = await _with_connection(
+        lambda conn: review_batch_query.load_similar_findings_rows(
+            conn,
+            jobs=[],
+            visible_org_ids=scope.visible_org_ids,
+            job_accessible=_accessible,
+            viewer=_actor(user),
+            rule_id=rule_id,
+            exclude_job_id=exclude_job_id,
+            max_other_materials=50,
+        )
+    )
+    data = await run_in_threadpool(
+        review_batch_query.collect_similar_findings,
+        active_items,
+        results_by_job,
+        rule_id=rule_id,
+        exclude_job_id=exclude_job_id,
+        exclude_issue_id=exclude_issue_id,
+        max_other_items=50,
+    )
+    return {"ok": True, "data": data}
+
+
+@router.get("/api/reviews/finding-groups")
+async def get_finding_groups(
+    request: Request,
+    summary_only: bool = Query(default=False),
+) -> Any:
+    """按 rule_id 汇总所有未完成材料中的待判定问题与历史误报统计；summary_only=true 仅返回轻量计数。"""
+    from api.routes.jobs import list_jobs
+
+    _, _, user = require_login(request)
+    scope = material_access.build_access_scope(user)
+    jobs_request = Request({**request.scope, "query_string": b""})
+    jobs = await list_jobs(jobs_request, limit=None, offset=0)
+
+    def _accessible(job_id: str) -> bool:
+        return _job_access_ok(user, job_id)
+
+    if summary_only:
+        data = await _with_connection(
+            lambda conn: review_batch_query.query_finding_groups_summary(
+                conn,
+                jobs=jobs,
+                visible_org_ids=scope.visible_org_ids,
+                job_accessible=_accessible,
+                viewer=_actor(user),
+            )
+        )
+        return {"ok": True, "data": data}
+
+    active_items, results_by_job = await _with_connection(
+        lambda conn: review_batch_query.load_non_completed_analysis_rows(
+            conn,
+            jobs=jobs,
+            visible_org_ids=scope.visible_org_ids,
+            job_accessible=_accessible,
+            viewer=_actor(user),
+        )
+    )
+    job_ids = [str(item.job_id) for item in active_items if item.job_id]
+    accessible_job_set = set(job_ids) | {
+        str(job.get("job_id") or "")
+        for job in jobs
+        if job.get("job_id") and _accessible(str(job.get("job_id") or ""))
+    }
+    pre_snaps = await run_in_threadpool(
+        review_batch_query.load_finding_groups_snapshots,
+        active_items,
+        jobs=jobs,
+        visible_org_ids=scope.visible_org_ids,
+        job_accessible=_accessible,
+    )
+    data = await run_in_threadpool(
+        review_batch_query._call_aggregate_finding_groups,
+        active_items,
+        results_by_job,
+        accessible_job_ids=accessible_job_set,
+        snapshots=pre_snaps,
+    )
+    await run_in_threadpool(
+        review_batch_query.store_finding_groups_summary_cache,
+        active_items,
+        data,
+        jobs=jobs,
+        visible_org_ids=scope.visible_org_ids,
+        job_accessible=_accessible,
+        snapshots=pre_snaps,
+    )
+    return {"ok": True, "data": data}
+
+
+@router.get("/api/reviews/false-positive-stats")
+async def get_false_positive_stats(request: Request) -> Any:
+    """返回当前用户可访问范围内各检查规则的人工误报统计（供质量管理页展示）。"""
+    from api.routes.jobs import list_jobs
+
+    _, _, user = require_login(request)
+    jobs_request = Request({**request.scope, "query_string": b""})
+    jobs = await list_jobs(jobs_request, limit=None, offset=0)
+
+    def _compute_stats() -> Any:
+        accessible_ids = {
+            str(job.get("job_id") or "")
+            for job in jobs
+            if job.get("job_id") and _job_access_ok(user, str(job.get("job_id") or ""))
+        }
+        return review_batch_query.query_false_positive_stats(accessible_ids)
+
+    data = await run_in_threadpool(_compute_stats)
+    return {"ok": True, "data": data}
+
+
+@router.get("/api/reviews/{slot_id}/preview")
+async def get_review_slot_preview(slot_id: str, request: Request) -> Any:
+    """复核清单行右侧预览抽屉的问题概要接口。"""
+    _, _, user = require_login(request)
+    await _require_slot_readable(user, slot_id)
+
+    data = await _with_connection(lambda conn: review_batch_query.query_slot_preview(conn, slot_id))
+    if data.get("job_id"):
+        _require_job_access(user, str(data["job_id"]))
+    return {"ok": True, "data": data}
 
 
 @router.get("/api/reviews/{slot_id}", response_model=ReviewLifecycleResponse)
@@ -363,6 +509,7 @@ async def decide_obligation(
                 scope_key=payload.scope_key,
             )
         )
+        invalidate_worklist_summary_cache([candidate])
     except review_lifecycle_service.ReviewLifecycleError as exc:
         append_audit_event(
             action="obligation.review",
@@ -425,6 +572,7 @@ async def _mutate(
         data = await _with_connection(
             lambda conn: handler(conn, slot_id, actor=actor, job_uuid=candidate)
         )
+        invalidate_worklist_summary_cache([candidate])
     except review_lifecycle_service.ReviewLifecycleError as exc:
         # 被门禁拒绝也要留痕：审计关心的是"谁在什么时候尝试过什么"，
         # 只记成功的动作会让"为什么这份材料一直完不成"无从追查。

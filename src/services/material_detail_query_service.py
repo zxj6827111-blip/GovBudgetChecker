@@ -62,7 +62,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from src.schemas.material_detail import (
     ANALYSIS_REASON_NO_CURRENT_VERSION,
@@ -88,6 +88,7 @@ from src.services.evidence_guard import (
     is_formal_finding,
 )
 from src.services.material_ledger_query_service import _slot_summary
+from src.utils.reporting_year import to_reporting_year
 
 #: 证据文本在详情里的截断长度。证据原文属于 `/api/jobs/{id}` 的职责，
 #: 这里只为"证据位置"提供可读片段。
@@ -461,7 +462,7 @@ class MaterialDetailQueryService:
                 row.get("jurisdiction_name")
             )
 
-            year = _int_or_none(row.get("fiscal_year"))
+            year = to_reporting_year(_int_or_none(row.get("fiscal_year")), row.get("report_kind"))
             if year is None:
                 unresolved.append(row)
                 continue
@@ -477,6 +478,7 @@ class MaterialDetailQueryService:
             years.append(
                 TimelineYearRow(
                     fiscal_year=year,
+                    reporting_year=year,
                     budget_slots=[_slot_summary(row) for row in _sort_slots(bucket["budget"])],
                     final_slots=[_slot_summary(row) for row in _sort_slots(bucket["final"])],
                     unclassified_slots=[
@@ -584,6 +586,36 @@ class MaterialDetailQueryService:
         items = [_source_item(row) for row in rows]
         items.sort(key=_source_sort_key)
         return items
+
+    async def load_current_publication_source(
+        self,
+        job_uuid: str,
+        *,
+        slot_id: Optional[str] = None,
+        document_version_id: Optional[int] = None,
+        fact_revision: Optional[str] = None,
+    ) -> Dict[str, Optional[str]]:
+        """在同一条语句中核对任务、当前版本与官网来源，避免并发切版时混读。"""
+        rows = await self._conn.fetch(
+            f"""
+            SELECT src.source_kind, src.source_url, src.published_at, src.status
+            FROM analysis_jobs j
+            JOIN fiscal_document_versions v ON {_RUN_VERSION_JOIN}
+            JOIN material_slots s ON s.id = v.slot_id AND s.current_document_version_id = v.id
+            JOIN material_sources src ON src.slot_id = s.id
+            WHERE j.job_uuid = $1
+              AND ($2::text IS NULL OR s.id::text = $2)
+              AND ($3::bigint IS NULL OR v.id = $3)
+              AND ($4::text IS NULL OR
+                   COALESCE(NULLIF(j.current_fact_revision_id, ''), j.analysis_revision::text) = $4)
+            ORDER BY src.discovered_at DESC, src.id
+            """,
+            job_uuid,
+            slot_id,
+            document_version_id,
+            fact_revision,
+        )
+        return select_best_publication_source(rows)
 
     async def slot_detail(self, slot_row: Dict[str, Any]) -> SlotDetailData:
         """槽位详情：槽位 + 当前版本 + 来源 + 当前分析。三条 SQL。
@@ -754,6 +786,33 @@ def _version_rows(rows: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
 def _source_sort_key(item: MaterialSourceItem) -> Tuple[float, str]:
     moment = item.discovered_at if isinstance(item.discovered_at, datetime) else None
     return (-(moment.timestamp() if moment else 0.0), item.source_id)
+
+
+def publication_source_fields(source: Mapping[str, Any]) -> Dict[str, Optional[str]]:
+    published_at = source.get("published_at")
+    return {
+        "source_url": _text_or_none(source.get("source_url")),
+        "published_at": (
+            published_at.isoformat() if hasattr(published_at, "isoformat") else _text_or_none(published_at)
+        ),
+    }
+
+
+def select_best_publication_source(sources: Sequence[Mapping[str, Any]]) -> Dict[str, Optional[str]]:
+    """优先采用有效官网记录；同等来源保留查询给出的时间顺序。"""
+    def rank(source: Mapping[str, Any]) -> int:
+        kind = str(source.get("source_kind") or "").strip().lower()
+        status = str(source.get("status") or "active").strip().lower()
+        fields = publication_source_fields(source)
+        if status in {"retired", "superseded"} or not any(fields.values()):
+            return 6
+        is_complete = all(fields.values())
+        if kind == "official_site":
+            return (0 if status == "active" else 2) + int(not is_complete)
+        return 4 + int(not is_complete)
+
+    best = min(sources, key=rank, default={})
+    return publication_source_fields(best if rank(best) < 6 else {})
 
 
 def _sort_slots(rows: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:

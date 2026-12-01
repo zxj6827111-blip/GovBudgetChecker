@@ -21,6 +21,7 @@ test-results/
 node_modules
 app/.next/
 app/.next-*/
+app/.tsconfig-next-*.json
 app/.npm-cache/
 app/out/
 app/tsconfig.tsbuildinfo

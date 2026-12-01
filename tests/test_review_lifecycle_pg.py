@@ -411,6 +411,145 @@ async def _sessions(schema: str, pool, slot_id: str) -> List[Dict[str, Any]]:
         return [dict(row) for row in rows]
 
 
+async def test_completed_review_preserves_publication_source_during_version_switch(review_db, monkeypatch):
+    from api import material_access
+    from api.routes import reports
+    from src.services.material_slot_service import MaterialSlotService
+
+    schema, pool = review_db
+    original_url = "https://example.org/v1.pdf"
+    new_url = "https://example.org/v2.pdf"
+    original_date = datetime(2026, 8, 10, tzinfo=timezone.utc)
+    new_date = datetime(2026, 8, 31, tzinfo=timezone.utc)
+    async with _conn(schema, pool) as reader, _conn(schema, pool) as writer:
+        ctx = await _make_reviewable_slot(reader)
+        slot_id, job_id = ctx["slot_id"], ctx["job_uuid"]
+        await MaterialSlotService(reader).record_source(
+            slot_id, source_kind="official_site", source_url=original_url, published_at=original_date,
+        )
+        await reader.execute(
+            "UPDATE analysis_jobs SET current_fact_revision_id = $2 WHERE job_uuid = $1", job_id, "fact-v1",
+        )
+        payload = {
+            "analysis_revision": "fact-v1",
+            "structured_ingest": {"document_version_id": ctx["version_id"], "material_slot": {"slot_id": slot_id}},
+        }
+        original_source = {"source_url": original_url, "published_at": original_date.isoformat()}
+        completed = await review_lifecycle_service.complete_review(reader, slot_id, actor="reviewer")
+        assert completed.session.review_result["material_source"] == original_source
+
+        async def with_reader(callback):
+            return await callback(reader)
+
+        monkeypatch.setattr(material_access, "with_connection", with_reader)
+        admin = {"is_admin": True, "username": "admin"}
+        current = await reports._load_export_obligation_review(job_id, payload, admin)
+        assert not current["is_historical"]
+        assert current["material_source"] == original_source
+
+        switched = {}
+
+        async def switch_version():
+            if switched:
+                return
+            async with writer.transaction():
+                new_version = await _insert_version(writer, slot_id=slot_id, file_hash="b" * 64, created_at=LATER)
+                new_job = await _insert_job(writer, job_uuid="job-publication-v2", version_id=new_version)
+                await _insert_result(writer, job_id=new_job)
+                service = MaterialSlotService(writer)
+                await service.bind_document_version(slot_id, new_version)
+                await writer.execute(
+                    "UPDATE material_sources SET status = 'superseded' WHERE slot_id = $1::uuid", slot_id,
+                )
+                await service.record_source(
+                    slot_id, source_kind="official_site", source_url=new_url, published_at=new_date,
+                )
+            switched["version"] = new_version
+
+        class SwitchAfterFirstRead:
+            async def fetchrow(self, sql, *args):
+                row = await reader.fetchrow(sql, *args)
+                await switch_version()
+                return row
+
+            async def fetch(self, sql, *args):
+                rows = await reader.fetch(sql, *args)
+                await switch_version()
+                return rows
+
+        async def with_switch(callback):
+            return await callback(SwitchAfterFirstRead())
+
+        # 模拟旧完成会话没有源快照，切版提交正好插在导出第一次读库之后。
+        monkeypatch.setattr(material_access, "with_connection", with_switch)
+        assert await reports._load_export_material_source(job_id, payload) == original_source
+        assert switched
+
+        monkeypatch.setattr(material_access, "with_connection", with_reader)
+        assert await reports._load_export_material_source(job_id, payload) == {
+            "source_url": None, "published_at": None,
+        }
+        assert await reports._load_export_material_source("job-publication-v2", {
+            "structured_ingest": {"document_version_id": switched["version"]},
+        }) == {"source_url": new_url, "published_at": new_date.isoformat()}
+        historical = await reports._load_export_obligation_review(job_id, payload, admin)
+        assert historical["is_historical"]
+        assert historical["material_source"] == original_source
+        assert await reports._load_export_material_source(job_id, {
+            **payload, "review_report": {"obligation_review": historical},
+        }) == original_source
+
+
+@pytest.mark.parametrize("has_version_publication_source", [False, True])
+async def test_completed_review_keeps_its_publication_source_when_slot_source_is_added_later(
+    review_db, monkeypatch, has_version_publication_source,
+):
+    from api import material_access
+    from api.routes import reports
+    from src.services.material_slot_service import MaterialSlotService
+
+    schema, pool = review_db
+    async with _conn(schema, pool) as conn:
+        ctx = await _make_reviewable_slot(conn)
+        slot_id, job_id = ctx["slot_id"], ctx["job_uuid"]
+        await conn.execute(
+            "UPDATE analysis_jobs SET current_fact_revision_id = $2 WHERE job_uuid = $1", job_id, "fact-v1",
+        )
+        payload = {
+            "analysis_revision": "fact-v1",
+            "structured_ingest": {"document_version_id": ctx["version_id"], "material_slot": {"slot_id": slot_id}},
+        }
+        expected_source = {"source_url": None, "published_at": None}
+        if has_version_publication_source:
+            expected_source = {"source_url": "https://example.org/v1.pdf", "published_at": "2026-08-10"}
+            payload.update(expected_source)
+
+        async def with_connection(callback):
+            return await callback(conn)
+
+        monkeypatch.setattr(material_access, "with_connection", with_connection)
+        completed = await review_lifecycle_service.complete_review(conn, slot_id, actor="reviewer")
+
+        async def export_source():
+            review = await reports._load_export_obligation_review(
+                job_id, payload, {"is_admin": True, "username": "admin"},
+            )
+            assert review["session_status"] == "completed"
+            return await reports._load_export_material_source(
+                job_id, {**payload, "review_report": {"obligation_review": review}},
+            )
+
+        assert await export_source() == expected_source
+        await MaterialSlotService(conn).record_source(
+            slot_id, source_kind="official_site", source_url="https://example.org/later.pdf",
+            published_at=datetime(2026, 8, 31, tzinfo=timezone.utc),
+        )
+        assert await export_source() == expected_source
+        assert completed.session.review_result["material_source"] == {
+            "source_url": None, "published_at": None,
+        }
+
+
 # ==== A / H / F：真实事务、槽位状态、刷新后仍然存在 ==========================
 
 

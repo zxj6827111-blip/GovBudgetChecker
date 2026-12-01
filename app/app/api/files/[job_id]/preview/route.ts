@@ -32,12 +32,12 @@ export async function GET(
       });
     }
 
-    const blob = await upstream.blob();
-    return new NextResponse(blob, {
+    const body = await upstream.arrayBuffer();
+    return new NextResponse(body, {
       status: 200,
       headers: {
         "Content-Type": upstream.headers.get("content-type") || "image/png",
-        "Cache-Control": upstream.headers.get("cache-control") || "no-store",
+        "Cache-Control": upstream.headers.get("cache-control") || "private, max-age=300",
       },
     });
   } catch (error: any) {

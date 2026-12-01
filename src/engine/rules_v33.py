@@ -1347,11 +1347,20 @@ class Rule:
                evidence_ids: Optional[Sequence[str]] = None) -> Issue:
         blanks = (location or {}).get("native_blank_sources") or []
         if blanks and not (location or {}).get("expenditure_context"):
-            message += "；以下原件空白格按0参与计算：" + "；".join(
-                f"第{item.get('physical_page')}页 科目{item.get('subject_code')} {item.get('subject_name') or ''}/"
-                f"{ {'basic_actual':'基本支出','project_actual':'项目支出','total_actual':'决算金额'}.get(item.get('indicator'), item.get('indicator'))}，"
-                f"依据约定{(item.get('convention') or {}).get('id')}"
-                for item in blanks)
+            conv_id = next(
+                ((item.get("convention") or {}).get("id") for item in blanks if (item.get("convention") or {}).get("id")),
+                None,
+            )
+            conv_suffix = f"（依据约定{conv_id}）" if conv_id else ""
+            if len(blanks) <= 2:
+                parts = [
+                    f"第{item.get('physical_page')}页 科目{item.get('subject_code')} {item.get('subject_name') or ''}/"
+                    f"{ {'basic_actual':'基本支出','project_actual':'项目支出','total_actual':'决算金额'}.get(item.get('indicator'), item.get('indicator'))}"
+                    for item in blanks
+                ]
+                message += "；以下原件空白格按0参与计算：" + "；".join(parts) + conv_suffix
+            else:
+                message += f"；另有{len(blanks)}处原件空白格按0参与计算（详见计算明细）{conv_suffix}"
         return Issue(
             rule=self.code,
             severity=severity or self.severity,
@@ -2952,7 +2961,13 @@ def _sum_by_func_class(table: List[List[str]], digits: int = 3) -> Dict[str, flo
     return dict(agg)
 
 _NUM_TOKEN_RE = re.compile(
-    r"(?<![\d.])([+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*(亿元|万元|元|%|％|年|年度)?(?![\d.])"
+    r"(?<![\d.])(?<!\d,)([+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*(亿元|万元|元|%|％|年|年度)?(?![\d.]|,\d)"
+)
+# 按全角逗号或非数字内部逗号切分分句，避免将 7,985.49 / 79,85.49 从逗号处劈断。
+_CLAUSE_COMMA_RE = re.compile(r"，|(?<!\d),|,(?!\d)")
+# 完整捕获连续数字词（含错位千分位、多小数点等），再交由 fiscal_lexeme 校验合法性。
+_RAW_NUM_LEXEME_RE = re.compile(
+    r"(?<![\d.])(?<!\d,)([+-]?\d(?:[\d,]*\d)?(?:\.\d+)*)\s*(亿元|万元|元|%|％|年|年度)?(?![\d.]|,\d)"
 )
 
 
@@ -2967,10 +2982,14 @@ def _get_sentence_years(sent: str) -> List[str]:
     return years
 
 
-def _extract_amount_from_segment(seg: str, keywords: List[str]) -> Optional[Tuple[Decimal, int, str]]:
-    """P1-1: Extract amount closest to keywords, scoped to the same comma-clause first."""
+def _extract_strict_amount_from_segment(seg: str, keywords: List[str]) -> Optional[StrictValue]:
+    """Extract amount closest to keywords as StrictValue, preserving invalid numeric literals."""
+    from .fiscal_lexeme import lex_numeric
+
     seg = normalize_amount_punctuation(seg)
     seg = re.sub(r"(?<=[\u3400-\u9fff])[ \t]+(?=[\u3400-\u9fff])", "", seg)
+    # 紧接金额单位的错位全角逗号（如 79，85.49 万元）统一为半角逗号以便整词校验，不拆分两段。
+    seg = re.sub(r"(?<=\d)[，﹐](?=\d+(?:\.\d+)*\s*(?:亿元|万元|元))", ",", seg)
     kw_spans: List[Tuple[int, int]] = []
     for kw in keywords:
         for m in re.finditer(re.escape(kw), seg):
@@ -2981,9 +3000,10 @@ def _extract_amount_from_segment(seg: str, keywords: List[str]) -> Optional[Tupl
     # --- Build comma-clause boundaries ---
     clause_boundaries: List[Tuple[int, int]] = []
     pos = 0
-    for part in re.split(r'[，,]', seg):
-        clause_boundaries.append((pos, pos + len(part)))
-        pos += len(part) + 1
+    for cm in _CLAUSE_COMMA_RE.finditer(seg):
+        clause_boundaries.append((pos, cm.start()))
+        pos = cm.end()
+    clause_boundaries.append((pos, len(seg)))
 
     # Clauses that contain at least one keyword span
     kw_clause_idxs: set = set()
@@ -3005,7 +3025,7 @@ def _extract_amount_from_segment(seg: str, keywords: List[str]) -> Optional[Tupl
         min_dist = 999999
         # Prefer forward direction over reverse when equal distance
         best_is_forward: bool = False
-        for m in _NUM_TOKEN_RE.finditer(seg):
+        for m in _RAW_NUM_LEXEME_RE.finditer(seg):
             raw_num, suffix = m.group(1), m.group(2)
             if suffix in ("年", "年度", "%", "％"):
                 continue
@@ -3032,18 +3052,43 @@ def _extract_amount_from_segment(seg: str, keywords: List[str]) -> Optional[Tupl
 
     # Scoped strictly to keyword-containing clauses (never borrow across clauses)
     best = _pick_best(restrict_to_kw_clauses=True)
+    if not best:
+        return None
 
-    if best:
-        raw_num, unit = best
-        val_clean = raw_num.replace(",", "")
-        scale = len(val_clean.split(".")[1]) if "." in val_clean else 0
-        unit = unit or "万元"
-        d = Decimal(val_clean)
-        if unit == "元":
-            d = d / Decimal("10000")
-        elif unit == "亿元":
-            d = d * Decimal("10000")
-        return d, scale, unit
+    raw_num, suffix = best
+    unit = suffix or "万元"
+    lexeme = lex_numeric(raw_num)
+    if lexeme.kind not in {"number", "amount"} or lexeme.value is None:
+        return StrictValue(
+            raw_text=raw_num,
+            status="invalid",
+            decimal_val=None,
+            scale_digits=0,
+            unit=unit,
+            reason=lexeme.reason or "invalid_numeric_literal",
+        )
+    val_clean = raw_num.replace(",", "")
+    scale = len(val_clean.split(".")[1]) if "." in val_clean else 0
+    d = lexeme.value
+    if unit == "元":
+        d = d / Decimal("10000")
+    elif unit == "亿元":
+        d = d * Decimal("10000")
+    return StrictValue(
+        raw_text=str(d),
+        status="valid",
+        decimal_val=d,
+        raw_decimal=lexeme.value,
+        scale_digits=scale,
+        unit=unit,
+    )
+
+
+def _extract_amount_from_segment(seg: str, keywords: List[str]) -> Optional[Tuple[Decimal, int, str]]:
+    """P1-1: Extract amount closest to keywords, scoped to the same comma-clause first."""
+    sv = _extract_strict_amount_from_segment(seg, keywords)
+    if sv is not None and sv.status == "valid" and sv.decimal_val is not None:
+        return sv.decimal_val, sv.scale_digits, sv.unit
     return None
 
 
@@ -3067,20 +3112,18 @@ def near_strict_number(
                 continue
             sub_sents = [sent]
             if len(set(years)) > 1:
-                clauses = [c.strip() for c in re.split(r"[，,]", sent) if c.strip()]
+                sent_for_split = re.sub(
+                    r"(?<=\d)[，﹐](?=\d+(?:\.\d+)*\s*(?:亿元|万元|元))",
+                    ",",
+                    normalize_amount_punctuation(sent),
+                )
+                clauses = [c.strip() for c in _CLAUSE_COMMA_RE.split(sent_for_split) if c.strip()]
                 target_clauses = [c for c in clauses if target_str in c]
                 sub_sents = target_clauses if target_clauses else [sent]
             for ss in sub_sents:
-                res = _extract_amount_from_segment(ss, keywords)
-                if res:
-                    dec, scale, unit = res
-                    return StrictValue(
-                        raw_text=str(dec),
-                        status="valid",
-                        decimal_val=dec,
-                        scale_digits=scale,
-                        unit=unit,
-                    )
+                sv = _extract_strict_amount_from_segment(ss, keywords)
+                if sv is not None:
+                    return sv
 
         # 2. 回退：检查完全不包含任何年份提及的纯说明句（但绝不回退到包含冲突年份的句子）
         # M-4: also require at least one keyword to appear in the sentence before extracting
@@ -3093,16 +3136,9 @@ def near_strict_number(
                 continue
             if not any(kw in sent for kw in keywords):  # M-4: keyword presence guard
                 continue
-            res = _extract_amount_from_segment(sent, keywords)
-            if res:
-                dec, scale, unit = res
-                return StrictValue(
-                    raw_text=str(dec),
-                    status="valid",
-                    decimal_val=dec,
-                    scale_digits=scale,
-                    unit=unit,
-                )
+            sv = _extract_strict_amount_from_segment(sent, keywords)
+            if sv is not None:
+                return sv
         return None
 
     # 3. 未指定 target_year 时：遍历所有句子进行匹配
@@ -3110,16 +3146,9 @@ def near_strict_number(
         sent = sent.strip()
         if not sent:
             continue
-        res = _extract_amount_from_segment(sent, keywords)
-        if res:
-            dec, scale, unit = res
-            return StrictValue(
-                raw_text=str(dec),
-                status="valid",
-                decimal_val=dec,
-                scale_digits=scale,
-                unit=unit,
-            )
+        sv = _extract_strict_amount_from_segment(sent, keywords)
+        if sv is not None:
+            return sv
     return None
 
 
@@ -5257,9 +5286,72 @@ class R33107_BasicExpense_Check(Rule):
                 unresolved_reasons=[f"基本支出决算表缺少关键行: {','.join(missing_parts)}"],
             )
         total = ren + gong
-        t_total = (
-            near_number(sec_text, ["基本支出", "合计"], target_year=None)
+        sv_total = (
+            near_strict_number(sec_text, ["基本支出", "合计"], target_year=None)
             if sec_text
+            else None
+        )
+        if sv_total is not None and sv_total.status == "invalid":
+            narrative_page = 0
+            raw_compact = re.sub(r"\s+", "", str(sv_total.raw_text or ""))
+            pages_list = list(getattr(doc, "page_texts", []) or [])
+            if pages_list and raw_compact:
+                # 先从 sec_text 提取包含异常字面量的完整句定位，避免短数字误命中前面页码。
+                probe = sv_total.raw_text
+                if sec_text and sv_total.raw_text in sec_text:
+                    idx = sec_text.find(sv_total.raw_text)
+                    s0 = max(sec_text.rfind("\n", 0, idx), sec_text.rfind("。", 0, idx)) + 1
+                    e0 = sec_text.find("。", idx)
+                    cand_sentence = sec_text[s0:(len(sec_text) if e0 < 0 else e0 + 1)].strip()
+                    if len(re.sub(r"\s+", "", cand_sentence)) >= 6:
+                        probe = cand_sentence
+                located = R33245_ThreePublicDirectionContradiction._locate_page(doc, probe)
+                if (
+                    1 <= located <= len(pages_list)
+                    and raw_compact in re.sub(r"\s+", "", str(pages_list[located - 1] or ""))
+                ):
+                    narrative_page = located
+                else:
+                    for pi, pt in enumerate(pages_list, start=1):
+                        if raw_compact in re.sub(r"\s+", "", str(pt or "")):
+                            narrative_page = pi
+                            break
+            detail_loc = (
+                f"（“{sv_total.raw_text}”，第{narrative_page}页）"
+                if narrative_page > 0
+                else f"（“{sv_total.raw_text}”）"
+            )
+            detail_msg = f"说明文本中基本支出合计金额格式异常{detail_loc}，无法可靠取数"
+            reason_msg = f"说明文本中基本支出合计金额格式异常{detail_loc}"
+            from .diagnostic_fields import record_gap, text_missing_operand
+
+            fact_year = getattr(getattr(doc, "fact_context", None), "fiscal_year", None)
+            record_gap(
+                doc,
+                [detail_msg, reason_msg],
+                reason_codes=["text_statement_unparsed"],
+                missing_operands=[
+                    text_missing_operand(
+                        section="一般公共预算财政拨款基本支出决算情况说明",
+                        role=f"基本支出合计（原文字面量“{sv_total.raw_text}”）",
+                        page=narrative_page if narrative_page > 0 else None,
+                        row_key="基本支出合计",
+                        column="支出决算",
+                        stage="决算",
+                        year=fact_year if isinstance(fact_year, int) and fact_year >= 1900 else None,
+                    )
+                ],
+            )
+            raise RuleDeferred(
+                self.code,
+                detail=detail_msg,
+                partial_issues=issues,
+                unresolved_reasons=[reason_msg],
+                reason_codes=["text_statement_unparsed"],
+            )
+        t_total = (
+            float(sv_total.decimal_val)
+            if sv_total is not None and sv_total.decimal_val is not None
             else None
         )
         if t_total is not None:
@@ -14926,6 +15018,59 @@ def _txt_fund_match_item(
     return None, "未在表内定位到同名同级的功能分类项"
 
 
+def _txt_fund_near_table_rows(
+    items: List[Dict[str, Any]],
+    hierarchy: Dict[str, str],
+    klass: str,
+    kuan: str,
+    xiang: str,
+) -> List[Tuple[str, str]]:
+    """当三级科目名称未精确命中时，找出同级名称近似的表内行用于定位与提示。"""
+    from .native_final_disclosure import _is_near_subject_name_candidate
+
+    def _is_near_name(narrative_name: str, table_name: str) -> bool:
+        nn = _txt_fund_name_key(narrative_name)
+        tn = _txt_fund_name_key(table_name)
+        if len(nn) < 4 or len(tn) < 4:
+            return False
+        if re.findall(r"\d+", str(narrative_name or "")) != re.findall(r"\d+", str(table_name or "")):
+            return False
+        if min(len(nn), len(tn)) >= 6 and (nn.startswith(tn) or tn.startswith(nn)):
+            return True
+        return _is_near_subject_name_candidate(nn, tn)
+
+    klass_key = _txt_fund_name_key(klass)
+    klass_codes = {
+        code for code, name in hierarchy.items()
+        if len(code) == 3 and _txt_fund_name_key(name) == klass_key
+    }
+    in_klass = (lambda code: code[:3] in klass_codes) if klass_codes else (lambda _code: True)
+
+    kuan_key = _txt_fund_name_key(kuan)
+    matched_or_near_kuans: Set[str] = set()
+    candidates: Dict[str, str] = {}
+    for code, name in hierarchy.items():
+        if len(code) != 5 or not in_klass(code):
+            continue
+        if _txt_fund_name_key(name) == kuan_key:
+            matched_or_near_kuans.add(code)
+        elif _is_near_name(kuan, name):
+            matched_or_near_kuans.add(code)
+            candidates[code] = name
+
+    for item in items:
+        code = str(item.get("code") or "")
+        name = str(item.get("name") or "")
+        if len(code) != 7 or not in_klass(code):
+            continue
+        if matched_or_near_kuans and code[:5] not in matched_or_near_kuans:
+            continue
+        if _is_near_name(xiang, name):
+            candidates[code] = name
+
+    return sorted(candidates.items(), key=lambda pair: pair[0])[:4]
+
+
 def _txt_fund_item_occurrences(body: str) -> List[Dict[str, Any]]:
     """枚举说明章节里的业务项身份出现位置（两种写法合并）。"""
     marks = [
@@ -15296,8 +15441,50 @@ class R33TxtFundDetail(Rule):
                 children=document_children, document_names=document_names,
             )
             if item is None:
-                unresolved.append(
-                    f"{scope_label}：说明项「{binding['label']}」{match_error}，该句不形成正式比较"
+                from .diagnostic_fields import record_gap, table_missing_operand
+
+                narrative_page = _txt_fund_page_for(
+                    offsets, section["body_start"] + binding["offset"]
+                )
+                fund_table_code = (
+                    "FIN_08_gov_fund" if scope_key == "gov_fund" else "FIN_09_state_capital"
+                )
+                table_page_hint = f"（第{table_page}页）" if table_page else ""
+                narrative_page_hint = f"（第{narrative_page}页）" if narrative_page else ""
+                near_rows = _txt_fund_near_table_rows(
+                    items, hierarchy, binding["klass"], binding["kuan"], binding["xiang"]
+                )
+                near_hint = (
+                    f"（表内近似科目：{'、'.join(f'{code} {name}' for code, name in near_rows)}）"
+                    if near_rows
+                    else ""
+                )
+                reason_text = (
+                    f"{scope_label}：说明项「{binding['label']}」{narrative_page_hint}"
+                    f"在《{table_title}》{table_page_hint}{match_error}{near_hint}，该句不形成正式比较"
+                )
+                unresolved.append(reason_text)
+                role_text = (
+                    f"{scope_label}：说明第{narrative_page}页「{binding['label']}」"
+                    if narrative_page
+                    else f"{scope_label}：说明项「{binding['label']}」"
+                )
+                record_gap(
+                    doc,
+                    reason_text,
+                    reason_codes=["subject_name_unlocated"],
+                    missing_operands=[
+                        table_missing_operand(
+                            table_code=fund_table_code,
+                            role=role_text,
+                            page=table_page or None,
+                            row_key=binding["label"],
+                            column="科目名称",
+                            fund_scope=scope_label,
+                            stage="决算",
+                            year=year if isinstance(year, int) and year >= 1900 else None,
+                        )
+                    ],
                 )
                 continue
             basis = item.get("identity_basis") or {}

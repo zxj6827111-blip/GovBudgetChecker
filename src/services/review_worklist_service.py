@@ -15,6 +15,7 @@ from starlette.concurrency import run_in_threadpool
 from api import runtime
 from src.schemas.issues import COMPLETED_JOB_STATUSES, normalize_job_status
 from src.schemas.review_worklist import ReviewWorklistData, ReviewWorklistItem
+from src.utils.reporting_year import to_reporting_year
 from src.services.material_detail_query_service import (
     _RUN_SUMMARY_METADATA_PROJECTION, _RUN_VERSION_JOIN, select_current_run,
 )
@@ -26,14 +27,14 @@ from src.services.review_lifecycle_service import (
     load_worklist_problem_snapshots,
     resolve_worklist_session_state,
 )
-from src.services.review_worklist_query import ReviewWorklistFilters, build_worklist_page_view
+from src.services.review_worklist_query import ReviewWorklistFilters, build_worklist_page_view, sort_worklist_items
 
 logger = logging.getLogger(__name__)
 
 WORKLIST_STATUSES = ("pending", "in_progress", "invalidated", "completed", "waiting_analysis", "history_only")
 PENDING_STATUSES = frozenset(("pending", "in_progress", "invalidated"))
 
-_WORKLIST_SUMMARY_CACHE_SCHEMA_VERSION = 1
+_WORKLIST_SUMMARY_CACHE_SCHEMA_VERSION = 2
 _WORKLIST_SUMMARY_CACHE_MAX_SIZE = max(
     2048,
     int(os.getenv("WORKLIST_SUMMARY_CACHE_MAX_SIZE", "16384") or 16384),
@@ -56,6 +57,22 @@ def clear_worklist_summary_cache() -> None:
     with _WORKLIST_CACHE_LOCK:
         _WORKLIST_SUMMARY_CACHE.clear()
         _DISK_CACHE_LOADED = False
+
+
+def invalidate_worklist_summary_cache(job_ids: Optional[Sequence[str]] = None) -> None:
+    """按任务或全量失效复核清单摘要缓存。"""
+    targets = {str(item or "").strip() for item in (job_ids or ()) if str(item or "").strip()}
+    if not targets:
+        clear_worklist_summary_cache()
+        return
+    with _WORKLIST_CACHE_LOCK:
+        stale_keys = [
+            key
+            for key, entry in _WORKLIST_SUMMARY_CACHE.items()
+            if str((entry.get("sig") or ("",) * 5)[4] or "") in targets
+        ]
+        for key in stale_keys:
+            _WORKLIST_SUMMARY_CACHE.pop(key, None)
 
 
 def _is_testing_env() -> bool:
@@ -120,6 +137,10 @@ def _ensure_disk_cache_loaded(scope: str) -> None:
                     "sig": _freeze_sig(entry["sig"]),
                     "pending_findings": entry.get("pending_findings"),
                     "pending_checks": entry.get("pending_checks"),
+                    "total_findings": entry.get("total_findings"),
+                    "decided_findings": entry.get("decided_findings"),
+                    "pending_by_severity": entry.get("pending_by_severity") or {},
+                    "pages": entry.get("pages"),
                 }
                 if len(_WORKLIST_SUMMARY_CACHE) >= _WORKLIST_SUMMARY_CACHE_MAX_SIZE:
                     break
@@ -134,6 +155,10 @@ def _persist_disk_cache(scope: str) -> None:
                 "sig": _thaw_sig(entry["sig"]),
                 "pending_findings": entry.get("pending_findings"),
                 "pending_checks": entry.get("pending_checks"),
+                "total_findings": entry.get("total_findings"),
+                "decided_findings": entry.get("decided_findings"),
+                "pending_by_severity": entry.get("pending_by_severity") or {},
+                "pages": entry.get("pages"),
             }
             for (entry_scope, slot_id), entry in _WORKLIST_SUMMARY_CACHE.items()
             if entry_scope == scope
@@ -153,6 +178,11 @@ def _remember_cached_summary(
     sig: Tuple[Any, ...],
     pending_findings: Optional[int],
     pending_checks: Optional[int],
+    *,
+    total_findings: Optional[int] = None,
+    decided_findings: Optional[int] = None,
+    pending_by_severity: Optional[Dict[str, int]] = None,
+    pages: Optional[int] = None,
 ) -> None:
     key = (scope, slot_id)
     with _WORKLIST_CACHE_LOCK:
@@ -161,6 +191,10 @@ def _remember_cached_summary(
             "sig": sig,
             "pending_findings": pending_findings,
             "pending_checks": pending_checks,
+            "total_findings": total_findings,
+            "decided_findings": decided_findings,
+            "pending_by_severity": dict(pending_by_severity or {}),
+            "pages": pages,
         }
         while len(_WORKLIST_SUMMARY_CACHE) > _WORKLIST_SUMMARY_CACHE_MAX_SIZE:
             _WORKLIST_SUMMARY_CACHE.pop(next(iter(_WORKLIST_SUMMARY_CACHE)))
@@ -298,6 +332,10 @@ def _lookup_cached_runs(
                 cached_hits[slot_id] = {
                     "pending_findings": hit.get("pending_findings"),
                     "pending_checks": hit.get("pending_checks"),
+                    "total_findings": hit.get("total_findings"),
+                    "decided_findings": hit.get("decided_findings"),
+                    "pending_by_severity": dict(hit.get("pending_by_severity") or {}),
+                    "pages": hit.get("pages"),
                 }
                 continue
         misses.append((run, history, session_state))
@@ -357,6 +395,10 @@ def _compute_missed_summaries(
                 sig,
                 summary.get("pending_findings"),
                 summary.get("pending_checks"),
+                total_findings=summary.get("total_findings"),
+                decided_findings=summary.get("decided_findings"),
+                pending_by_severity=summary.get("pending_by_severity"),
+                pages=summary.get("pages"),
             )
             dirty_cache = True
     return computed, dirty_cache
@@ -420,11 +462,14 @@ async def _fetch_history_only_items(
         job_id = str(job.get("job_id") or "")
         if not job_id or job_id in linked or normalize_job_status(job.get("status")) not in COMPLETED_JOB_STATUSES:
             continue
+        report_kind = job.get("report_kind") or "unknown"
+        fiscal_year = job.get("report_year")
         items.append(ReviewWorklistItem(
             item_id=f"history:{job_id}", job_id=job_id, review_status="history_only",
             filename=job.get("filename"), organization_id=job.get("organization_id"),
-            organization_name=job.get("organization_name"), fiscal_year=job.get("report_year"),
-            report_kind=job.get("report_kind") or "unknown", updated_at=_moment(job.get("updated_ts") or job.get("ts")),
+            organization_name=job.get("organization_name"), fiscal_year=fiscal_year,
+            reporting_year=to_reporting_year(fiscal_year, report_kind),
+            report_kind=report_kind, updated_at=_moment(job.get("updated_ts") or job.get("ts")),
         ))
     return items
 
@@ -451,6 +496,7 @@ def _build_shell_entry(run: Dict[str, Any]) -> Tuple[Dict[str, Any], List[Dict[s
         organization_name=run.get("subject_org_name"),
         department_name=run.get("department_name"),
         fiscal_year=run.get("fiscal_year"),
+        reporting_year=to_reporting_year(run.get("fiscal_year"), run.get("report_kind") or "unknown"),
         report_kind=run.get("report_kind") or "unknown",
         review_status=session_state["review_status"],
         signoff_only=False,
@@ -505,6 +551,10 @@ async def _hydrate_run_summaries(
                 ),
                 "pending_findings": pending_findings,
                 "pending_checks": hit.get("pending_checks"),
+                "total_findings": hit.get("total_findings"),
+                "decided_findings": hit.get("decided_findings"),
+                "pending_by_severity": dict(hit.get("pending_by_severity") or {}),
+                "pages": hit.get("pages"),
                 "reviewer": session_state["reviewer"],
                 "reviewed_at": session_state["reviewed_at"],
                 "_job_uuid": str(run.get("job_uuid") or "") or None,
@@ -558,6 +608,7 @@ async def load_review_worklist(
     conn: Any, *, jobs: List[Dict[str, Any]], visible_org_ids: Optional[Sequence[str]],
     job_accessible: Callable[[str], bool], viewer: str,
     include_summary_counts: bool = True,
+    sort: Optional[str] = None,
 ) -> ReviewWorklistData:
     runs = await _fetch_visible_runs(
         conn, visible_org_ids=visible_org_ids, job_accessible=job_accessible
@@ -593,6 +644,10 @@ async def load_review_worklist(
                 signoff_only=bool(summary["signoff_only"]),
                 pending_findings=summary["pending_findings"],
                 pending_checks=summary["pending_checks"],
+                total_findings=summary.get("total_findings"),
+                decided_findings=summary.get("decided_findings"),
+                pending_by_severity=dict(summary.get("pending_by_severity") or {}),
+                pages=summary.get("pages"),
                 reviewer=summary["reviewer"],
                 reviewed_at=summary["reviewed_at"],
             ))
@@ -600,6 +655,8 @@ async def load_review_worklist(
         items.extend(item for _run, _history, _session_state, _sids, item in shells)
 
     items.extend(await _fetch_history_only_items(conn, jobs))
+    if sort == "severity":
+        sort_worklist_items(items, "severity")
     counts = Counter(item.review_status for item in items)
     return ReviewWorklistData(
         items=items, counts={status: counts[status] for status in WORKLIST_STATUSES},
@@ -630,6 +687,36 @@ async def load_review_worklist_page(
 
     all_items: List[ReviewWorklistItem] = [item for _run, _h, _s, _sids, item in shells]
     all_items.extend(await _fetch_history_only_items(conn, jobs))
+
+    pre_hydrated = False
+    if filters.sort == "severity" and shells:
+        all_slot_entries = [(run, history, session_state, sids) for run, history, session_state, sids, _item in shells]
+        summaries_by_slot, vanished_slots = await _hydrate_run_summaries(conn, all_slot_entries)
+        pre_hydrated = True
+        hydrated_all: List[ReviewWorklistItem] = []
+        for item in all_items:
+            slot_id = item.slot_id
+            if slot_id and slot_id in vanished_slots:
+                continue
+            summary = summaries_by_slot.get(slot_id) if slot_id else None
+            if summary is not None:
+                item = item.model_copy(
+                    update={
+                        "review_status": summary["review_status"],
+                        "signoff_only": bool(summary["signoff_only"]),
+                        "pending_findings": summary["pending_findings"],
+                        "pending_checks": summary["pending_checks"],
+                        "total_findings": summary.get("total_findings"),
+                        "decided_findings": summary.get("decided_findings"),
+                        "pending_by_severity": dict(summary.get("pending_by_severity") or {}),
+                        "pages": summary.get("pages"),
+                        "reviewer": summary["reviewer"],
+                        "reviewed_at": summary["reviewed_at"],
+                    }
+                )
+            hydrated_all.append(item)
+        all_items = hydrated_all
+
     counts = Counter(item.review_status for item in all_items)
     data = ReviewWorklistData(
         items=all_items,
@@ -639,28 +726,33 @@ async def load_review_worklist_page(
     )
     page_view = build_worklist_page_view(data, filters, page=page, page_size=page_size)
 
-    visible_slot_entries = [
-        shell_by_slot[row["slot_id"]]
-        for row in page_view["items"]
-        if row.get("slot_id") and row["slot_id"] in shell_by_slot
-    ]
-    if visible_slot_entries:
-        summaries_by_slot, vanished_slots = await _hydrate_run_summaries(conn, visible_slot_entries)
-        hydrated_items = []
-        for row in page_view["items"]:
-            slot_id = row.get("slot_id")
-            if slot_id and slot_id in vanished_slots:
-                continue
-            summary = summaries_by_slot.get(slot_id) if slot_id else None
-            if summary is not None:
-                row["review_status"] = summary["review_status"]
-                row["signoff_only"] = bool(summary["signoff_only"])
-                row["pending_findings"] = summary["pending_findings"]
-                row["pending_checks"] = summary["pending_checks"]
-                row["reviewer"] = summary["reviewer"]
-                row["reviewed_at"] = summary["reviewed_at"]
-            hydrated_items.append(row)
-        page_view["items"] = hydrated_items
+    if not pre_hydrated:
+        visible_slot_entries = [
+            shell_by_slot[row["slot_id"]]
+            for row in page_view["items"]
+            if row.get("slot_id") and row["slot_id"] in shell_by_slot
+        ]
+        if visible_slot_entries:
+            summaries_by_slot, vanished_slots = await _hydrate_run_summaries(conn, visible_slot_entries)
+            hydrated_items = []
+            for row in page_view["items"]:
+                slot_id = row.get("slot_id")
+                if slot_id and slot_id in vanished_slots:
+                    continue
+                summary = summaries_by_slot.get(slot_id) if slot_id else None
+                if summary is not None:
+                    row["review_status"] = summary["review_status"]
+                    row["signoff_only"] = bool(summary["signoff_only"])
+                    row["pending_findings"] = summary["pending_findings"]
+                    row["pending_checks"] = summary["pending_checks"]
+                    row["total_findings"] = summary.get("total_findings")
+                    row["decided_findings"] = summary.get("decided_findings")
+                    row["pending_by_severity"] = dict(summary.get("pending_by_severity") or {})
+                    row["pages"] = summary.get("pages")
+                    row["reviewer"] = summary["reviewer"]
+                    row["reviewed_at"] = summary["reviewed_at"]
+                hydrated_items.append(row)
+            page_view["items"] = hydrated_items
     return page_view
 
 

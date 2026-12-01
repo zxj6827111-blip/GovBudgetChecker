@@ -78,3 +78,67 @@ def test_reasoning_options_absent_by_default() -> None:
     payload = {}
     _provider()._apply_reasoning_options(payload)
     assert payload == {}
+
+
+def _official() -> OpenAICompatProvider:
+    return OpenAICompatProvider(
+        api_key="test-key",
+        base_url="https://api.openai.com/v1",
+        default_model="gpt-6.2-sol",
+        reasoning_effort="medium",
+        thinking=True,
+    )
+
+
+def test_official_openai_reasoning_model_uses_max_completion_tokens() -> None:
+    payload = _official()._build_payload(
+        model="gpt-6.2-sol",
+        messages=[{"role": "user", "content": "ping"}],
+        temperature=0,
+        max_tokens=512,
+        stream=False,
+    )
+    assert payload["max_completion_tokens"] == 512
+    assert "max_tokens" not in payload
+    assert "temperature" not in payload
+    assert "thinking" not in payload
+    assert payload["reasoning_effort"] == "medium"
+
+
+def test_official_openai_rejects_gateway_effort_max() -> None:
+    provider = OpenAICompatProvider(
+        api_key="test-key",
+        base_url="https://api.openai.com/v1",
+        default_model="gpt-6.2-sol",
+        reasoning_effort="max",
+    )
+    payload = provider._build_payload(
+        model="gpt-6.2-sol",
+        messages=[{"role": "user", "content": "ping"}],
+        temperature=0.2,
+        max_tokens=None,
+        stream=False,
+    )
+    assert payload["reasoning_effort"] == "high"
+
+
+def test_compat_gateway_keeps_legacy_fields() -> None:
+    provider = OpenAICompatProvider(
+        api_key="test-key",
+        base_url="https://opencode.ai/zen/go/v1",
+        default_model="deepseek-v4.1-flash",
+        reasoning_effort="max",
+        thinking=True,
+    )
+    payload = provider._build_payload(
+        model="deepseek-v4.1-flash",
+        messages=[{"role": "user", "content": "ping"}],
+        temperature=0,
+        max_tokens=512,
+        stream=True,
+    )
+    assert payload["max_tokens"] == 512
+    assert payload["temperature"] == 0
+    assert payload["thinking"] == {"type": "enabled"}
+    assert payload["reasoning_effort"] == "max"
+    assert payload["stream"] is True

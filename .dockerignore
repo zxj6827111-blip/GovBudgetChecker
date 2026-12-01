@@ -7,6 +7,7 @@ __pycache__/
 
 # Frontend build/cache
 app/.next/
+app/.next-*/
 app/node_modules/
 app/tsconfig.tsbuildinfo
 

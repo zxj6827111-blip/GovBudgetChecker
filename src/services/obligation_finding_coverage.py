@@ -1328,6 +1328,129 @@ def _invalid_table_number_cascade_roots(
     return list(dict.fromkeys(matched_ids))
 
 
+# 允许 rule_no_reason 是为了兼容已落盘快照中由无诊断 RuleDeferred 产生的旧义务；
+# 实际归并仍受 detail 逐句匹配（金额格式异常（“literal”[, 第N页]））与同页 CMM-010 严格约束。
+_INVALID_TEXT_NUM_ALLOWED_CODES = frozenset({
+    "text_statement_unparsed",
+    "operand_missing",
+    "rule_no_reason",
+})
+_INVALID_TEXT_NUM_CLAUSE_RE = re.compile(
+    r"金额格式异常[（(]\s*[“\"]([^”\"]+)[”\"](?:\s*[，,]\s*第(\d+)页)?\s*[）)]"
+)
+_TRAILING_AMOUNT_UNIT_RE = re.compile(r"(?:万元|亿元|元)$")
+
+
+def _normalize_invalid_amount_token(value: Any) -> str:
+    text = unicodedata.normalize("NFKC", str(value or ""))
+    text = re.sub(r"\s+", "", text)
+    return _TRAILING_AMOUNT_UNIT_RE.sub("", text)
+
+
+def _invalid_text_number_cascade_roots(
+    item: Any,
+    result_row: Any,
+    visible: Optional[Set[str]],
+) -> List[str]:
+    """正文金额格式异常（如 79,85.49）已被 CMM-010 正式报出时，
+    仅当所有被阻断的原因与子句均指向该异常字面量（及对应页码）时，才归并到 CMM-010。"""
+    codes = {
+        str(code).strip()
+        for code in (getattr(item, "reason_codes", None) or [])
+        if str(code).strip()
+    }
+    if not codes or not (codes <= _INVALID_TEXT_NUM_ALLOWED_CODES):
+        return []
+    for blocker in getattr(item, "blocked_by", None) or ():
+        if isinstance(blocker, Mapping):
+            rc = str(blocker.get("reason_code") or "").strip()
+            if rc and rc not in _INVALID_TEXT_NUM_ALLOWED_CODES:
+                return []
+    for op in getattr(item, "missing_operands", None) or ():
+        if not isinstance(op, Mapping):
+            return []
+        if str(op.get("source") or "").strip() == "table":
+            return []
+        op_codes = {
+            str(c).strip() for c in (op.get("reason_codes") or ()) if str(c).strip()
+        }
+        if op_codes and not (op_codes <= _INVALID_TEXT_NUM_ALLOWED_CODES):
+            return []
+
+    detail_body = str(getattr(item, "detail", None) or "").split("结构：", 1)[0].strip()
+    clauses = [c.strip() for c in re.split(r"[；;]", detail_body) if c.strip()]
+    if not clauses:
+        return []
+    targets: List[tuple] = []
+    for clause in clauses:
+        match = _INVALID_TEXT_NUM_CLAUSE_RE.search(clause)
+        if not match:
+            return []
+        literal = _normalize_invalid_amount_token(match.group(1))
+        if not literal:
+            return []
+        clause_page = int(match.group(2)) if match.group(2) else None
+        targets.append((literal, clause_page))
+
+    candidates: List[Dict[str, Any]] = []
+    for finding in _current_rule_findings(result_row):
+        if not isinstance(finding, dict) or not is_formal_finding(finding):
+            continue
+        issue_id = str(finding.get("id") or "").strip()
+        if not issue_id:
+            continue
+        loc = _json_dict(finding.get("location"))
+        rule_id = str(finding.get("rule_id") or finding.get("check") or "").strip()
+        msg = str(finding.get("message") or "")
+        title = str(finding.get("title") or "")
+        is_text_fmt = str(loc.get("defect_type") or "") == "invalid_text_number_format"
+        is_legacy_cmm010 = (
+            rule_id == "CMM-010"
+            and str(loc.get("checklist_item") or "") == "C-15"
+            and ("金额数字格式不规范" in msg or "金额数字格式不规范" in title)
+        )
+        if not (is_text_fmt or is_legacy_cmm010):
+            continue
+        tokens: Set[str] = set()
+        if loc.get("raw_value"):
+            norm_raw = _normalize_invalid_amount_token(loc.get("raw_value"))
+            if norm_raw:
+                tokens.add(norm_raw)
+        for ev in finding.get("evidence") or ():
+            if isinstance(ev, Mapping):
+                for key in ("text", "text_snippet", "quote"):
+                    if ev.get(key):
+                        norm_ev = _normalize_invalid_amount_token(ev.get(key))
+                        if norm_ev:
+                            tokens.add(norm_ev)
+        # 仅取正文“…”引号内的原始问题数字，避免把示例“如 7,985.49万元”混作原文字面量。
+        for quoted in _QUOTED_RE.findall(msg):
+            norm_q = _normalize_invalid_amount_token(quoted)
+            if norm_q:
+                tokens.add(norm_q)
+        f_pages = _finding_pages(loc)
+        for pk in ("page", "page_number"):
+            pv = _identity_int(finding.get(pk))
+            if pv:
+                f_pages.add(pv)
+        candidates.append({"issue_id": issue_id, "tokens": tokens, "pages": f_pages})
+
+    if not candidates:
+        return []
+
+    matched_ids: List[str] = []
+    for literal, clause_page in targets:
+        hits = {
+            cand["issue_id"] for cand in candidates
+            if literal in cand["tokens"] and (clause_page is None or clause_page in cand["pages"])
+        }
+        # 可见性是交付条件，不能拿它替代缺失的原文位置来消歧。
+        if len(hits) != 1 or (visible is not None and not hits <= visible):
+            return []
+        matched_ids.extend(hits)
+    return list(dict.fromkeys(matched_ids))
+
+
 def _v33251_defect_cascade_roots(
     item: Any,
     result_row: Any,
@@ -1813,6 +1936,9 @@ def cascade_root_issue_ids(
             item, invalid_num_roots, result_row, structured_ingest,
             allowed_reading_codes={"cell_unbound"},
         )
+    invalid_text_num_roots = _invalid_text_number_cascade_roots(item, result_row, visible)
+    if invalid_text_num_roots:
+        return _guarded_roots(item, invalid_text_num_roots, result_row, structured_ingest)
     econ_mismatch_roots = _econ_code_name_mismatch_cascade_roots(item, result_row, visible)
     if econ_mismatch_roots:
         return _guarded_roots(item, econ_mismatch_roots, result_row, structured_ingest, allow_reading_codes=True)
@@ -1877,6 +2003,7 @@ def cascade_partial_associations(
         if root:
             candidates.append(str(root))
     candidates.extend(_invalid_table_number_cascade_roots(item, result_row, visible, structured_ingest))
+    candidates.extend(_invalid_text_number_cascade_roots(item, result_row, visible))
     candidates.extend(_econ_code_name_mismatch_cascade_roots(item, result_row, visible))
     candidates.extend(_three_public_budget_phase_cascade_roots(item, result_row, visible))
     candidates.extend(_v33251_defect_cascade_roots(item, result_row, visible))

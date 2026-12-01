@@ -705,6 +705,15 @@ _TABLE_CODE_LABELS: Dict[str, str] = {
     "FIN_07_three_public": "财政拨款“三公”经费支出决算表",
     "FIN_08_gov_fund": "政府性基金预算财政拨款收入支出决算表",
     "FIN_09_state_capital": "国有资本经营预算财政拨款收入支出决算表",
+    "BUD_T1": "财务收支预算总表",
+    "BUD_T2": "收入预算总表",
+    "BUD_T3": "支出预算总表",
+    "BUD_T4": "财政拨款收支预算总表",
+    "BUD_T5": "一般公共预算支出功能分类预算表",
+    "BUD_T6": "政府性基金预算支出功能分类预算表",
+    "BUD_T7": "国有资本经营预算支出功能分类预算表",
+    "BUD_T8": "一般公共预算基本支出部门预算经济分类预算表",
+    "BUD_T9": "“三公”经费和机关运行经费预算表",
 }
 
 _STRUCTURED_ACTION_SUGGESTIONS: Dict[str, str] = {

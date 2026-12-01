@@ -159,19 +159,18 @@ async function expectGateBlockers(page: Page, text: string | null) {
   await page.getByTestId("gbc-review-info-panel-close").click();
 }
 
-/** 问题列表按需展开：断言列表行之前先展开（已展开时不重复点击）。 */
+/** 问题列表在 Plan A 右栏手风琴中默认展开。 */
 async function openIssueList(page: Page) {
-  const toggle = page.getByTestId("gbc-review-toggle-list");
-  if ((await toggle.getAttribute("aria-expanded")) !== "true") await toggle.click();
-  await expect(page.getByTestId("gbc-review-list-panel")).toBeVisible();
+  await expect(page.getByTestId("gbc-review-issues-list")).toBeVisible();
 }
 
-/** 从列表选中一条；选中后列表收起，解释区显示该条。 */
+/** 从手风琴选中一条；仅在未展开时点击展开，详情与原文定位同步。 */
 async function selectIssue(page: Page, id: string) {
   await openIssueList(page);
   const row = page.getByTestId(`gbc-review-issue-card-${id}`);
-  if (!await row.isVisible()) await row.locator("xpath=ancestor::section[1]").getByRole("button").first().click();
-  await row.click();
+  if ((await row.getAttribute("aria-expanded")) !== "true") {
+    await row.click();
+  }
   await expect(page.getByTestId("gbc-review-issue-detail")).toHaveAttribute("data-detail-problem-id", id);
 }
 
@@ -195,37 +194,25 @@ test("业务分类：同类一个入口、原文独立定位、跨队列关联�
     ],
   });
   await page.goto(`/review?job=${JOB_ID}`);
-  await expect(page.getByTestId("gbc-review-tab-issues")).toContainText("必须处理 3");
+  await expect(page.getByTestId("gbc-review-issues-count")).toContainText("待判定 3");
   await selectIssue(page, "FORMAT-1");
-  await expect(page.getByTestId("gbc-review-current-category")).toContainText("金额和比例格式");
-  await openIssueList(page);
-  await expect(page.getByTestId("gbc-review-category-count")).toHaveText("2 类 · 3 项");
-  const numberGroup = page.getByTestId("gbc-review-business-category-number_format");
-  await expect(numberGroup).toHaveCount(1);
-  await expect(numberGroup.locator("[data-review-problem-id]")).toHaveCount(2);
-  await expect(page.getByTestId("gbc-review-category-toggle-wording")).toHaveAttribute("aria-expanded", "false");
-  await page.screenshot({ path: test.info().outputPath("问题分类列表.png") });
+  await expect(page.getByTestId("gbc-review-issue-detail")).toContainText("金额未分千分位");
   await selectIssue(page, "TEMPLATE-1");
   await expect(page.getByTestId("gbc-review-pdf-page-input")).toHaveValue("9");
   await selectIssue(page, "FORMAT-2");
   await expect(page.getByTestId("gbc-review-pdf-page-input")).toHaveValue("7");
 
-  // 同类参考仍需核实；跨队列查阅不会替用户提交确认或降低完成条件。
-  await page.getByTestId("gbc-review-related-category").click();
+  // 参考条默认收在底部「仅供参考」，展开查看不改变正式待判定计数。
+  await page.getByTestId("gbc-review-toggle-reference").click();
+  await page.getByTestId("gbc-review-issue-card-AI-FORMAT-REF").click();
   await expect(page.getByTestId("gbc-review-issue-detail")).toHaveAttribute("data-detail-problem-id", "AI-FORMAT-REF");
-  await expect(page.getByTestId("gbc-review-tab-reference")).toHaveAttribute("aria-pressed", "true");
   await expect(page.getByTestId("gbc-review-pdf-page-input")).toHaveValue("11");
   expect(workflowUpdates).toHaveLength(0);
-  await page.getByTestId("gbc-review-related-category").click();
-  await expect(page.getByTestId("gbc-review-issue-detail")).toHaveAttribute("data-detail-problem-id", "FORMAT-1");
+  await selectIssue(page, "FORMAT-1");
   await page.getByTestId("gbc-review-issue-confirm-FORMAT-1").click();
-  await expect(page.getByTestId("gbc-review-tab-issues")).toContainText("必须处理 2");
+  await expect(page.getByTestId("gbc-review-issues-count")).toContainText("待判定 2");
   expect(workflowUpdates).toHaveLength(1);
   expect(workflowUpdates[0]).toMatchObject({ issue_id: "FORMAT-1", status: "confirmed" });
-  await openIssueList(page);
-  await expect(page.getByTestId("gbc-review-scope-all")).toBeVisible();
-  await page.getByTestId("gbc-review-scope-all").click();
-  await expect(numberGroup.locator("[data-review-problem-id]")).toHaveCount(2);
   await expect(page.getByTestId("gbc-review-issue-card-FORMAT-1")).toContainText("已确认");
   await expect(page.getByTestId("gbc-review-issue-card-FORMAT-2")).toHaveAttribute("data-workflow-status", "pending");
 });
@@ -266,7 +253,9 @@ test.describe("Review workbench (Task 6)", () => {
     await page.goto(`/review?job=${JOB_ID}&tab=checks`);
     const checks = page.getByTestId("gbc-review-unfinished-checks");
     await expect(checks).toBeVisible();
-    await expect(page.getByTestId("gbc-review-tab-checks")).toContainText("核对未完成 2");
+    await page.getByTestId("gbc-review-tab-more").click();
+    await expect(page.getByTestId("gbc-review-tab-checks")).toContainText("核对未完成（2）");
+    await page.getByLabel("关闭菜单").click();
     await expect(checks.getByTestId("gbc-unfinished-summary")).toHaveText("1 处待核对 · 影响 2 项检查");
     await checks.getByRole("button", { name: /定位第 12 页/ }).click();
     await expect(page.getByTestId("gbc-review-related-highlight")).toHaveCount(2);
@@ -324,7 +313,8 @@ test.describe("Review workbench (Task 6)", () => {
     await expect(page.getByTestId("gbc-review-workbench-page")).toBeVisible({ timeout: 15_000 });
 
     // 打开任务：默认左右对照，缩略图按需展开。
-    await expect(page.getByTestId("gbc-review-filename")).toContainText("2026年度上海市教育局部门预算公开说明.pdf");
+    await expect(page.getByTestId("gbc-review-filename")).toContainText("上海市教育局");
+    await expect(page.getByTestId("gbc-review-filename")).toHaveAttribute("title", "2026年度上海市教育局部门预算公开说明.pdf");
     await expect(page.getByTestId("gbc-review-thumbnail-rail")).toHaveCount(0);
     await page.getByTestId("gbc-review-toggle-thumbnails").click();
     await expect(page.getByTestId("gbc-review-thumbnail-rail")).toBeVisible();
@@ -359,34 +349,26 @@ test.describe("Review workbench (Task 6)", () => {
     // 自动保存时间应从"尚无保存记录"变为真实的 HH:MM
     await expect(page.getByTestId("gbc-review-status-bar-saved-at")).toContainText("自动保存于");
 
-    // 保存成功才移出必须处理队列；降级的 FIN-2 在参考页签，不计入完成条件。
-    await openIssueList(page);
-    await expect(page.getByTestId("gbc-review-issue-card-FIN-1")).toHaveCount(0);
-    await openIssueList(page);
-    await expect(page.getByTestId("gbc-review-scope-pending")).toContainText("待处理 0");
-    await expect(page.getByTestId("gbc-review-tab-reference")).toContainText("1");
-    await page.getByTestId("gbc-review-tab-reference").click();
+    // 保存成功移出待判定并提示「全部待判定已完成」；降级的 FIN-2 在底部仅供参考区。
+    await expect(page.getByTestId("gbc-review-all-clear")).toBeVisible();
+    await expect(page.getByTestId("gbc-review-issues-count")).toContainText("待判定 0");
+    await expect(page.getByTestId("gbc-review-toggle-reference")).toContainText("仅供参考 1");
+    await page.getByTestId("gbc-review-toggle-reference").click();
+    await page.getByTestId("gbc-review-issue-card-FIN-2").click();
     await expect(page.getByTestId("gbc-review-issue-detail")).toHaveAttribute("data-detail-problem-id", "FIN-2");
     await expect(page.getByTestId("gbc-review-pdf-page-input")).toHaveValue("1");
     await page.screenshot({ path: test.info().outputPath("pending-after-confirm.png") });
-    await page.getByTestId("gbc-review-tab-issues").click();
-    await openIssueList(page);
-    await page.getByTestId("gbc-review-scope-all").click();
-    await openIssueList(page);
     await expect(page.getByTestId("gbc-review-issue-card-FIN-1")).toContainText("已确认");
 
-    // 刷新默认回到待处理，已处理记录在全部问题中持续可查。
+    // 刷新后已确认记录在清单中持续可查，勾选「只看待判定」后只剩 0 条待判定。
     await page.reload();
     await expect(page.getByTestId("gbc-review-workbench-page")).toBeVisible({ timeout: 15_000 });
     await expectStatusCounts(page, "已确认 1");
-    await openIssueList(page);
-    await expect(page.getByTestId("gbc-review-scope-pending")).toHaveAttribute("aria-pressed", "true");
-    await openIssueList(page);
+    await expect(page.getByTestId("gbc-review-issue-card-FIN-1")).toContainText("已确认");
+    await page.getByTestId("gbc-review-scope-pending-toggle").check();
     await expect(page.getByTestId("gbc-review-issue-card-FIN-1")).toHaveCount(0);
-    await openIssueList(page);
-    await page.getByTestId("gbc-review-scope-all").click();
-    await page.getByTestId("gbc-review-status-confirmed").click();
-    await expect(page.locator('[data-testid="gbc-review-issue-card-FIN-1"]')).toContainText("已确认");
+    await page.getByTestId("gbc-review-scope-pending-toggle").uncheck();
+    await expect(page.getByTestId("gbc-review-issue-card-FIN-1")).toContainText("已确认");
     await expect(page.getByTestId("gbc-review-issue-card-FIN-2")).toHaveCount(0);
     await page.screenshot({ path: test.info().outputPath("all-confirmed.png") });
   });
@@ -400,11 +382,8 @@ test.describe("Review workbench (Task 6)", () => {
     await page.goto(`/review?job=${JOB_ID}`);
     await expect(page.getByTestId("gbc-review-workbench-page")).toBeVisible({ timeout: 15_000 });
 
-    // 必须处理页签：计数必须是 1（正式问题数，FIN-2 是降级问题不计入，
-    // 与后端 count_formal_findings 同口径：2 条 finding 里只有 1 条正式）
-    await expect(page.getByTestId("gbc-review-tab-issues")).toContainText("1");
-    await openIssueList(page);
-    await expect(page.getByTestId("gbc-review-issues-count")).toContainText("正式问题（1）");
+    // 清单计数必须是 1（FIN-2 是降级问题，放在仅供参考区，不计入正式问题数）
+    await expect(page.getByTestId("gbc-review-issues-count")).toContainText("共 1 条");
 
     // 元数据 tab
     await openMoreTab(page, "metadata");
@@ -429,19 +408,15 @@ test.describe("Review workbench (Task 6)", () => {
     await page.goto(`/review?job=${JOB_ID}`);
     await expect(page.getByTestId("gbc-review-workbench-page")).toBeVisible({ timeout: 15_000 });
 
-    // FIN-2 是降级问题：仍然展示（用户有权知道），放在参考页签并带独立的降级标识
-    await page.getByTestId("gbc-review-tab-reference").click();
-    await openIssueList(page);
-    await expect(page.getByTestId("gbc-review-issue-card-FIN-2")).toContainText("证据不足");
+    // FIN-2 是降级问题：放在底部「仅供参考」抽屉并带独立的降级标识
+    await page.getByTestId("gbc-review-toggle-reference").click();
+    await expect(page.getByTestId("gbc-review-issue-card-FIN-2")).toBeVisible();
     await page.getByTestId("gbc-review-issue-card-FIN-2").click();
     await expect(page.getByTestId("gbc-review-issue-degraded-badge-FIN-2")).toBeVisible();
     await expect(page.getByTestId("gbc-review-issue-degraded-badge-FIN-2")).toContainText("证据不足待复核");
-    // 但正式问题数不应把它算进去：2 条 finding 里只有 1 条正式，
-    // 必须显示（1）而不是（2）——这正是与 count_formal_findings 同口径的核心断言。
-    await page.getByTestId("gbc-review-tab-issues").click();
-    await openIssueList(page);
-    await expect(page.getByTestId("gbc-review-issues-count")).toContainText("正式问题（1）");
-    await expect(page.getByTestId("gbc-review-issues-count")).not.toContainText("正式问题（2）");
+    // 正式问题数不应把它算进去：2 条 finding 里只有 1 条正式
+    await expect(page.getByTestId("gbc-review-issues-count")).toContainText("共 1 条");
+    await expect(page.getByTestId("gbc-review-issues-count")).not.toContainText("共 2 条");
   });
 
   test("列表 + 详情：打开即选中首条，↑↓ 与上一条/下一条同步切换详情和原文", async ({ page }) => {
@@ -460,30 +435,19 @@ test.describe("Review workbench (Task 6)", () => {
     const detail = page.getByTestId("gbc-review-issue-detail");
     await expect(detail).toHaveAttribute("data-detail-problem-id", "FIN-1");
     await expect(page.getByTestId("gbc-review-pdf-page-input")).toHaveValue("12");
-    await expect(page.getByTestId("gbc-review-issue-position")).toContainText("1 / 2");
+    await expect(page.getByTestId("gbc-review-issue-position")).toContainText("第 1 条 / 共 2 条");
     await expect(page.getByTestId("gbc-review-issue-prev")).toBeDisabled();
-    // 列表默认收起，解释区占满问题栏。
-    await expect(page.getByTestId("gbc-review-list-panel")).toHaveCount(0);
 
     await page.getByTestId("gbc-review-issue-next").click();
     await expect(detail).toHaveAttribute("data-detail-problem-id", "FIN-3");
     await expect(page.getByTestId("gbc-review-pdf-page-input")).toHaveValue("14");
     await expect(page.getByTestId("gbc-review-issue-next")).toBeDisabled();
 
-    // 展开列表时聚焦当前条目，↑ 键切换并保持列表展开。
-    await openIssueList(page);
-    const third = page.getByTestId("gbc-review-issue-card-FIN-3");
-    await expect(third).toHaveAttribute("aria-current", "true");
-    await expect(third).toBeFocused();
-    await page.keyboard.press("ArrowUp");
-    const first = page.getByTestId("gbc-review-issue-card-FIN-1");
-    await expect(first).toHaveAttribute("aria-current", "true");
-    await expect(first).toBeFocused();
+    // 使用「上一条」或 K 热键切回首条，详情与原文同步切换。
+    await page.getByTestId("gbc-review-issue-prev").click();
     await expect(detail).toHaveAttribute("data-detail-problem-id", "FIN-1");
     await expect(page.getByTestId("gbc-review-pdf-page-input")).toHaveValue("12");
-    // 点选后列表收起。
-    await third.click();
-    await expect(page.getByTestId("gbc-review-list-panel")).toHaveCount(0);
+    await page.getByTestId("gbc-review-issue-card-FIN-3").click();
     await expect(detail).toHaveAttribute("data-detail-problem-id", "FIN-3");
     expect(workflowUpdates).toHaveLength(0);
   });
@@ -548,15 +512,13 @@ test.describe("Review workbench (Task 6)", () => {
     await expectStatusCounts(page, "已忽略 1");
     await expectStatusCounts(page, "待处理 0");
     await openIssueList(page);
+    await expect(page.getByTestId("gbc-review-issue-card-FIN-1")).toContainText("✗ 误报");
+    await page.getByTestId("gbc-review-scope-pending-toggle").check();
     await expect(page.getByTestId("gbc-review-issue-card-FIN-1")).toHaveCount(0);
-    await openIssueList(page);
-    await page.getByTestId("gbc-review-scope-all").click();
-    await page.getByTestId("gbc-review-status-no_issue").click();
-    await expect(page.getByTestId("gbc-review-issue-card-FIN-1")).toContainText("已忽略");
-    await page.getByTestId("gbc-review-close-list").click();
+    await page.getByTestId("gbc-review-scope-pending-toggle").uncheck();
+    await page.getByTestId("gbc-review-issue-card-FIN-1").click();
     await expect(page.getByTestId("gbc-review-ignore-record")).toContainText("理由：规则误报");
     await page.getByTestId("gbc-review-issue-restore-FIN-1").click();
-    await openIssueList(page);
     await expect(page.getByTestId("gbc-review-issue-card-FIN-1")).toHaveAttribute("data-workflow-status", "pending");
     await expectStatusCounts(page, "待处理 1");
     // 恢复待处理时去掉忽略理由。
@@ -564,6 +526,121 @@ test.describe("Review workbench (Task 6)", () => {
     await page.reload();
     await openIssueList(page);
     await expect(page.getByTestId("gbc-review-issue-card-FIN-1")).toHaveAttribute("data-workflow-status", "pending");
+  });
+
+  test("忽略确认保存后即使后续上下文刷新较慢，弹窗也应立即关闭并禁止重复提交", async ({ page }) => {
+    const workflowUpdates: Array<Record<string, unknown>> = [];
+    const workflowIssuesState: MockOptions["workflowIssuesState"] = {};
+    await page.context().addCookies([sessionCookie]);
+    await installReviewWorkbenchMocks(page, {
+      reportYear: 2026,
+      workflowUpdates,
+      workflowIssuesState,
+      ruleFindings: [
+        {
+          id: "FIN-LOW-1",
+          rule_id: "CMM-010",
+          severity: "medium",
+          title: "金额或百分比小数位不统一：全文共 8 处未保留两位小数",
+          message: "全文共 8 处未保留两位小数",
+          evidence_status: "complete",
+          evidence_verification: { status: "verified", source_identity_complete: true },
+          evidence: [{ page: 12, bbox: [100, 200, 400, 260], text: "1086.06 万元", location_level: "exact_span", verification_status: "verified" }],
+          location: { page: 12 },
+        },
+        {
+          id: "FIN-LOW-2",
+          rule_id: "CMM-010",
+          severity: "medium",
+          title: "金额未按半角逗号分千分位：全文共 1 处",
+          message: "全文共 1 处",
+          evidence_status: "complete",
+          evidence_verification: { status: "verified", source_identity_complete: true },
+          evidence: [{ page: 13, bbox: [100, 220, 400, 280], text: "1086.06 万元", location_level: "exact_span", verification_status: "verified" }],
+          location: { page: 13 },
+        },
+      ],
+    });
+    await page.route("**/api/reviews?*", async (route) => {
+      if (workflowUpdates.length > 0) {
+        await new Promise((resolve) => setTimeout(resolve, 2500));
+      }
+      await route.fallback();
+    });
+    await page.route("**/api/workflow?*", async (route) => {
+      if (route.request().method() === "GET" && workflowUpdates.length > 0) {
+        await new Promise((resolve) => setTimeout(resolve, 2500));
+      }
+      await route.fallback();
+    });
+
+    await page.goto(`/review?job=${JOB_ID}`);
+    await expect(page.getByTestId("gbc-review-workbench-page")).toBeVisible({ timeout: 15_000 });
+
+    await page.getByTestId("gbc-review-issue-ignore-FIN-LOW-1").click();
+    await expect(page.getByTestId("gbc-review-ignore-panel")).toBeVisible();
+    await page.getByTestId("gbc-review-ignore-reason-other").check();
+    await page.getByTestId("gbc-review-ignore-detail").fill("可以忽略两位小数的问题");
+    await page.getByTestId("gbc-review-ignore-save").click();
+
+    await expect(page.getByTestId("gbc-review-ignore-panel")).toHaveCount(0, { timeout: 1000 });
+    await expect(page.getByTestId("gbc-review-issue-detail")).toHaveAttribute("data-detail-problem-id", "FIN-LOW-2");
+    expect(workflowUpdates).toHaveLength(1);
+  });
+
+  test("按待判定队列预加载跨页原文：确认后进入下一条不重复请求目标页", async ({ page }) => {
+    const workflowUpdates: Array<Record<string, unknown>> = [];
+    const workflowIssuesState: MockOptions["workflowIssuesState"] = {};
+    const previewRequestsByPage = new Map<number, number>();
+    await page.context().addCookies([sessionCookie]);
+    await installReviewWorkbenchMocks(page, {
+      reportYear: 2026,
+      totalPages: 40,
+      workflowUpdates,
+      workflowIssuesState,
+      ruleFindings: [
+        {
+          id: "FIN-P5",
+          rule_id: "GBC-BUD-014",
+          severity: "high",
+          title: "第 5 页问题",
+          message: "第 5 页问题",
+          evidence_status: "complete",
+          evidence_verification: { status: "verified", source_identity_complete: true },
+          evidence: [{ page: 5, bbox: [100, 200, 400, 260], text: "第 5 页证据", location_level: "exact_span", verification_status: "verified" }],
+          location: { page: 5 },
+        },
+        {
+          id: "FIN-P28",
+          rule_id: "GBC-BUD-015",
+          severity: "high",
+          title: "第 28 页问题",
+          message: "第 28 页问题",
+          evidence_status: "complete",
+          evidence_verification: { status: "verified", source_identity_complete: true },
+          evidence: [{ page: 28, bbox: [100, 220, 400, 280], text: "第 28 页证据", location_level: "exact_span", verification_status: "verified" }],
+          location: { page: 28 },
+        },
+      ],
+    });
+    await page.route(`**/api/files/${JOB_ID}/preview*`, async (route) => {
+      const pg = Number(new URL(route.request().url()).searchParams.get("page") ?? "0");
+      previewRequestsByPage.set(pg, (previewRequestsByPage.get(pg) ?? 0) + 1);
+      await route.fallback();
+    });
+
+    await page.goto(`/review?job=${JOB_ID}`);
+    await expect(page.getByTestId("gbc-review-workbench-page")).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByTestId("gbc-review-pdf-page-image")).toHaveAttribute("alt", "第 5 页");
+    // 在点击确认前，就应按待判定队列后台预加载非相邻的第 28 页
+    await expect.poll(() => previewRequestsByPage.get(28) ?? 0, { timeout: 10_000 }).toBe(1);
+
+    await page.getByTestId("gbc-review-issue-confirm-FIN-P5").click();
+    await expect(page.getByTestId("gbc-review-issue-detail")).toHaveAttribute("data-detail-problem-id", "FIN-P28");
+    await expect(page.getByTestId("gbc-review-pdf-page-image")).toHaveAttribute("alt", "第 28 页");
+    await expect(page.getByTestId("gbc-review-pdf-page-image")).toBeVisible();
+    // 命中内存 blob 缓存，不再向后端重复请求第 28 页
+    expect(previewRequestsByPage.get(28)).toBe(1);
   });
 
   test("补充意见：保存备注后随问题一并持久化（复用既有 note 能力）", async ({ page }) => {
@@ -598,6 +675,7 @@ test.describe("Review workbench (Task 6)", () => {
     await page.goto(`/review?job=${JOB_ID}`);
     await openIssueList(page);
     await expect(page.getByTestId("gbc-review-issue-card-FIN-1")).toHaveAttribute("data-workflow-status", "needs_review");
+    await page.getByTestId("gbc-review-scope-pending-toggle").check();
     await page.getByTestId("gbc-review-issue-confirm-FIN-1").click();
     await expect(page.getByTestId("gbc-review-issue-card-FIN-1")).toHaveCount(0);
     await page.getByTestId("gbc-review-undo").click();
@@ -620,48 +698,36 @@ test.describe("Review workbench (Task 6)", () => {
     await installReviewWorkbenchMocks(page, { reportYear: 2026, workflowUpdates, workflowIssuesState });
     await page.goto(`/review?job=${JOB_ID}`);
     await expectStatusCounts(page, "已确认 1");
-    await openIssueList(page);
-    await page.getByTestId("gbc-review-scope-all").click();
     await selectIssue(page, "FIN-1");
     await ignoreWithReason(page, "FIN-1", "scope");
     expect(workflowUpdates.at(-1)).toMatchObject({ status: "no_issue", note: "忽略理由：口径不同\n\n已核实" });
-    await openIssueList(page);
-    await expect(page.getByTestId("gbc-review-issue-card-FIN-1")).toContainText("已忽略");
+    await expect(page.getByTestId("gbc-review-issue-card-FIN-1")).toContainText("✗ 误报");
     await page.getByTestId("gbc-review-undo").click();
-    await openIssueList(page);
-    await expect(page.getByTestId("gbc-review-scope-all")).toHaveAttribute("aria-pressed", "true");
     await expect(page.getByTestId("gbc-review-issue-card-FIN-1")).toHaveAttribute("data-workflow-status", "confirmed");
     expect(workflowUpdates.at(-1)).toMatchObject({ status: "confirmed", note: "已核实" });
   });
 
-  test("最后一条处理后展示全部问题入口，保留来源和分类筛选而不跳到其他类型", async ({ page }) => {
+  test("最后一条处理后展示全部问题入口，保留来源筛选而不跳到其他类型", async ({ page }) => {
     const workflowUpdates: Array<Record<string, unknown>> = [];
     const workflowIssuesState: MockOptions["workflowIssuesState"] = {};
     await page.context().addCookies([sessionCookie]);
     await installReviewWorkbenchMocks(page, { reportYear: 2026, workflowUpdates, workflowIssuesState });
     await page.goto(`/review?job=${JOB_ID}`);
     await openIssueList(page);
+    await page.getByTestId("gbc-review-toggle-source-details").click();
     await page.getByTestId("gbc-review-source-rule").click();
-    await page.getByTestId("gbc-review-category-issue").click();
+    await page.getByTestId("gbc-review-scope-pending-toggle").check();
     await page.getByTestId("gbc-review-issue-card-FIN-1").click();
     await page.getByTestId("gbc-review-issue-confirm-FIN-1").click();
-    await expect(page.getByTestId("gbc-review-issues-empty")).toContainText("当前队列已无待处理项");
+    await expect(page.getByTestId("gbc-review-issues-empty")).toBeVisible();
     await expect(page.getByTestId("gbc-review-evidence-highlight")).toHaveCount(0);
-    await openIssueList(page);
     await expect(page.getByTestId("gbc-review-issue-card-FIN-2")).toHaveCount(0);
-    await expect(page.getByTestId("gbc-review-source-rule")).toHaveAttribute("aria-pressed", "true");
-    await expect(page.getByTestId("gbc-review-category-issue")).toHaveAttribute("aria-pressed", "true");
-    await openIssueList(page);
-    await expect(page.getByTestId("gbc-review-scope-pending")).toContainText("待处理 0");
-    await page.getByTestId("gbc-review-close-list").click();
     await page.getByTestId("gbc-review-view-all").click();
-    await openIssueList(page);
     await expect(page.getByTestId("gbc-review-issue-card-FIN-1")).toContainText("已确认");
-    await page.getByTestId("gbc-review-clear-filters").click();
-    await expect(page.getByTestId("gbc-review-source-rule")).toHaveAttribute("aria-pressed", "false");
-    // 降级的 FIN-2 一直在参考页签，不因必须处理项清空而混入。
-    await page.getByTestId("gbc-review-tab-reference").click();
-    await openIssueList(page);
+    await page.getByTestId("gbc-review-toggle-source-details").click();
+    await page.getByTestId("gbc-review-source-all").click();
+    // 降级的 FIN-2 一直在底部仅供参考区，不因必须处理项清空而混入。
+    await page.getByTestId("gbc-review-toggle-reference").click();
     await expect(page.getByTestId("gbc-review-issue-card-FIN-2")).toBeVisible();
   });
 
@@ -676,7 +742,6 @@ test.describe("Review workbench (Task 6)", () => {
     await selectIssue(page, "FIN-1");
     await page.getByTestId("gbc-review-issue-confirm-FIN-1").click();
     await expect(page.getByTestId("gbc-review-action-notice")).toContainText("分析结果已更新");
-    await openIssueList(page);
     await expect(page.getByTestId("gbc-review-issue-card-FIN-1")).toHaveAttribute("data-workflow-status", "pending");
     await expect(page.getByTestId("gbc-review-issue-card-FIN-1")).toHaveAttribute("aria-current", "true");
     await expect(page.getByTestId("gbc-review-pdf-page-input")).toHaveValue("12");
@@ -692,13 +757,12 @@ test.describe("Review workbench (Task 6)", () => {
       return route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ detail: "temporarily unavailable" }) });
     });
     await page.goto(`/review?job=${JOB_ID}`);
+    await page.getByTestId("gbc-review-scope-pending-toggle").check();
     await page.getByTestId("gbc-review-issue-confirm-FIN-1").click();
     await expect(page.getByTestId("gbc-review-undo")).toBeEnabled();
-    await openIssueList(page);
     await expect(page.getByTestId("gbc-review-issue-card-FIN-1")).toHaveCount(0);
     await expectStatusCounts(page, "已确认 1");
-    await openIssueList(page);
-    await page.getByTestId("gbc-review-scope-all").click();
+    await page.getByTestId("gbc-review-scope-pending-toggle").uncheck();
     await expect(page.getByTestId("gbc-review-issue-card-FIN-1")).toContainText("已确认");
   });
 
@@ -722,12 +786,11 @@ test.describe("Review workbench (Task 6)", () => {
     });
     await page.goto(`/review?job=${JOB_ID}`);
     await expect(page.getByTestId("gbc-review-issue-detail")).toHaveAttribute("data-detail-problem-id", "LONG-0");
-    // 长解释滚到下方后处理，下一条应从标题读起。
-    await page.getByTestId("gbc-review-issue-detail-pane").locator("[data-text-size]").evaluate((element) => { element.scrollTop = element.scrollHeight; });
+    await page.getByTestId("gbc-review-scope-pending-toggle").check();
+    await page.getByTestId("gbc-review-issue-detail-pane").evaluate((element) => { element.scrollTop = element.scrollHeight; });
     await page.getByTestId("gbc-review-issue-confirm-LONG-0").click();
     await expect(page.getByTestId("gbc-review-issue-confirm-LONG-0")).toBeDisabled();
     await expect(page.getByTestId("gbc-review-issue-ignore-LONG-0")).toBeDisabled();
-    await openIssueList(page);
     await expect(page.getByTestId("gbc-review-issue-card-LONG-0")).toHaveCount(1);
     expect(workflowUpdates).toHaveLength(0);
     releaseWrite();
@@ -737,7 +800,6 @@ test.describe("Review workbench (Task 6)", () => {
     await expect(page.getByTestId("gbc-review-pdf-page-input")).toHaveValue("3");
     await expect(page.getByTestId("gbc-review-issue-detail")).toHaveAttribute("data-detail-problem-id", "LONG-1");
     await expect(page.getByTestId("gbc-review-issue-confirm-LONG-1")).toBeVisible();
-    await page.getByTestId("gbc-review-close-list").click();
     await expect(page.getByTestId("gbc-review-issue-detail").locator("h2")).toBeInViewport();
     expect(workflowUpdates).toHaveLength(1);
   });
@@ -755,18 +817,13 @@ test.describe("Review workbench (Task 6)", () => {
     await page.context().addCookies([sessionCookie]);
     await installReviewWorkbenchMocks(page, { reportYear: 2026, workflowUpdates, workflowIssuesState, ruleFindings });
     await page.goto(`/review?job=${JOB_ID}`);
-    await openIssueList(page);
-    await expect(page.getByTestId("gbc-review-scope-pending")).toContainText("待处理 3");
-    await openIssueList(page);
+    await expect(page.getByTestId("gbc-review-issues-count")).toContainText("待判定 3");
+    await page.getByTestId("gbc-review-scope-pending-toggle").check();
     for (let i = 0; i < 3; i++) await expect(page.getByTestId(`gbc-review-issue-card-STATUS-${i}`)).toHaveCount(0);
     for (let i = 3; i < 6; i++) await expect(page.getByTestId(`gbc-review-issue-card-STATUS-${i}`)).toHaveCount(1);
-    await openIssueList(page);
-    await page.getByTestId("gbc-review-scope-all").click();
-    await openIssueList(page);
-    await expect(page.getByTestId("gbc-review-scope-all")).toContainText("全部 6");
-    await page.getByTestId("gbc-review-status-in_package").click();
+    await page.getByTestId("gbc-review-scope-pending-toggle").uncheck();
+    await expect(page.getByTestId("gbc-review-issues-count")).toContainText("共 6 条");
     await expect(page.getByTestId("gbc-review-issue-card-STATUS-2")).toContainText("已进整改包");
-    await expect(page.getByTestId("gbc-review-issues-list").locator("[data-review-problem-id]")).toHaveCount(1);
   });
 
   test("保存期间切换材料，旧决定不串入新材料且操作锁正常释放", async ({ page }) => {
@@ -803,11 +860,9 @@ test.describe("Review workbench (Task 6)", () => {
     await expect(page.getByTestId("gbc-review-issue-confirm-FIN-1")).toBeDisabled();
     // Next 支持的原生历史导航保留页面组件，覆盖同一个工作台切换 job 的竞态。
     await page.evaluate((url) => window.history.pushState(null, "", url), `/review?job=${nextJob}`);
-    await openIssueList(page);
-    await expect(page.getByTestId("gbc-review-scope-pending")).toHaveAttribute("aria-pressed", "true");
+    await expect(page.getByTestId("gbc-review-issues-count")).toContainText("待判定 1");
     releaseWrite();
     await expect(page.getByTestId("gbc-review-issue-confirm-FIN-1")).toBeEnabled();
-    await openIssueList(page);
     await expect(page.getByTestId("gbc-review-issue-card-FIN-1")).toHaveAttribute("data-workflow-status", "pending");
     await expect(page.getByTestId("gbc-review-decision-notice")).toHaveCount(0);
     await ignoreWithReason(page, "FIN-1");
@@ -1038,6 +1093,7 @@ test.describe("Review workbench (Task 6)", () => {
     await cultureBtn.click();
     await expect(page.getByTestId("gbc-review-issue-detail")).toHaveAttribute("data-detail-problem-id", "issue-207");
 
+    await page.getByTestId("gbc-review-tab-more").click();
     await page.getByTestId("gbc-review-tab-checks").click();
     const retireGroup = checks.getByTestId("gbc-unfinished-group-source-2");
     await retireGroup.locator("button").first().click();
@@ -1222,7 +1278,9 @@ test.describe("Review workbench (Task 6)", () => {
     });
 
     await page.goto(`/review?job=${JOB_ID}`);
-    await expect(page.getByTestId("gbc-review-tab-checks")).toContainText("核对未完成 1");
+    await page.getByTestId("gbc-review-tab-more").click();
+    await expect(page.getByTestId("gbc-review-tab-checks")).toContainText("核对未完成（1）");
+    await page.getByLabel("关闭菜单").click();
 
     // 1. 十三号（仅少“支出”）：直接亮明“仅文字规范 · 金额已自动核对”
     await selectIssue(page, "issue-201-suffix");
@@ -1252,7 +1310,9 @@ test.describe("Review workbench (Task 6)", () => {
     await expect(statusBanner).toContainText("已人工表态");
     await expect(statusBanner).toContainText("核对无误");
     await expect(statusBanner).not.toContainText("尚未完成");
-    await expect(page.getByTestId("gbc-review-tab-checks")).toContainText("核对未完成 0");
+    await page.getByTestId("gbc-review-tab-more").click();
+    await expect(page.getByTestId("gbc-review-tab-checks")).toContainText("核对未完成（0）");
+    await page.getByLabel("关闭菜单").click();
 
     // 3. 切到共享同一 source-1 的十五号（207-99 款）：顶部与内联标题均应同步显示已完成人工核对，不再提示尚未完成
     await selectIssue(page, "issue-20799-culture");
@@ -1263,7 +1323,9 @@ test.describe("Review workbench (Task 6)", () => {
 
     // 4. 在 207-99 卡内撤销表态后，计数与两张卡的提示均应同步恢复为“尚未完成 / 有 1 项核对未完成”
     await linkedSection.getByTestId("gbc-inline-unfinished-undo-source-1").click();
-    await expect(page.getByTestId("gbc-review-tab-checks")).toContainText("核对未完成 1");
+    await page.getByTestId("gbc-review-tab-more").click();
+    await expect(page.getByTestId("gbc-review-tab-checks")).toContainText("核对未完成（1）");
+    await page.getByLabel("关闭菜单").click();
     await expect(statusBanner).toContainText("影响金额自动核对");
     await expect(statusBanner).toContainText("尚未完成");
     await expect(linkedSection).toContainText("有 1 项核对未完成");

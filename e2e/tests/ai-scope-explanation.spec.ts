@@ -149,11 +149,14 @@ const partialMeta = {
   conclusion_scope: "incomplete_scope",
 };
 
-/** 问题列表按需展开：断言列表行之前先展开（已展开时不重复点击）。 */
+/** 问题列表在 Plan A 右栏手风琴中默认展开。 */
 async function openIssueList(page: Page) {
-  const toggle = page.getByTestId("gbc-review-toggle-list");
-  if ((await toggle.getAttribute("aria-expanded")) !== "true") await toggle.click();
-  await expect(page.getByTestId("gbc-review-list-panel")).toBeVisible();
+  await expect(page.getByTestId("gbc-review-issues-list")).toBeVisible();
+}
+
+async function openInfoPanel(page: Page) {
+  await page.getByTestId("gbc-review-state-progress").click();
+  await expect(page.getByTestId("gbc-review-info-panel")).toBeVisible();
 }
 
 test.describe("AI scope and explanation visibility", () => {
@@ -163,16 +166,11 @@ test.describe("AI scope and explanation visibility", () => {
     await page.goto(`/review?job=${JOB_ID}`);
     await expect(page.getByTestId("gbc-review-workbench-page")).toBeVisible({ timeout: 15_000 });
 
-    // 不点击任何东西，顶栏 AI 标识已写出完成计数与未检页码。
-    const chip = page.getByTestId("gbc-review-state-ai");
-    await expect(chip).toContainText("AI 检查完成 3/4 单元");
-    await expect(chip).toContainText("未完成：说明一致性第13-14、20页");
-    // 问题队列不再重复放一条检查范围条。
     await expect(page.getByTestId("gbc-review-issues-tab")).toBeVisible();
     await expect(page.getByTestId("gbc-review-ai-scope")).toHaveCount(0);
 
-    // 完整计数、结论作用域、错误类型、尝试次数在 AI 标识打开的状态面板里。
-    await chip.click();
+    // 完整计数、结论作用域、错误类型、尝试次数在状态详情抽屉里。
+    await openInfoPanel(page);
     const panelScope = page.getByTestId("gbc-review-ai-scope-panel");
     await expect(panelScope).toBeInViewport();
     await expect(panelScope.getByTestId("gbc-review-ai-scope-panel-headline")).toContainText("有效完成 3/4");
@@ -186,17 +184,22 @@ test.describe("AI scope and explanation visibility", () => {
     await page.getByTestId("gbc-review-info-panel-close").click();
 
     await openIssueList(page);
-    await page.getByTestId("gbc-review-issue-card-FIN-EXPLAIN-1").click();
+    const explainCard = page.getByTestId("gbc-review-issue-card-FIN-EXPLAIN-1");
+    if ((await explainCard.getAttribute("aria-expanded")) !== "true") {
+      await explainCard.click();
+    }
     const explanation = page.getByTestId("gbc-review-issue-explanation-FIN-EXPLAIN-1");
     await expect(explanation).toBeVisible();
     // 数字短时三栏并排：标签与数值分行显示。
     await expect(explanation.getByLabel("金额对照")).toContainText("当前值141.12");
     await expect(explanation.getByLabel("金额对照")).toContainText("应为165.80");
     await expect(explanation.getByLabel("金额对照")).toContainText("差额-24.68");
-    await expect(explanation).toContainText("检查项：final_disclosure_amount");
-    await expect(explanation).toContainText("表/章节：五、一般公共预算财政拨款支出决算情况说明");
-    await expect(explanation).toContainText("程序按已定位事实计算");
-    await expect(explanation).toContainText("单位：万元");
+    const basis = page.getByTestId("gbc-review-basis-FIN-EXPLAIN-1");
+    await basis.locator("summary").click();
+    await expect(basis).toContainText("final_disclosure_amount");
+    await expect(basis).toContainText("五、一般公共预算财政拨款支出决算情况说明");
+    await expect(basis).toContainText("程序按已定位事实计算");
+    await expect(basis).toContainText("单位：万元");
     await page.screenshot({ path: test.info().outputPath("ai-scope-partial.png") });
   });
 
@@ -227,9 +230,7 @@ test.describe("AI scope and explanation visibility", () => {
     });
     await page.goto(`/review?job=${JOB_ID}`);
     await expect(page.getByTestId("gbc-review-workbench-page")).toBeVisible({ timeout: 15_000 });
-    const chip = page.getByTestId("gbc-review-state-ai");
-    await expect(chip).toHaveText("AI 检查未执行");
-    await chip.click();
+    await openInfoPanel(page);
     const scope = page.getByTestId("gbc-review-ai-scope-panel");
     await expect(scope.getByTestId("gbc-review-ai-scope-panel-headline")).toContainText("本次未执行");
     await expect(scope).toContainText("文字语义检查未执行");
@@ -269,19 +270,32 @@ test.describe("AI scope and explanation visibility", () => {
     await installMocks(page, completeMeta, reviewReport);
     await page.goto(`/review?job=${JOB_ID}`);
     await expect(page.getByTestId("gbc-review-workbench-page")).toBeVisible({ timeout: 15_000 });
-    // 待核实的 AI 候选在参考页签，不计入完成条件。
-    await page.getByTestId("gbc-review-tab-reference").click();
+    // 证据已核验的 AI 候选默认在独立「大模型复核发现」分区可见，无需折叠在仅供参考抽屉里；可确认入账且保留来源标识。
     await openIssueList(page);
-    const card = page.locator('[data-review-problem-id="AI-CANON-1"]');
+    const aiSection = page.getByTestId("gbc-review-ai-candidates-section");
+    await expect(aiSection).toBeVisible();
+    await expect(aiSection).toContainText("大模型复核发现 1");
+    const card = aiSection.locator('[data-review-problem-id="AI-CANON-1"]');
     await expect(card).toHaveCount(1);
-    await card.click();
+    if ((await card.getAttribute("aria-expanded")) !== "true") {
+      await expect(card.getByTestId("gbc-review-row-source-badge")).toContainText("AI");
+      await card.click();
+    } else {
+      await page.getByTestId("gbc-review-collapse-card").click();
+      await expect(card.getByTestId("gbc-review-row-source-badge")).toContainText("AI");
+      await card.click();
+    }
+    await expect(page.getByTestId("gbc-review-card-source-badge")).toContainText("大模型");
+    await expect(page.getByTestId("gbc-review-issue-confirm-AI-CANON-1")).toBeVisible();
     const explanation = page.getByTestId("gbc-review-issue-explanation-AI-CANON-1");
     await expect(explanation).toBeVisible();
     await expect(explanation).toContainText("当前值：说明列示该科目支出决算为141.12万元");
     await expect(explanation).toContainText("应为：表格列示该科目支出决算合计为165.80万元");
-    await expect(explanation).toContainText("数值来源：模型声称，尚未经程序核实");
-    await expect(page.getByText("跨段证据 1")).toBeVisible();
-    await expect(page.getByText("跨段证据 2")).toBeVisible();
+    const canonBasis = page.getByTestId("gbc-review-basis-AI-CANON-1");
+    await canonBasis.locator("summary").click();
+    await expect(canonBasis).toContainText("模型声称，尚未经程序核实");
+    await expect(page.getByText("跨段证据 1", { exact: true })).toBeVisible();
+    await expect(page.getByText("跨段证据 2", { exact: true })).toBeVisible();
   });
 
   test("历史结果缺覆盖记录时写“未记录”，不冒充已完成", async ({ page }) => {
@@ -292,9 +306,7 @@ test.describe("AI scope and explanation visibility", () => {
     });
     await page.goto(`/review?job=${JOB_ID}`);
     await expect(page.getByTestId("gbc-review-workbench-page")).toBeVisible({ timeout: 15_000 });
-    const chip = page.getByTestId("gbc-review-state-ai");
-    await expect(chip).toHaveText("AI 检查未记录");
-    await chip.click();
+    await openInfoPanel(page);
     const scope = page.getByTestId("gbc-review-ai-scope-panel");
     await expect(scope.getByTestId("gbc-review-ai-scope-panel-headline")).toContainText("覆盖信息未记录");
     await expect(scope).not.toContainText("已完整完成");
@@ -313,8 +325,6 @@ test.describe("AI scope and explanation visibility", () => {
       evidence_status: "complete",
       location: { page: 20 },
     };
-    // AI 发现按复核报告口径归入参考（ai_candidate），与真实后端一致；只给
-    // ai_findings 而不给复核报告时，前端会把它当成正式问题放进「必须处理」。
     const reviewReport = {
       issues: [],
       tips: [],
@@ -323,11 +333,8 @@ test.describe("AI scope and explanation visibility", () => {
     await installMocks(page, completeMeta, reviewReport, [aiFinding]);
     await page.goto(`/review?job=${JOB_ID}`);
     await expect(page.getByTestId("gbc-review-workbench-page")).toBeVisible({ timeout: 15_000 });
-    // AI 标识 → 检查与复核状态面板 → AI 文字检查一节里的“查看大模型参考条目”。
-    await page.getByTestId("gbc-review-state-ai").click();
+    await openInfoPanel(page);
     await page.getByRole("button", { name: "查看大模型参考条目" }).click();
-    // 来源筛选在问题列表面板内；先展开列表，再确认直接落在「大模型」来源，
-    // 而不是 20 条参考里的第一条。
     await openIssueList(page);
     await expect(page.getByTestId("gbc-review-source-ai")).toHaveAttribute("aria-pressed", "true");
     await expect(page.locator('[data-review-problem-id="AI-NAV-1"]')).toHaveCount(1);

@@ -344,11 +344,9 @@ async function expectGateBlockers(page: Page, text: string | null) {
   await page.getByTestId("gbc-review-info-panel-close").click();
 }
 
-/** 问题列表按需展开：断言列表行之前先展开（已展开时不重复点击）。 */
+/** 问题列表在 Plan A 右栏手风琴中默认展开。 */
 async function openIssueList(page: Page) {
-  const toggle = page.getByTestId("gbc-review-toggle-list");
-  if ((await toggle.getAttribute("aria-expanded")) !== "true") await toggle.click();
-  await expect(page.getByTestId("gbc-review-list-panel")).toBeVisible();
+  await expect(page.getByTestId("gbc-review-issues-list")).toBeVisible();
 }
 
 /** 必须处理里补核条目的 id（与 obligationProblems.obligationProblemId 一致）。 */
@@ -368,9 +366,12 @@ test.describe("技术诊断退出业务问题队列（2026-11-16）", () => {
     await expect(page.getByTestId("gbc-review-tab-obligations")).toHaveCount(0);
 
     // 技术诊断不再进入「必须处理」，也不再生成 obligation:* 业务问题卡片。
-    await expect(page.getByTestId("gbc-review-tab-issues")).toContainText("必须处理 0");
-    await page.getByTestId("gbc-review-tab-reference").click();
+    await expect(page.getByTestId("gbc-review-issues-count")).toContainText("待判定 0");
     await openIssueList(page);
+    const refToggle = page.getByTestId("gbc-review-toggle-reference");
+    if ((await refToggle.count()) > 0 && (await refToggle.getAttribute("aria-expanded")) !== "true") {
+      await refToggle.click();
+    }
     for (const item of state.obligations) {
       await expect(page.getByTestId(`gbc-review-issue-card-${entry(item.obligation_id)}`)).toHaveCount(0);
     }
@@ -386,6 +387,7 @@ test.describe("技术诊断退出业务问题队列（2026-11-16）", () => {
     // 已展示问题的复核仍可完成；技术覆盖缺口不阻断签核。
     await expect(page.getByTestId("gbc-review-complete")).toBeEnabled();
     await page.getByTestId("gbc-review-complete").click();
+    await page.getByTestId("gbc-review-complete-confirm").click();
     await expect(page.getByTestId("gbc-review-completed-summary")).toContainText("e2e-reviewer");
     expect(state.completeCalls).toBe(1);
     // 页面不再调用补核决定接口：技术诊断不要求逐条业务决定。

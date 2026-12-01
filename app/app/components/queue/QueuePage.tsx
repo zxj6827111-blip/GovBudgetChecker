@@ -416,13 +416,13 @@ export function QueuePage() {
           value={filters.year}
           onChange={(event) => updateFilters({ year: event.target.value })}
           data-testid="gbc-queue-year-filter"
-          aria-label="按年份筛选"
+          aria-label="按自然年度筛选"
           className="rounded-md border border-border bg-white px-3 py-2 text-sm text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400"
         >
-          <option value="">全部年份</option>
+          <option value="">全部年度</option>
           {availableYears.map((year) => (
             <option key={year} value={String(year)}>
-              {year}
+              {year} 年度
             </option>
           ))}
           <option value="unresolved">未识别到</option>

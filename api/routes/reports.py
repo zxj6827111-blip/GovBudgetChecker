@@ -8,15 +8,20 @@ import io
 import json
 import os
 import logging
+import re
 import zipfile
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Literal, Mapping, Optional, Sequence, Tuple
+from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
+from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
 from api import runtime
-from api.auth_utils import require_job_access, require_login
+from api.auth_utils import require_job_access, require_login, user_can_access_job
+from src.schemas.issues import COMPLETED_JOB_STATUSES, normalize_job_status
 from src.utils.issue_display import build_issue_display
 
 router = APIRouter()
@@ -41,6 +46,7 @@ _SEVERITY_LABELS: Dict[str, str] = {
     "manual_review": "待人工复核",
 }
 _DOCX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+_XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 _PDF_EXPORT_RENDERER_VERSION = "canonical-v4-member-evidence"
 _ERROR_SEVERITIES = {"critical", "high", "error"}
 _RISK_SEVERITIES = {"medium", "warn", "warning"}
@@ -1029,8 +1035,12 @@ def _build_csv_summary_row(
     return {key: row.get(key, "") for key in _CSV_FIELDNAMES}
 
 
+_XML_ILLEGAL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+_CD_UNSAFE_FALLBACK_RE = re.compile(r'[\x00-\x1f\x7f"\\;]+')
+
+
 def _xml_escape(value: Any) -> str:
-    text = str(value if value is not None else "")
+    text = _XML_ILLEGAL_CHARS_RE.sub("", str(value if value is not None else ""))
     return (
         text.replace("&", "&amp;")
         .replace("<", "&lt;")
@@ -1407,7 +1417,7 @@ def _create_docx_report(
 
 
 def _resolve_source_pdf(job_id: str, status_payload: Dict[str, Any]) -> Path:
-    job_dir = runtime.UPLOAD_ROOT / job_id
+    job_dir = runtime.resolve_job_dir(job_id)
     if not job_dir.exists():
         raise HTTPException(status_code=404, detail="job_id does not exist")
 
@@ -1447,7 +1457,7 @@ def _resolve_source_pdf(job_id: str, status_payload: Dict[str, Any]) -> Path:
 
 
 def _resolve_report_pdf(job_id: str, status_payload: Dict[str, Any]) -> Path:
-    job_dir = runtime.UPLOAD_ROOT / job_id
+    job_dir = runtime.resolve_job_dir(job_id)
     if not job_dir.exists():
         raise HTTPException(status_code=404, detail="job_id does not exist")
 
@@ -1786,7 +1796,7 @@ def _annotated_output_path(
     slug = revision or "unversioned"
     for part in ("/", "\\", ".."):
         slug = slug.replace(part, "_")
-    return (runtime.UPLOAD_ROOT / job_id / f"annotated-{slug}-{issues_digest}.pdf").resolve()
+    return (runtime.resolve_job_dir(job_id) / f"annotated-{slug}-{issues_digest}.pdf").resolve()
 
 
 def _create_zero_issue_appendix_pdf(
@@ -2082,18 +2092,33 @@ def _create_annotated_pdf(
     return output_path
 
 
+def _validate_analysis_revision(analysis_revision: Optional[str]) -> Optional[str]:
+    if not analysis_revision:
+        return None
+    raw = str(analysis_revision)
+    revision = raw.strip()
+    if (
+        not revision
+        or "\x00" in raw
+        or ".." in revision
+        or "/" in revision
+        or "\\" in revision
+        or revision.startswith(".")
+    ):
+        raise HTTPException(status_code=422, detail="invalid analysis_revision")
+    return revision
+
+
 def _load_revision_payload(job_id: str, analysis_revision: Optional[str]) -> Dict[str, Any]:
     """按 revision id 读取历史分析版本快照（AC-12：历史版本下载入口）。
 
     不传 revision 时返回当前 status payload；传入时只接受目录名或
     analysis_revision 精确匹配，路径穿越被拒绝，找不到返回 404。
     """
-    if not analysis_revision:
+    revision = _validate_analysis_revision(analysis_revision)
+    if not revision:
         return runtime.get_job_status_payload(job_id)
-    revision = str(analysis_revision).strip()
-    if not revision or "/" in revision or "\\" in revision or revision.startswith("."):
-        raise HTTPException(status_code=422, detail="invalid analysis_revision")
-    versions_dir = runtime.UPLOAD_ROOT / job_id / "analysis_versions"
+    versions_dir = runtime.resolve_job_dir(job_id) / "analysis_versions"
     candidates: List[Path] = []
     direct = versions_dir / revision / "status.json"
     if direct.is_file():
@@ -2140,10 +2165,11 @@ def _hydrate_version_bound_decisions(job_id: str, payload: Dict[str, Any]) -> Di
 async def _load_export_obligation_review(
     job_id: str, payload: Dict[str, Any], user: Dict[str, Any],
 ) -> Dict[str, Any]:
-    """补核决定属于复核会话；只附加到同一当前分析，不能覆盖引擎回执或串入历史。"""
+    """补核决定属于复核会话；支持当前分析及历史已完成复核的整改版本快照。"""
     from api import material_access
-    from src.services import review_lifecycle_service
-    from src.services.material_detail_query_service import MaterialDetailQueryService
+    from src.engine.check_obligations import get_obligation
+    from src.services import review_lifecycle_service, review_obligation_store, review_session_store
+    from src.services.material_detail_query_service import MaterialDetailQueryService, publication_source_fields
 
     async def load(conn: Any) -> Dict[str, Any]:
         # 指针和复核会话须在同一只读快照内读取，防止重分析期间拼接两个代际。
@@ -2159,39 +2185,238 @@ async def _load_export_obligation_review(
             if not context.review_context.available or context.review is None:
                 return {"available": False, "reason": "review_context_unavailable"}
             review = context.review.model_dump(mode="json")
+            slot = await MaterialDetailQueryService(conn).load_slot_row(review["slot_id"])
+            material_access.require_slot_access(
+                material_access.build_access_scope(user), slot, review["slot_id"]
+            )
             analysis = review["current_analysis"]
             document_version = (payload.get("structured_ingest") or {}).get("document_version_id")
-            if (analysis.get("job_uuid") != job_id
-                    or analysis.get("analysis_revision") != row["analysis_revision"]
-                    or analysis.get("document_version_id") != document_version):
+            is_current_analysis = (
+                analysis.get("job_uuid") == job_id
+                and analysis.get("analysis_revision") == row["analysis_revision"]
+                and analysis.get("document_version_id") == document_version
+            )
+            if is_current_analysis:
+                basis = analysis.get("analysis_basis_token")
+                session = review.get("current_session")
+                if session is None:
+                    session = next((item for item in review.get("history", [])
+                                    if item.get("status") == "completed"
+                                    and item.get("analysis_job_uuid") == job_id
+                                    and item.get("analysis_basis_token") == basis), None)
+                if session and (session.get("analysis_job_uuid") != job_id
+                                or session.get("analysis_basis_token") != basis
+                                or session.get("document_version_id") != document_version):
+                    return {"available": False, "reason": "review_session_identity_mismatch"}
+                block = review["obligation_review"]
+                keys = ("obligation_id", "title", "decision", "decision_revision", "decided_by",
+                        "decided_at", "note", "evidence_reference", "locations")
+                items: List[Dict[str, Any]] = []
+                if session:
+                    for item in block.get("items", []):
+                        raw_scoped = item.get("scope_decisions")
+                        scoped = (
+                            {
+                                str(scope): dict(scope_val)
+                                for scope, scope_val in raw_scoped.items()
+                                if isinstance(scope_val, Mapping) and scope_val.get("decision") is not None
+                            }
+                            if isinstance(raw_scoped, Mapping)
+                            else {}
+                        )
+                        if item.get("decision") is None and not scoped:
+                            continue
+                        entry = {key: item.get(key) for key in keys}
+                        if scoped:
+                            entry["scope_decisions"] = scoped
+                        items.append(entry)
+                result = {
+                    "available": bool(block.get("available")), "reason": block.get("reason"),
+                    "is_historical": False,
+                    "analysis_revision": revision, "analysis_basis_token": basis,
+                    "document_version_id": document_version,
+                    "review_session_id": session.get("review_session_id") if session else None,
+                    "session_status": session.get("status") if session else "not_started",
+                    "pending_total": block.get("pending_total"), "covered_total": block.get("covered_total"),
+                    "items": items,
+                }
+                if session and session.get("status") == "completed":
+                    saved_session = await review_session_store.get_session_by_id(conn, session["review_session_id"])
+                    source = ((saved_session or {}).get("review_result") or {}).get("material_source")
+                    if isinstance(source, Mapping):
+                        source_fields = publication_source_fields(source)
+                        result["material_source"] = (
+                            source_fields if any(source_fields.values()) else _extract_frozen_payload_source(payload)
+                        )
+                return result
+
+            # 历史版本/历史分析分支：仅当存在同一 (slot_id, document_version_id, job_uuid, basis)
+            # 且曾明确完成过人工复核 (completed_at IS NOT NULL AND completed_by IS NOT NULL) 时放行。
+            if document_version is None or isinstance(document_version, bool):
                 return {"available": False, "reason": "analysis_identity_mismatch"}
-            slot = await MaterialDetailQueryService(conn).load_slot_row(review["slot_id"])
-            material_access.require_slot_access(material_access.build_access_scope(user), slot, review["slot_id"])
-            basis = analysis.get("analysis_basis_token")
-            session = review.get("current_session")
-            if session is None:
-                session = next((item for item in review.get("history", [])
-                                if item.get("status") == "completed"
-                                and item.get("analysis_job_uuid") == job_id
-                                and item.get("analysis_basis_token") == basis), None)
-            if session and (session.get("analysis_job_uuid") != job_id
-                            or session.get("analysis_basis_token") != basis
-                            or session.get("document_version_id") != document_version):
-                return {"available": False, "reason": "review_session_identity_mismatch"}
-            block = review["obligation_review"]
-            keys = ("obligation_id", "title", "decision", "decision_revision", "decided_by",
-                    "decided_at", "note", "evidence_reference", "locations")
-            items = [{key: item.get(key) for key in keys} for item in block.get("items", [])
-                     if item.get("decision") is not None] if session else []
-            return {
-                "available": bool(block.get("available")), "reason": block.get("reason"),
-                "analysis_revision": revision, "analysis_basis_token": basis,
-                "document_version_id": document_version,
-                "review_session_id": session.get("review_session_id") if session else None,
-                "session_status": session.get("status") if session else "not_started",
-                "pending_total": block.get("pending_total"), "covered_total": block.get("covered_total"),
-                "items": items,
+            try:
+                doc_ver_int = int(document_version)
+            except (TypeError, ValueError):
+                return {"available": False, "reason": "analysis_identity_mismatch"}
+
+            ver_row = await conn.fetchrow(
+                """
+                SELECT v.id,
+                       (
+                           SELECT COUNT(*)::int
+                           FROM fiscal_document_versions v2
+                           WHERE v2.slot_id = v.slot_id
+                             AND (v2.created_at, v2.id) <= (v.created_at, v.id)
+                       ) AS version_number
+                FROM fiscal_document_versions v
+                WHERE v.id = $1 AND v.slot_id = $2::uuid
+                """,
+                doc_ver_int,
+                review["slot_id"],
+            )
+            if not ver_row:
+                return {"available": False, "reason": "analysis_identity_mismatch"}
+
+            expected_basis = review_session_store.build_analysis_basis_token(
+                job_id, row.get("analysis_revision")
+            )
+            hist_row = await conn.fetchrow(
+                """
+                SELECT id::text AS review_session_id,
+                       slot_id::text AS slot_id,
+                       document_version_id,
+                       analysis_job_uuid,
+                       analysis_basis_token,
+                       status,
+                       completed_by,
+                       completed_at,
+                       review_result
+                FROM review_sessions
+                WHERE slot_id = $1::uuid
+                  AND analysis_job_uuid = $2
+                  AND document_version_id = $3
+                  AND analysis_basis_token = $4
+                  AND completed_at IS NOT NULL
+                  AND completed_by IS NOT NULL
+                ORDER BY
+                  CASE WHEN status = 'completed' THEN 0 ELSE 1 END,
+                  completed_at DESC NULLS LAST,
+                  created_at DESC,
+                  id DESC
+                LIMIT 1
+                """,
+                review["slot_id"],
+                job_id,
+                doc_ver_int,
+                expected_basis,
+            )
+            if not hist_row:
+                return {"available": False, "reason": "analysis_identity_mismatch"}
+
+            hist_session = dict(hist_row)
+            raw_hist_result = hist_session.get("review_result")
+            if isinstance(raw_hist_result, str):
+                try:
+                    raw_hist_result = json.loads(raw_hist_result)
+                except ValueError:
+                    raw_hist_result = {}
+            hist_result_dict = raw_hist_result if isinstance(raw_hist_result, Mapping) else {}
+            raw_confirmed_findings = hist_result_dict.get("confirmed_findings")
+            confirmed_findings_snapshot = (
+                list(raw_confirmed_findings) if isinstance(raw_confirmed_findings, list) else None
+            )
+            decision_rows = await review_obligation_store.list_session_decisions(
+                conn, hist_session["review_session_id"]
+            )
+            grouped_entries: Dict[str, Dict[str, Any]] = {}
+            for drow in decision_rows:
+                oid = str(drow.get("obligation_id") or "").strip()
+                if not oid:
+                    continue
+                dec_val = str(drow.get("decision") or "").strip() or None
+                if dec_val is None:
+                    continue
+                decided_at_val = drow.get("reviewed_at")
+                decided_at_iso = (
+                    decided_at_val.isoformat()
+                    if hasattr(decided_at_val, "isoformat")
+                    else (str(decided_at_val) if decided_at_val is not None else None)
+                )
+                entry = grouped_entries.get(oid)
+                if entry is None:
+                    defn = get_obligation(oid)
+                    entry = {
+                        "obligation_id": oid,
+                        "title": defn.title if defn else oid,
+                        "decision": None,
+                        "decision_revision": None,
+                        "decided_by": None,
+                        "decided_at": None,
+                        "note": None,
+                        "evidence_reference": None,
+                        "locations": [],
+                    }
+                    grouped_entries[oid] = entry
+                scope_key = str(drow.get("scope_key") or "").strip()
+                if scope_key:
+                    scoped_map = entry.setdefault("scope_decisions", {})
+                    scoped_map[scope_key] = {
+                        "decision": dec_val,
+                        "decision_revision": drow.get("revision"),
+                        "decided_by": drow.get("reviewer"),
+                        "decided_at": decided_at_iso,
+                        "note": drow.get("note"),
+                        "evidence_reference": drow.get("evidence_reference"),
+                    }
+                else:
+                    entry.update(
+                        {
+                            "decision": dec_val,
+                            "decision_revision": drow.get("revision"),
+                            "decided_by": drow.get("reviewer"),
+                            "decided_at": decided_at_iso,
+                            "note": drow.get("note"),
+                            "evidence_reference": drow.get("evidence_reference"),
+                        }
+                    )
+
+            completed_at_val = hist_session.get("completed_at")
+            completed_at_iso = (
+                completed_at_val.isoformat()
+                if hasattr(completed_at_val, "isoformat")
+                else (str(completed_at_val) if completed_at_val is not None else None)
+            )
+            frozen_source = hist_result_dict.get("material_source")
+            legacy_source = hist_result_dict.get("source")
+            if isinstance(frozen_source, Mapping):
+                source_fields = publication_source_fields(frozen_source)
+                if not any(source_fields.values()):
+                    source_fields = _extract_frozen_payload_source(payload)
+            else:
+                source_fields = publication_source_fields(hist_result_dict)
+                if not any(source_fields.values()) and isinstance(legacy_source, Mapping):
+                    source_fields = publication_source_fields(legacy_source)
+            result = {
+                "available": True,
+                "reason": None,
+                "is_historical": True,
+                "version_number": int(ver_row["version_number"]) if ver_row.get("version_number") else None,
+                "completed_by": hist_session.get("completed_by"),
+                "completed_at": completed_at_iso,
+                "analysis_revision": revision,
+                "analysis_basis_token": hist_session.get("analysis_basis_token"),
+                "document_version_id": doc_ver_int,
+                "review_session_id": hist_session.get("review_session_id"),
+                "session_status": "completed",
+                "pending_total": 0,
+                "covered_total": None,
+                "confirmed_findings": confirmed_findings_snapshot,
+                **source_fields,
+                "items": list(grouped_entries.values()),
             }
+            if isinstance(frozen_source, Mapping):
+                result["material_source"] = source_fields
+            return result
 
     return await material_access.with_connection(load)
 
@@ -2205,36 +2430,195 @@ def _obligation_review_lines(payload: Dict[str, Any]) -> List[str]:
     labels = {"verified_ok": "核对无误", "verified_issue": "确认有问题",
               "not_applicable": "不适用", "pending": "恢复待处理"}
     lines = ["人工补核记录（引擎自动检查状态保持原样）："]
+    has_records = False
     for item in block.get("items", []):
-        lines.extend([
-            f"{item.get('obligation_id')} · {item.get('title')}：{labels.get(item.get('decision'), item.get('decision'))}",
-            f"复核人：{item.get('decided_by') or '未记录'}；时间：{item.get('decided_at') or '未记录'}；决定版本：{item.get('decision_revision')}",
-            f"补核说明：{item.get('note') or '未记录'}；证据位置：{item.get('evidence_reference') or '见补核说明'}",
-        ])
-    if not block.get("items"):
+        scoped = item.get("scope_decisions")
+        if isinstance(scoped, Mapping) and scoped:
+            for scope_key, sdec in sorted(scoped.items(), key=lambda kv: str(kv[0])):
+                if not isinstance(sdec, Mapping) or sdec.get("decision") is None:
+                    continue
+                has_records = True
+                lines.extend([
+                    f"{item.get('obligation_id')} [{scope_key}] · {item.get('title')}：{labels.get(sdec.get('decision'), sdec.get('decision'))}",
+                    f"复核人：{sdec.get('decided_by') or '未记录'}；时间：{sdec.get('decided_at') or '未记录'}；决定版本：{sdec.get('decision_revision')}",
+                    f"补核说明：{sdec.get('note') or '未记录'}；证据位置：{sdec.get('evidence_reference') or '见补核说明'}",
+                ])
+        if item.get("decision") is not None:
+            has_records = True
+            lines.extend([
+                f"{item.get('obligation_id')} · {item.get('title')}：{labels.get(item.get('decision'), item.get('decision'))}",
+                f"复核人：{item.get('decided_by') or '未记录'}；时间：{item.get('decided_at') or '未记录'}；决定版本：{item.get('decision_revision')}",
+                f"补核说明：{item.get('note') or '未记录'}；证据位置：{item.get('evidence_reference') or '见补核说明'}",
+            ])
+    if not has_records:
         lines.append("尚无已保存的人工补核决定。")
     return lines
 
 
-@router.get("/api/reports/download")
-async def download_report(
-    request: Request,
+def _extract_frozen_payload_source(payload: Mapping[str, Any]) -> Dict[str, Optional[str]]:
+    """提取随当前作业/历史版本快照冻结的来源网址与发布日期，避免历史导出串读槽位新版本来源。"""
+    from src.services.material_detail_query_service import publication_source_fields
+
+    rr = payload.get("review_report") if isinstance(payload.get("review_report"), Mapping) else {}
+    rr_meta = rr.get("metadata") if isinstance(rr.get("metadata"), Mapping) else {}
+    ob_review = rr.get("obligation_review") if isinstance(rr.get("obligation_review"), Mapping) else {}
+    si = payload.get("structured_ingest") if isinstance(payload.get("structured_ingest"), Mapping) else {}
+    si_slot = si.get("material_slot") if isinstance(si.get("material_slot"), Mapping) else {}
+    si_src = si.get("material_source") if isinstance(si.get("material_source"), Mapping) else {}
+    si_source = si.get("source") if isinstance(si.get("source"), Mapping) else {}
+    res = payload.get("result") if isinstance(payload.get("result"), Mapping) else {}
+    res_meta = res.get("meta") if isinstance(res.get("meta"), Mapping) else {}
+
+    # 每层可以是一个独立来源。优先级选中哪条，就使用该条自己的两个字段。
+    for box in (ob_review, payload, rr_meta, si_src, si_source, si, si_slot, res, res_meta):
+        fields = publication_source_fields(box)
+        if any(fields.values()):
+            return fields
+    return {"source_url": None, "published_at": None}
+
+
+async def _load_export_material_source(
     job_id: str,
-    format: str = Query(default="pdf", pattern="^(pdf|json|csv|docx)$"),
-    analysis_revision: Optional[str] = Query(default=None),
-):
-    _, _, user, status_payload = require_job_access(request, job_id)
-    if analysis_revision and ("/" in analysis_revision or "\\" in analysis_revision or analysis_revision.startswith('.')):
-        raise HTTPException(status_code=422,detail='invalid analysis_revision')
-    if os.getenv('DATABASE_URL'):
+    payload: Mapping[str, Any],
+) -> Dict[str, Optional[str]]:
+    """正式复核优先使用完成快照。历史材料的来源只从该版快照取。"""
+    from api import material_access
+    from src.services.material_detail_query_service import MaterialDetailQueryService, publication_source_fields
+
+    rr = payload.get("review_report") if isinstance(payload.get("review_report"), Mapping) else {}
+    ob_review = rr.get("obligation_review") if isinstance(rr.get("obligation_review"), Mapping) else {}
+    if isinstance(ob_review.get("material_source"), Mapping):
+        return publication_source_fields(ob_review["material_source"])
+    frozen = _extract_frozen_payload_source(payload)
+    if ob_review.get("is_historical"):
+        return frozen
+
+    si = payload.get("structured_ingest") if isinstance(payload.get("structured_ingest"), Mapping) else {}
+    slot = si.get("material_slot") if isinstance(si.get("material_slot"), Mapping) else {}
+    slot_id = str(
+        slot.get("slot_id") or payload.get("slot_id") or ""
+    ).strip() or None
+    payload_doc_ver = si.get("document_version_id")
+    if payload_doc_ver is None:
+        payload_doc_ver = ob_review.get("document_version_id")
+    if isinstance(payload_doc_ver, bool):
+        return frozen
+    try:
+        document_version_id = int(payload_doc_ver) if payload_doc_ver is not None else None
+    except (TypeError, ValueError):
+        return frozen
+    payload_rev = str(payload.get("analysis_revision") or "").strip() or None
+
+    async def load(conn: Any) -> Dict[str, Optional[str]]:
+        current = await MaterialDetailQueryService(conn).load_current_publication_source(
+            job_id, slot_id=slot_id, document_version_id=document_version_id, fact_revision=payload_rev,
+        )
+        return current if any(current.values()) else frozen
+
+    try:
+        return await material_access.with_connection(load)
+    except Exception:
+        logger.debug("Optional material_sources lookup skipped for job %s", job_id, exc_info=True)
+        return frozen
+
+
+def _content_disposition_attachment(fallback_name: str, utf8_name: str) -> str:
+    safe_fallback = _CD_UNSAFE_FALLBACK_RE.sub("", str(fallback_name or "")).strip()
+    if not safe_fallback or safe_fallback.startswith("."):
+        safe_fallback = "report"
+    safe_utf8 = re.sub(r"[\x00-\x1f\x7f]+", "", str(utf8_name or safe_fallback))
+    encoded = quote(safe_utf8 or safe_fallback, safe="")
+    return f'attachment; filename="{safe_fallback}"; filename*=UTF-8\'\'{encoded}'
+
+
+def _apply_historical_session_decisions(
+    job_id: str,
+    payload: Dict[str, Any],
+    ob_review: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """用历史复核会话完成时冻结的 confirmed_findings 与完成时点决定重建历史判断，隔离后续重新复核。"""
+    from src.schemas.review_report import build_review_report
+    from src.services.issue_workflow_store import _iter_finding_items, project_job_issue_decisions
+
+    completed_at = ob_review.get("completed_at")
+    completed_by = ob_review.get("completed_by")
+    as_of_list = project_job_issue_decisions(
+        job_id,
+        payload,
+        as_of=str(completed_at) if completed_at is not None else None,
+    )
+    as_of_by_id: Dict[str, Dict[str, Any]] = {
+        str(rec.get("issue_id") or ""): dict(rec)
+        for rec in as_of_list
+        if isinstance(rec, Mapping) and rec.get("issue_id")
+    }
+
+    hydrated = dict(payload)
+    frozen = ob_review.get("confirmed_findings")
+    if isinstance(frozen, list):
+        frozen_non_ob_ids = {
+            str(entry.get("issue_id") or "").strip()
+            for entry in frozen
+            if isinstance(entry, Mapping)
+            and str(entry.get("source") or "").strip().lower() != "obligation"
+            and not str(entry.get("issue_id") or "").strip().startswith("obligation:")
+        } - {""}
+        candidate_ids = {
+            str(it.get("id") or "").strip()
+            for it in _iter_finding_items(payload)
+            if isinstance(it, Mapping)
+        }
+        all_ids = (candidate_ids | set(as_of_by_id.keys()) | frozen_non_ob_ids) - {""}
+        reconstructed: List[Dict[str, Any]] = []
+        for iid in sorted(all_ids):
+            rec = dict(as_of_by_id.get(iid) or {})
+            rec["issue_id"] = iid
+            if iid in frozen_non_ob_ids:
+                cur_st = str(rec.get("status") or "").strip().lower()
+                if cur_st not in {"confirmed", "in_package"}:
+                    rec["status"] = "confirmed"
+                if not rec.get("updated_by"):
+                    rec["updated_by"] = completed_by
+                if not rec.get("updated_at"):
+                    rec["updated_at"] = completed_at
+            else:
+                rec["status"] = "no_issue"
+                if not rec.get("updated_by"):
+                    rec["updated_by"] = completed_by
+                if not rec.get("updated_at"):
+                    rec["updated_at"] = completed_at
+            reconstructed.append(rec)
+        hydrated["human_decisions"] = reconstructed
+    else:
+        hydrated["human_decisions"] = as_of_list
+
+    hydrated["review_report"] = build_review_report(hydrated)
+    hydrated["review_report"]["obligation_review"] = dict(ob_review)
+    return hydrated
+
+
+async def _load_customer_export_payload(
+    job_id: str,
+    user: Any,
+    *,
+    analysis_revision: Optional[str] = None,
+    trust_completed_review: bool = False,
+) -> Dict[str, Any]:
+    analysis_revision = _validate_analysis_revision(analysis_revision)
+    if os.getenv("DATABASE_URL"):
         from src.services.analysis_fact_snapshot import read_database_result
+
         try:
-            published = await read_database_result(job_id,analysis_revision)
+            published = await read_database_result(job_id, analysis_revision)
         except ValueError as exc:
-            raise HTTPException(status_code=409,detail=str(exc)) from exc
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except RuntimeError as exc:
-            raise HTTPException(status_code=503,detail=str(exc)) from exc
-        status_payload = published if published is not None else _load_revision_payload(job_id,analysis_revision)
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        status_payload = (
+            published
+            if published is not None
+            else _load_revision_payload(job_id, analysis_revision)
+        )
     else:
         status_payload = _load_revision_payload(job_id, analysis_revision)
     status_payload = _hydrate_version_bound_decisions(job_id, status_payload)
@@ -2242,6 +2626,243 @@ async def download_report(
         status_payload["review_report"]["obligation_review"] = await _load_export_obligation_review(
             job_id, status_payload, user,
         )
+        ob_review = status_payload["review_report"].get("obligation_review")
+        if isinstance(ob_review, Mapping) and ob_review.get("is_historical"):
+            status_payload = _apply_historical_session_decisions(job_id, status_payload, ob_review)
+    if trust_completed_review:
+        ob_review = (status_payload.get("review_report") or {}).get("obligation_review")
+        ob_status = (
+            str(ob_review.get("session_status") or "").strip().lower()
+            if isinstance(ob_review, dict)
+            else ""
+        )
+        if (
+            ob_status != "completed"
+            and str(status_payload.get("review_status") or "").strip().lower() != "completed"
+        ):
+            status_payload["review_status"] = "completed"
+    return status_payload
+
+
+def _review_lock_matches_payload(
+    job_id: str,
+    lock: Any,
+    status_payload: Mapping[str, Any],
+) -> bool:
+    """校验本地复核锁是否明确绑定到当前分析版本；无法证明属于当前版本时 fail-closed 返回 False。"""
+    if not isinstance(lock, Mapping):
+        return False
+    lock_job = str(lock.get("job_id") or "").strip()
+    if lock_job and lock_job != job_id:
+        return False
+
+    top_rev_status = str(status_payload.get("review_status") or "").strip().lower()
+    if top_rev_status in {"invalidated", "waiting_analysis"}:
+        return False
+
+    current_rev = str(status_payload.get("analysis_revision") or "").strip()
+    if not current_rev:
+        return False
+
+    payload_basis = str(status_payload.get("analysis_basis_token") or "").strip()
+    lock_basis = str(lock.get("analysis_basis_token") or "").strip()
+    if payload_basis and lock_basis != payload_basis:
+        return False
+
+    lock_rev = str(lock.get("analysis_revision") or "").strip()
+    if lock_rev:
+        return lock_rev == current_rev
+
+    if lock_basis:
+        tok_job, sep, tok_rev = lock_basis.rpartition(":")
+        if sep == ":" and tok_job == job_id and tok_rev == current_rev:
+            return True
+    return False
+
+
+def _require_completed_review_for_customer_export(
+    job_id: str,
+    status_payload: Mapping[str, Any],
+    *,
+    requested_revision: Optional[str] = None,
+) -> Dict[str, Any]:
+    """正式客户导出格式（xlsx / clean_pdf / zip / bundle）仅对已完成人工复核的终态分析开放。
+
+    同时把门禁已核实的完成态写回并传递给后续报告生成器，避免本地锁放行但文件仍写“复核未完成”。
+    """
+    def _verified_payload(lock_meta: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+        verified = dict(status_payload)
+        verified["review_status"] = "completed"
+        if isinstance(lock_meta, Mapping):
+            reviewer = lock_meta.get("locked_by") or lock_meta.get("completed_by")
+            reviewed_at = lock_meta.get("locked_at") or lock_meta.get("completed_at")
+            if reviewer and not verified.get("reviewed_by"):
+                verified["reviewed_by"] = reviewer
+            if reviewed_at and not verified.get("reviewed_at"):
+                verified["reviewed_at"] = reviewed_at
+        if isinstance(status_payload, dict):
+            status_payload["review_status"] = "completed"
+            if verified.get("reviewed_by") and not status_payload.get("reviewed_by"):
+                status_payload["reviewed_by"] = verified["reviewed_by"]
+            if verified.get("reviewed_at") and not status_payload.get("reviewed_at"):
+                status_payload["reviewed_at"] = verified["reviewed_at"]
+        return verified
+
+    raw_status = str(status_payload.get("status") or "").strip().lower()
+    if normalize_job_status(raw_status) not in COMPLETED_JOB_STATUSES:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "review_not_completed",
+                "message": "材料分析尚未完成，暂不可导出正式复核报告。",
+                "job_id": job_id,
+                "status": raw_status or "unknown",
+            },
+        )
+    ob_review = (status_payload.get("review_report") or {}).get("obligation_review")
+    ob_status = (
+        str(ob_review.get("session_status") or "").strip().lower()
+        if isinstance(ob_review, Mapping)
+        else ""
+    )
+    if os.getenv("DATABASE_URL"):
+        if (
+            isinstance(ob_review, Mapping)
+            and bool(ob_review.get("available"))
+            and ob_status == "completed"
+        ):
+            return _verified_payload()
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "review_not_completed",
+                "message": "当前分析版本尚未完成人工复核，暂不可导出正式复核报告。",
+                "job_id": job_id,
+                "session_status": ob_status or "not_started",
+                "reason": ob_review.get("reason") if isinstance(ob_review, Mapping) else None,
+            },
+        )
+    if ob_status == "completed" or str(status_payload.get("review_status") or "").strip().lower() == "completed":
+        return _verified_payload()
+    if not requested_revision:
+        from src.services import issue_workflow_store
+
+        lock = issue_workflow_store.get_review_lock(job_id)
+        if lock is not None and _review_lock_matches_payload(job_id, lock, status_payload):
+            return _verified_payload(lock)
+    raise HTTPException(
+        status_code=409,
+        detail={
+            "error": "review_not_completed",
+            "message": "当前分析版本尚未完成人工复核，暂不可导出正式复核报告。",
+            "job_id": job_id,
+            "review_status": str(status_payload.get("review_status") or "").strip() or "pending",
+        },
+    )
+
+
+@router.get("/api/reports/download")
+async def download_report(
+    request: Request,
+    job_id: str,
+    format: str = Query(default="pdf", pattern="^(pdf|json|csv|docx|xlsx|clean_pdf|zip|bundle)$"),
+    analysis_revision: Optional[str] = Query(default=None),
+    version_tag: Optional[str] = Query(default=None, pattern=r"^[A-Za-z0-9_-]{1,32}$"),
+):
+    job_id = runtime.validate_job_id(job_id)
+    _, _, user, status_payload = require_job_access(request, job_id)
+    status_payload = await _load_customer_export_payload(
+        job_id,
+        user,
+        analysis_revision=analysis_revision,
+    )
+    if format in {"xlsx", "clean_pdf", "zip", "bundle"}:
+        status_payload = _require_completed_review_for_customer_export(
+            job_id,
+            status_payload,
+            requested_revision=analysis_revision,
+        )
+        from src.services.customer_report_export import (
+            build_customer_bundle_zip_bytes,
+            build_customer_clean_pdf_bytes,
+            build_customer_xlsx_bytes,
+            format_version_tag,
+        )
+
+        effective_version_tag = version_tag
+        if not effective_version_tag:
+            ob_review = (status_payload.get("review_report") or {}).get("obligation_review")
+            if isinstance(ob_review, Mapping) and ob_review.get("is_historical"):
+                effective_version_tag = (
+                    format_version_tag(
+                        ob_review.get("version_number"),
+                        ob_review.get("completed_at"),
+                    )
+                    or None
+                )
+
+        source_pdf: Optional[Path] = None
+        try:
+            source_pdf = _resolve_source_pdf(job_id, status_payload)
+        except HTTPException:
+            if format in {"clean_pdf", "zip", "bundle"}:
+                raise
+        source_meta = {"source_url": None, "published_at": None}
+        if os.getenv("DATABASE_URL"):
+            source_meta = await _load_export_material_source(job_id, status_payload)
+
+        if format == "xlsx":
+            xlsx_bytes, out_name, _, _ = await run_in_threadpool(
+                build_customer_xlsx_bytes,
+                job_id,
+                status_payload,
+                source_pdf_path=source_pdf,
+                source_url=source_meta.get("source_url"),
+                published_at=source_meta.get("published_at"),
+                version_tag=effective_version_tag,
+            )
+            return Response(
+                content=xlsx_bytes,
+                media_type=_XLSX_MEDIA_TYPE,
+                headers={"Content-Disposition": _content_disposition_attachment(f"{job_id}.xlsx", out_name)},
+            )
+
+        if format in {"zip", "bundle"}:
+            try:
+                zip_bytes, out_name = await run_in_threadpool(
+                    build_customer_bundle_zip_bytes,
+                    job_id,
+                    status_payload,
+                    source_pdf_path=source_pdf,
+                    source_url=source_meta.get("source_url"),
+                    published_at=source_meta.get("published_at"),
+                    version_tag=effective_version_tag,
+                )
+            except FileNotFoundError as exc:
+                raise HTTPException(status_code=404, detail="source pdf not found") from exc
+            return Response(
+                content=zip_bytes,
+                media_type="application/zip",
+                headers={"Content-Disposition": _content_disposition_attachment(f"{job_id}.zip", out_name)},
+            )
+
+        pdf_bytes, out_name = await run_in_threadpool(
+            build_customer_clean_pdf_bytes,
+            job_id,
+            status_payload,
+            source_pdf_path=source_pdf,
+            source_url=source_meta.get("source_url"),
+            published_at=source_meta.get("published_at"),
+            version_tag=effective_version_tag,
+        )
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": _content_disposition_attachment(f"{job_id}-annotated.pdf", out_name)
+            },
+        )
+
     issues = _extract_issues(status_payload)
     review_report = status_payload.get("review_report")
     review_report = review_report if isinstance(review_report, dict) else {}
@@ -2310,18 +2931,36 @@ async def download_report(
             })
             writer.writerow(row)
         for item in review_report.get("obligation_review", {}).get("items", []):
-            row = {key: "" for key in _CSV_FIELDNAMES}
-            row.update({
-                "record_type": "obligation_decision", "obligation_ids": item.get("obligation_id") or "",
-                "title": item.get("title") or "", "human_decision": item.get("decision") or "",
-                "human_decision_note": item.get("note") or "", "decision_revision": item.get("decision_revision") or "",
-                "decision_actor": item.get("decided_by") or "", "evidence_text": item.get("evidence_reference") or "",
-                "analysis_revision": status_payload.get("analysis_revision") or "",
-                "detail_lines": json.dumps({key: review_report["obligation_review"].get(key)
-                                          for key in ("review_session_id", "analysis_basis_token", "document_version_id")}
-                                         | {"decided_at": item.get("decided_at"), "locations": item.get("locations")}, ensure_ascii=False),
-            })
-            writer.writerow(row)
+            scoped = item.get("scope_decisions")
+            if isinstance(scoped, Mapping) and scoped:
+                for scope_key, sdec in sorted(scoped.items(), key=lambda kv: str(kv[0])):
+                    if not isinstance(sdec, Mapping) or sdec.get("decision") is None:
+                        continue
+                    row = {key: "" for key in _CSV_FIELDNAMES}
+                    row.update({
+                        "record_type": "obligation_decision", "obligation_ids": item.get("obligation_id") or "",
+                        "title": item.get("title") or "", "human_decision": sdec.get("decision") or "",
+                        "human_decision_note": sdec.get("note") or "", "decision_revision": sdec.get("decision_revision") or "",
+                        "decision_actor": sdec.get("decided_by") or "", "evidence_text": sdec.get("evidence_reference") or "",
+                        "analysis_revision": status_payload.get("analysis_revision") or "",
+                        "detail_lines": json.dumps({key: review_report["obligation_review"].get(key)
+                                                  for key in ("review_session_id", "analysis_basis_token", "document_version_id")}
+                                                 | {"scope_key": scope_key, "decided_at": sdec.get("decided_at"), "locations": sdec.get("locations") or item.get("locations")}, ensure_ascii=False),
+                    })
+                    writer.writerow(row)
+            if item.get("decision") is not None:
+                row = {key: "" for key in _CSV_FIELDNAMES}
+                row.update({
+                    "record_type": "obligation_decision", "obligation_ids": item.get("obligation_id") or "",
+                    "title": item.get("title") or "", "human_decision": item.get("decision") or "",
+                    "human_decision_note": item.get("note") or "", "decision_revision": item.get("decision_revision") or "",
+                    "decision_actor": item.get("decided_by") or "", "evidence_text": item.get("evidence_reference") or "",
+                    "analysis_revision": status_payload.get("analysis_revision") or "",
+                    "detail_lines": json.dumps({key: review_report["obligation_review"].get(key)
+                                              for key in ("review_session_id", "analysis_basis_token", "document_version_id")}
+                                             | {"decided_at": item.get("decided_at"), "locations": item.get("locations")}, ensure_ascii=False),
+                })
+                writer.writerow(row)
         for item in review_report.get("manual_review", []):
             if not isinstance(item, dict):
                 continue
@@ -2516,6 +3155,705 @@ async def download_reports_batch(body: Dict[str, Any], request: Request):
     )
     response.headers["Content-Disposition"] = 'attachment; filename="reports-batch.zip"'
     return response
+
+
+_NO_COMPLETED_REPORTS_MSG = "当前所选范围及筛选条件下暂无已完成人工复核的可导出材料"
+
+
+class BatchExportRequest(BaseModel):
+    scope_type: Literal["region", "department", "unit", "all"] = "all"
+    org_id: Optional[str] = None
+    include_descendants: bool = True
+    management_scope: Literal["all", "city", "district"] = "all"
+    management_region: str = ""
+    report_category: Literal["all", "department", "units"] = "all"
+    year: str = Field(default="", pattern=r"^(|all|unknown|20[0-9]{2}|2100)$")
+    kind: Literal["all", "budget", "final", "unknown"] = "all"
+    keyword: str = Field(default="", max_length=200)
+
+
+def _no_completed_reports_response() -> JSONResponse:
+    return JSONResponse(
+        status_code=404,
+        content={
+            "error": "no_completed_reports",
+            "detail": _NO_COMPLETED_REPORTS_MSG,
+            "message": _NO_COMPLETED_REPORTS_MSG,
+        },
+    )
+
+
+def _report_generation_failed_response(error: str) -> JSONResponse:
+    message = "已复核材料的报告生成失败，请稍后重试。"
+    return JSONResponse(
+        status_code=500,
+        content={"error": error, "detail": message, "message": message},
+    )
+
+
+def _build_batch_export_filename(
+    *,
+    body: BatchExportRequest,
+    org_id: Optional[str],
+    management_region: str,
+    year: str,
+    catalog_by_id: Dict[str, Any],
+) -> str:
+    from src.services.customer_report_export import sanitize_archive_segment
+
+    if org_id == "unassigned":
+        scope_label = "未归属材料"
+    elif org_id and org_id in catalog_by_id:
+        scope_label = sanitize_archive_segment(
+            getattr(catalog_by_id[org_id], "name", None), "批量报告"
+        )
+    elif management_region and management_region in catalog_by_id:
+        scope_label = sanitize_archive_segment(
+            getattr(catalog_by_id[management_region], "name", None), "批量报告"
+        )
+    elif body.management_scope == "city":
+        scope_label = "市级部门"
+    elif body.management_scope == "district":
+        scope_label = "区级部门"
+    else:
+        scope_label = "批量复核报告"
+
+    parts = [scope_label]
+    if year and year != "unknown":
+        parts.append(f"{year}年度")
+    elif year == "unknown":
+        parts.append("年度待确认")
+    if body.kind == "budget":
+        parts.append("预算")
+    elif body.kind == "final":
+        parts.append("决算")
+    elif body.kind == "unknown":
+        parts.append("类型待确认")
+    if org_id and body.include_descendants and body.scope_type == "department":
+        parts.append("含下属单位")
+    return f"{'_'.join(parts)}_复核报告批量导出.zip"
+
+
+def _batch_job_is_accessible(user: Any, payload: Dict[str, Any]) -> bool:
+    if bool(user.get("is_admin")):
+        return True
+    from api.routes.reviews import _job_access_ok
+
+    return _job_access_ok(user, str(payload.get("job_id") or payload.get("job_uuid") or ""))
+
+
+async def _resolve_batch_export_candidates(
+    body: BatchExportRequest,
+    request: Request,
+) -> Dict[str, Any]:
+    """统一解析批量导出（与预览）的权限范围、可用年度、已完成材料及排除计数。"""
+    from api import material_access
+    from api.job_list_query import descendant_organization_ids
+    from src.services import material_report_query
+
+    _, _, user = require_login(request)
+    scope = material_access.build_access_scope(user)
+    records: List[Any] = list(runtime.require_org_storage().get_all())
+    catalog_by_id = {str(r.id): r for r in records}
+    catalog_ids = set(catalog_by_id)
+
+    if not scope.unrestricted and not scope.has_any_visible_org:
+        raise HTTPException(status_code=403, detail="no organization authorized for this account")
+
+    org_id = (body.org_id or "").strip() or None
+    management_region = (body.management_region or "").strip()
+    year = "" if body.year == "all" else body.year
+
+    if management_region:
+        material_access.require_container_access(
+            scope, management_region, "organization access denied"
+        )
+        if management_region not in catalog_by_id:
+            raise HTTPException(status_code=404, detail="organization not found")
+
+    management_ids: Optional[set[str]] = None
+    if body.management_scope != "all":
+        management_ids = material_report_query.management_organization_ids(
+            records, body.management_scope
+        )
+    if management_region:
+        region_descendants = set(descendant_organization_ids(records, management_region))
+        management_ids = (
+            region_descendants
+            if management_ids is None
+            else (management_ids & region_descendants)
+        )
+
+    org_ids: Optional[set[str]] = None
+    unassigned = org_id == "unassigned"
+    if org_id and not unassigned:
+        material_access.require_container_access(scope, org_id, "organization access denied")
+        if org_id not in catalog_by_id:
+            raise HTTPException(status_code=404, detail="organization not found")
+        org_ids = (
+            set(descendant_organization_ids(records, org_id))
+            if body.include_descendants
+            else {org_id}
+        )
+
+    async def load(conn: Any) -> Dict[str, Any]:
+        def accessible(payload: Dict[str, Any]) -> bool:
+            return _batch_job_is_accessible(user, payload)
+
+        items = await material_report_query.load_report_rows(
+            conn,
+            visible_org_ids=scope.visible_org_ids,
+            job_accessible=accessible,
+        )
+        if scope.visible_org_ids is not None:
+            visible_set = {str(x) for x in scope.visible_org_ids}
+            items = [
+                item
+                for item in items
+                if str(item.get("organization_id") or "") in visible_set
+            ]
+
+        if management_ids is not None:
+            items = [item for item in items if item.get("organization_id") in management_ids]
+
+        def unresolved(item: Dict[str, Any]) -> bool:
+            return (
+                not item.get("slot_id")
+                or bool(item.get("mapping_required"))
+                or item.get("organization_id") not in catalog_ids
+            )
+
+        if unassigned:
+            items = [item for item in items if unresolved(item)]
+        elif org_ids is not None:
+            items = [item for item in items if item.get("organization_id") in org_ids]
+
+        if body.report_category != "all":
+            target_scope = (
+                "department_summary" if body.report_category == "department" else "unit_self"
+            )
+            items = [item for item in items if item.get("material_scope") == target_scope]
+
+        available_years_set: set[int] = set()
+        completed_years_set: set[int] = set()
+        for item in items:
+            ry = material_report_query._item_reporting_year(item)
+            if ry is None:
+                continue
+            available_years_set.add(ry)
+            rev_status = str(((item.get("review") or {}).get("status") or "")).strip()
+            cur_run = (item.get("current_version") or {}).get("current_run") or {}
+            if rev_status == "completed" and str(cur_run.get("job_id") or "").strip():
+                completed_years_set.add(ry)
+
+        query_kw = body.keyword.strip().casefold()
+        kept: List[Dict[str, Any]] = []
+        excluded_uncompleted = 0
+        for item in items:
+            ry = material_report_query._item_reporting_year(item)
+            if year:
+                if year == "unknown":
+                    if ry is not None:
+                        continue
+                elif str(ry or "") != year:
+                    continue
+            if body.kind != "all" and item.get("report_kind") != body.kind:
+                continue
+            if query_kw and not any(
+                query_kw in str(item.get(k) or "").casefold()
+                for k in ("filename", "organization_name", "job_id", "slot_id")
+            ):
+                continue
+            review_status = str(((item.get("review") or {}).get("status") or "")).strip()
+            current_run = (item.get("current_version") or {}).get("current_run") or {}
+            job_id = str(current_run.get("job_id") or "").strip()
+            if review_status != "completed" or not job_id:
+                excluded_uncompleted += 1
+                continue
+            kept.append(item)
+
+        missing_slot_ids = [
+            str(item["slot_id"])
+            for item in kept
+            if item.get("slot_id") and str(item.get("organization_id") or "") not in catalog_by_id
+        ]
+        slot_meta_by_id: Dict[str, Dict[str, Any]] = {}
+        if missing_slot_ids and conn is not None and hasattr(conn, "fetch"):
+            try:
+                rows = await conn.fetch(
+                    """
+                    SELECT id::text AS slot_id, jurisdiction_name, department_name, subject_org_name,
+                           subject_kind, material_scope
+                    FROM material_slots
+                    WHERE id::text = ANY($1::text[])
+                    """,
+                    missing_slot_ids,
+                )
+                for row in rows or []:
+                    rdict = dict(row)
+                    slot_meta_by_id[str(rdict.get("slot_id") or "")] = rdict
+            except Exception:
+                logger.debug("Optional material_slots fallback skipped for batch export", exc_info=True)
+
+        return {
+            "kept": kept,
+            "excluded_uncompleted": excluded_uncompleted,
+            "available_years": sorted(available_years_set, reverse=True),
+            "completed_years": sorted(completed_years_set, reverse=True),
+            "slot_meta_by_id": slot_meta_by_id,
+        }
+
+    resolved = await material_access.with_connection(load)
+    return {
+        "user": user,
+        "records": records,
+        "catalog_by_id": catalog_by_id,
+        "org_id": org_id,
+        "management_region": management_region,
+        "year": year,
+        "completed_items": resolved["kept"],
+        "excluded_uncompleted": resolved["excluded_uncompleted"],
+        "available_years": resolved["available_years"],
+        "completed_years": resolved["completed_years"],
+        "slot_meta_by_id": resolved["slot_meta_by_id"],
+    }
+
+
+async def _load_verified_export_entry_materials(
+    run_info: Mapping[str, Any],
+    *,
+    user: Any,
+    use_database: bool,
+    allow_historical: bool = False,
+    expected_basis: Optional[str] = None,
+    include_source_metadata: bool = True,
+) -> Optional[Tuple[str, Dict[str, Any], Path, Dict[str, Optional[str]]]]:
+    """加载并复核单个已完成复核版本的快照、原件 PDF 与来源元数据；不可导出返回 None。"""
+    from api import material_access
+
+    job_id = str(run_info.get("job_id") or "").strip()
+    if not job_id:
+        return None
+    raw_rev = run_info.get("analysis_revision")
+    raw_rev_str = str(raw_rev).strip() if raw_rev is not None and str(raw_rev).strip() else None
+    fact_rev_str = str(run_info.get("current_fact_revision_id") or "").strip() or None
+    expected_gen = (
+        raw_rev_str
+        if raw_rev_str and (isinstance(raw_rev, int) or raw_rev_str.isdigit())
+        else None
+    )
+
+    if use_database:
+        resolved_rev = fact_rev_str or (raw_rev_str if raw_rev_str and not expected_gen else None)
+        if resolved_rev is None and expected_gen is not None:
+            async def _resolve_db_fact_rev(
+                conn: Any, target_job: str = job_id, gen: str = expected_gen
+            ) -> Optional[str]:
+                if conn is None or not hasattr(conn, "fetchrow"):
+                    return None
+                row = await conn.fetchrow(
+                    "SELECT current_fact_revision_id, analysis_revision FROM analysis_jobs WHERE job_uuid = $1",
+                    target_job,
+                )
+                if not row:
+                    return None
+                if row["analysis_revision"] is not None and str(row["analysis_revision"]).strip() != gen:
+                    return None
+                return str(row["current_fact_revision_id"] or "").strip() or None
+
+            try:
+                resolved_rev = await material_access.with_connection(_resolve_db_fact_rev)
+            except Exception:
+                logger.warning("Skipping job_id=%s in export: failed to resolve fact revision", job_id)
+                return None
+        if not resolved_rev:
+            logger.warning("Skipping job_id=%s in export: missing bound fact snapshot revision", job_id)
+            return None
+        load_rev: Optional[str] = resolved_rev
+    else:
+        resolved_rev = fact_rev_str or raw_rev_str
+        load_rev = resolved_rev
+        if load_rev and not (runtime.resolve_job_dir(job_id) / "analysis_versions").is_dir():
+            load_rev = None
+
+    try:
+        status_payload = await _load_customer_export_payload(
+            job_id,
+            user,
+            analysis_revision=load_rev,
+            trust_completed_review=not use_database,
+        )
+        if not bool(user.get("is_admin")) and not user_can_access_job(user, status_payload):
+            logger.warning("Skipping unauthorized job_id=%s in export", job_id)
+            return None
+        job_status = str(status_payload.get("status") or "").strip().lower()
+        if normalize_job_status(job_status) not in COMPLETED_JOB_STATUSES:
+            logger.warning(
+                "Skipping non-completed job_id=%s in export (status=%s)",
+                job_id,
+                job_status or "unknown",
+            )
+            return None
+        loaded_rev = str(status_payload.get("analysis_revision") or "").strip() or None
+        if resolved_rev and loaded_rev != resolved_rev:
+            logger.warning(
+                "Skipping stale-revision job_id=%s in export (expected_hash=%s, actual_hash=%s)",
+                job_id,
+                hashlib.sha256(resolved_rev.encode("utf-8")).hexdigest()[:16],
+                hashlib.sha256((loaded_rev or "").encode("utf-8")).hexdigest()[:16],
+            )
+            return None
+        if use_database:
+            ob_review = (status_payload.get("review_report") or {}).get("obligation_review")
+            ob_status = (
+                str(ob_review.get("session_status") or "").strip().lower()
+                if isinstance(ob_review, dict)
+                else ""
+            )
+            if not isinstance(ob_review, dict) or not ob_review.get("available") or ob_status != "completed":
+                logger.warning(
+                    "Skipping unverified/stale job_id=%s in export (available=%s, session_status=%s)",
+                    job_id,
+                    ob_review.get("available") if isinstance(ob_review, dict) else False,
+                    ob_status or "none",
+                )
+                return None
+            if not allow_historical and ob_review.get("is_historical"):
+                logger.warning("Skipping historical job_id=%s in current-only batch export", job_id)
+                return None
+            basis_token = str(ob_review.get("analysis_basis_token") or "").strip()
+            target_basis = expected_basis or (f"{job_id}:{expected_gen}" if expected_gen else "")
+            if target_basis and basis_token and basis_token != target_basis:
+                logger.warning(
+                    "Skipping basis-mismatched job_id=%s in export (expected_basis_hash=%s, basis_hash=%s)",
+                    job_id,
+                    hashlib.sha256(target_basis.encode("utf-8")).hexdigest()[:16],
+                    hashlib.sha256(basis_token.encode("utf-8")).hexdigest()[:16],
+                )
+                return None
+            status_payload["review_status"] = "completed"
+        source_pdf = _resolve_source_pdf(job_id, status_payload)
+    except HTTPException as exc:
+        logger.warning(
+            "Skipping unexportable job_id=%s in export (err_code=%s)",
+            job_id,
+            exc.status_code,
+        )
+        return None
+
+    source_meta: Dict[str, Optional[str]] = {"source_url": None, "published_at": None}
+    if use_database and include_source_metadata:
+        source_meta = await _load_export_material_source(job_id, status_payload)
+    return job_id, status_payload, source_pdf, source_meta
+
+
+@router.post("/api/reports/batch-export/preview")
+async def preview_batch_export_reviewed_reports(body: BatchExportRequest, request: Request):
+    from src.services import material_report_query
+    from src.services.customer_report_export import bind_batch_export_identity, resolve_archive_folder_parts
+
+    resolved = await _resolve_batch_export_candidates(body, request)
+    catalog_by_id = resolved["catalog_by_id"]
+    slot_meta_by_id = resolved["slot_meta_by_id"]
+    completed_items = resolved["completed_items"]
+
+    preview_items: List[Dict[str, Any]] = []
+    org_ids_seen: set[str] = set()
+    excluded_unexportable = 0
+    use_database = bool(os.getenv("DATABASE_URL"))
+    for item in completed_items:
+        current_ver = item.get("current_version") or {}
+        current_run = current_ver.get("current_run") or {}
+        loaded = await _load_verified_export_entry_materials(
+            current_run, user=resolved["user"], use_database=use_database, include_source_metadata=False,
+        )
+        if loaded is None or await run_in_threadpool(bind_batch_export_identity, loaded[1], item, loaded[2]) is None:
+            excluded_unexportable += 1
+            continue
+        review = item.get("review") or {}
+        org_id_val = str(item.get("organization_id") or "").strip()
+        if org_id_val:
+            org_ids_seen.add(org_id_val)
+        slot_id_val = str(item.get("slot_id") or "")
+        folder_parts = resolve_archive_folder_parts(
+            item,
+            catalog_by_id,
+            slot_meta_by_id.get(slot_id_val),
+        )
+        preview_items.append(
+            {
+                "slot_id": item.get("slot_id"),
+                "job_id": str(current_run.get("job_id") or "").strip(),
+                "organization_id": org_id_val or None,
+                "organization_name": item.get("organization_name"),
+                "region_name": folder_parts[0] if len(folder_parts) >= 1 else None,
+                "department_name": folder_parts[1] if len(folder_parts) >= 2 else None,
+                "fiscal_year": item.get("fiscal_year"),
+                "reporting_year": material_report_query._item_reporting_year(item),
+                "report_kind": item.get("report_kind"),
+                "material_scope": item.get("material_scope"),
+                "filename": item.get("filename"),
+                "version_number": current_ver.get("version_number"),
+                "confirmed_count": review.get("confirmed_count"),
+                "reviewed_at": review.get("reviewed_at"),
+            }
+        )
+
+    return {
+        "ok": True,
+        "total_completed": len(preview_items),
+        "excluded_uncompleted": resolved["excluded_uncompleted"],
+        "excluded_unexportable": excluded_unexportable,
+        "org_count": len(org_ids_seen),
+        "available_years": resolved["available_years"],
+        "completed_years": resolved["completed_years"],
+        "items": preview_items,
+    }
+
+
+@router.post("/api/reports/batch-export")
+async def batch_export_reviewed_reports(body: BatchExportRequest, request: Request):
+    from src.services.customer_report_export import bind_batch_export_identity, build_batch_reviewed_zip_bytes
+
+    resolved = await _resolve_batch_export_candidates(body, request)
+    completed_items = resolved["completed_items"]
+    if not completed_items:
+        return _no_completed_reports_response()
+
+    user = resolved["user"]
+    records = resolved["records"]
+    catalog_by_id = resolved["catalog_by_id"]
+    slot_meta_by_id = resolved["slot_meta_by_id"]
+    org_id = resolved["org_id"]
+    management_region = resolved["management_region"]
+    year = resolved["year"]
+
+    entries: List[Dict[str, Any]] = []
+    use_database = bool(os.getenv("DATABASE_URL"))
+    for item in completed_items:
+        current_run = (item.get("current_version") or {}).get("current_run") or {}
+        loaded = await _load_verified_export_entry_materials(
+            current_run,
+            user=user,
+            use_database=use_database,
+            allow_historical=False,
+        )
+        if loaded is None:
+            continue
+        job_id, status_payload, source_pdf, source_meta = loaded
+        if await run_in_threadpool(bind_batch_export_identity, status_payload, item, source_pdf) is None:
+            continue
+        entries.append(
+            {
+                "job_id": job_id,
+                "status_payload": status_payload,
+                "source_pdf_path": source_pdf,
+                "source_url": source_meta.get("source_url"),
+                "published_at": source_meta.get("published_at"),
+                "item": item,
+                "slot_meta": slot_meta_by_id.get(str(item.get("slot_id") or "")),
+            }
+        )
+
+    if not entries:
+        return _no_completed_reports_response()
+
+    zip_bytes, exported_count = await run_in_threadpool(
+        build_batch_reviewed_zip_bytes,
+        entries,
+        org_records=records,
+    )
+    if exported_count == 0 or not zip_bytes:
+        return _report_generation_failed_response("batch_export_failed")
+
+    out_name = _build_batch_export_filename(
+        body=body,
+        org_id=org_id,
+        management_region=management_region,
+        year=year,
+        catalog_by_id=catalog_by_id,
+    )
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": _content_disposition_attachment(
+                "batch-reviewed-reports.zip", out_name
+            ),
+            "X-Exported-Count": str(exported_count),
+        },
+    )
+
+
+@router.get("/api/reports/material-versions/download")
+async def download_material_versions(
+    request: Request,
+    slot_id: str = Query(..., min_length=1, max_length=128),
+):
+    from api import material_access
+    from src.services import material_report_query
+    from src.services.customer_report_export import (
+        build_material_versions_zip_bytes,
+        format_version_tag,
+    )
+    from src.services.material_detail_query_service import MaterialDetailQueryService
+
+    cleaned_slot_id = slot_id.strip()
+    if (
+        not cleaned_slot_id
+        or "\x00" in cleaned_slot_id
+        or "/" in cleaned_slot_id
+        or "\\" in cleaned_slot_id
+        or ".." in cleaned_slot_id
+        or cleaned_slot_id.startswith(".")
+    ):
+        raise HTTPException(status_code=422, detail="invalid slot_id")
+
+    _, _, user = require_login(request)
+    scope = material_access.build_access_scope(user)
+    if not scope.unrestricted and not scope.has_any_visible_org:
+        raise HTTPException(status_code=403, detail="no organization authorized for this account")
+
+    use_database = bool(os.getenv("DATABASE_URL"))
+
+    async def load_slot_items(conn: Any) -> Optional[Dict[str, Any]]:
+        if use_database and conn is not None and hasattr(conn, "fetchrow"):
+            slot_row = await MaterialDetailQueryService(conn).load_slot_row(cleaned_slot_id)
+            material_access.require_slot_access(scope, slot_row, cleaned_slot_id)
+
+        def accessible(payload: Dict[str, Any]) -> bool:
+            return _batch_job_is_accessible(user, payload)
+
+        items = await material_report_query.load_report_rows(
+            conn,
+            visible_org_ids=scope.visible_org_ids,
+            job_accessible=accessible,
+            slot_id=cleaned_slot_id,
+        )
+        matched = next(
+            (i for i in items if str(i.get("slot_id") or "") == cleaned_slot_id),
+            None,
+        )
+        if matched is None:
+            return None
+        if scope.visible_org_ids is not None:
+            visible_set = {str(x) for x in scope.visible_org_ids}
+            if str(matched.get("organization_id") or "") not in visible_set:
+                raise HTTPException(status_code=403, detail="slot access denied")
+        return matched
+
+    item = await material_access.with_connection(load_slot_items)
+    if item is None:
+        return _no_completed_reports_response()
+
+    versions = sorted(
+        [v for v in (item.get("versions") or []) if isinstance(v, Mapping)],
+        key=lambda v: (
+            int(v.get("version_number") or 0),
+            int(v.get("document_version_id") or 0),
+        ),
+    )
+
+    entries: List[Dict[str, Any]] = []
+    unavailable_versions: List[str] = []
+    for index, ver in enumerate(versions, start=1):
+        ver_num = ver.get("version_number")
+        ver_review = ver.get("review") or {}
+        current_run = ver.get("current_run") or {}
+        runs = [r for r in (ver.get("runs") or []) if isinstance(r, Mapping)]
+        reviews = [rv for rv in (ver.get("reviews") or []) if isinstance(rv, Mapping)]
+
+        chosen_run: Optional[Mapping[str, Any]] = None
+        reviewed_at: Optional[str] = None
+        expected_basis: Optional[str] = None
+
+        if (
+            str(ver_review.get("status") or "").strip() == "completed"
+            and isinstance(current_run, Mapping)
+            and str(current_run.get("job_id") or "").strip()
+        ):
+            chosen_run = current_run
+            reviewed_at = ver_review.get("reviewed_at")
+        else:
+            run_by_job = {
+                str(r.get("job_id") or "").strip(): r
+                for r in ([current_run] + runs)
+                if isinstance(r, Mapping) and str(r.get("job_id") or "").strip()
+            }
+            for rv in reviews:
+                if not rv.get("completed_at"):
+                    continue
+                r_job = str(rv.get("analysis_job_uuid") or "").strip()
+                if not r_job or r_job not in run_by_job:
+                    continue
+                cand_run = run_by_job[r_job]
+                rv_basis = str(rv.get("analysis_basis_token") or "").strip()
+                run_rev = cand_run.get("analysis_revision")
+                if rv_basis and run_rev is not None and not isinstance(run_rev, bool):
+                    if str(run_rev).isdigit() and rv_basis != f"{r_job}:{run_rev}":
+                        continue
+                chosen_run = cand_run
+                reviewed_at = str(rv.get("completed_at") or "").strip() or None
+                expected_basis = rv_basis or None
+                break
+
+        if chosen_run is None:
+            continue
+
+        version_number = int(ver_num) if str(ver_num).isdigit() else index
+        version_tag = format_version_tag(version_number, reviewed_at) or f"V{index}"
+        try:
+            loaded = await _load_verified_export_entry_materials(
+                chosen_run,
+                user=user,
+                use_database=use_database,
+                allow_historical=True,
+                expected_basis=expected_basis,
+            )
+        except Exception:
+            # 单个版本的快照或原件读取故障不能阻断其余版本。
+            logger.warning("Skipping material version %d: failed to load export sources", version_number, exc_info=True)
+            loaded = None
+        if loaded is None:
+            unavailable_versions.append(version_tag)
+            continue
+        job_id, status_payload, source_pdf, source_meta = loaded
+        entries.append(
+            {
+                "job_id": job_id,
+                "status_payload": status_payload,
+                "source_pdf_path": source_pdf,
+                "source_url": source_meta.get("source_url"),
+                "published_at": source_meta.get("published_at"),
+                "version_tag": version_tag,
+            }
+        )
+
+    if not entries:
+        if unavailable_versions:
+            return _report_generation_failed_response("material_versions_export_failed")
+        return _no_completed_reports_response()
+
+    zip_bytes, exported_count, base_prefix, failed_versions = await run_in_threadpool(
+        build_material_versions_zip_bytes,
+        entries,
+    )
+    if exported_count == 0 or not zip_bytes:
+        return _report_generation_failed_response("material_versions_export_failed")
+
+    out_name = f"{base_prefix or '复核报告'}_历次版本.zip"
+    failed_versions = unavailable_versions + failed_versions
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": _content_disposition_attachment(
+                f"material-{cleaned_slot_id}-versions.zip", out_name
+            ),
+            "X-Exported-Count": str(exported_count),
+            **({"X-Failed-Versions": ",".join(failed_versions)} if failed_versions else {}),
+        },
+    )
 
 
 def _export_material_dimensions(payload):

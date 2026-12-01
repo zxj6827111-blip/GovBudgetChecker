@@ -10,6 +10,7 @@ from src.schemas.issues import COMPLETED_JOB_STATUSES, normalize_job_status
 from src.services.material_detail_query_service import _RUN_VERSION_JOIN, select_current_run, run_sort_key
 from src.services.material_ledger_query_service import MaterialSlotFilters
 from src.services.review_lifecycle_service import review_session_matches
+from src.utils.reporting_year import to_reporting_year
 
 
 def json_value(value: Any, default: Any) -> Any:
@@ -25,16 +26,21 @@ def iso(value: Any) -> Optional[str]:
     return value.isoformat() if isinstance(value, datetime) else str(value) if value is not None else None
 
 
-def frozen_confirmed_count(raw: Any) -> Optional[int]:
+def frozen_confirmed_count(
+    raw: Any,
+    confirmed_findings_count: Optional[int] = None,
+) -> Optional[int]:
     counts = json_value(raw, {})
-    if not isinstance(counts, dict):
-        return None
-    confirmed = counts.get("confirmed")
-    packaged = counts.get("in_package", 0)
-    if type(confirmed) is not int or confirmed < 0 or type(packaged) is not int or packaged < 0:
-        return None
-    # 已确认的问题进入归档包后仍是确认问题，不能显示成“未确认问题”。
-    return confirmed + packaged
+    base: Optional[int] = None
+    if isinstance(counts, dict):
+        confirmed = counts.get("confirmed")
+        packaged = counts.get("in_package", 0)
+        if type(confirmed) is int and confirmed >= 0 and type(packaged) is int and packaged >= 0:
+            # 已确认的问题进入归档包后仍是确认问题，不能显示成“未确认问题”。
+            base = confirmed + packaged
+    if type(confirmed_findings_count) is int and confirmed_findings_count >= 0:
+        return confirmed_findings_count if base is None else max(base, confirmed_findings_count)
+    return base
 
 
 def review_summary(slot_id: str, version_id: Any, run: Optional[dict], sessions: list) -> dict:
@@ -48,7 +54,10 @@ def review_summary(slot_id: str, version_id: Any, run: Optional[dict], sessions:
     status = ("waiting_analysis" if not completed_analysis else
               str(effective["status"]) if effective else "invalidated" if sessions else "pending")
     return {"status": status,
-            "confirmed_count": frozen_confirmed_count((effective or {}).get("issue_counts")) if status == "completed" else None,
+            "confirmed_count": frozen_confirmed_count(
+                (effective or {}).get("issue_counts"),
+                (effective or {}).get("confirmed_findings_count"),
+            ) if status == "completed" else None,
             "reviewer": (effective or {}).get("completed_by") or (effective or {}).get("started_by"),
             "reviewed_at": iso((effective or {}).get("completed_at") or (effective or {}).get("started_at"))}
 
@@ -72,7 +81,8 @@ async def load_report_rows(conn: Any, *, visible_org_ids: Optional[Sequence[str]
                 'status',rs.status,'started_by',rs.started_by,'started_at',rs.started_at,
                 'completed_by',rs.completed_by,'completed_at',rs.completed_at,
                 'invalidated_reason',rs.invalidated_reason,
-                'issue_counts',rs.review_result->'issue_counts') ORDER BY rs.created_at DESC,rs.id DESC) AS history
+                'issue_counts',rs.review_result->'issue_counts',
+                'confirmed_findings_count', CASE WHEN jsonb_typeof(rs.review_result->'confirmed_findings') = 'array' THEN jsonb_array_length(rs.review_result->'confirmed_findings') ELSE NULL END) ORDER BY rs.created_at DESC,rs.id DESC) AS history
             FROM review_sessions rs JOIN slots s ON s.id=rs.slot_id GROUP BY rs.slot_id
         )
         SELECT s.id::text AS slot_id,s.subject_org_id,s.subject_org_name,s.subject_kind,
@@ -81,7 +91,7 @@ async def load_report_rows(conn: Any, *, visible_org_ids: Optional[Sequence[str]
             s.updated_at AS slot_updated_at,s.caliber_conflict_candidate,
             v.id AS document_version_id,v.version_number,v.original_filename,v.file_hash,
             v.file_size_bytes,v.created_at AS version_created_at,
-            j.id,j.job_uuid,j.status,j.analysis_revision,j.created_at,j.updated_at,j.started_at,j.completed_at,
+            j.id,j.job_uuid,j.status,j.analysis_revision,j.current_fact_revision_id,j.created_at,j.updated_at,j.started_at,j.completed_at,
             j.access_organization_id AS organization_id,j.access_created_by AS created_by,
             r.id AS result_id,sessions.history
         FROM slots s JOIN versions v ON v.slot_id=s.id
@@ -126,7 +136,7 @@ def project_material(rows: list[dict]) -> dict:
             "analysis_unavailable": latest is not None and current is None,
             "review": review_summary(slot_id,version_id,current,version_sessions),
             "runs": [run_summary(r) for r in visible],
-            "reviews": [{**s,"confirmed_count": frozen_confirmed_count(s.get("issue_counts")),
+            "reviews": [{**s,"confirmed_count": frozen_confirmed_count(s.get("issue_counts"), s.get("confirmed_findings_count")),
                          "started_at": iso(s.get("started_at")),"completed_at": iso(s.get("completed_at"))}
                         for s in version_sessions],
         })
@@ -139,7 +149,9 @@ def project_material(rows: list[dict]) -> dict:
         "item_id": f"slot:{slot_id}","slot_id": slot_id,"organization_id": first.get("subject_org_id"),
         "organization_name": first.get("subject_org_name"),"subject_kind": first.get("subject_kind"),
         "material_scope": first.get("material_scope"),"fiscal_year": first.get("fiscal_year"),
-        "report_year": first.get("fiscal_year"),"report_kind": first.get("report_kind"),
+        "report_year": first.get("fiscal_year"),
+        "reporting_year": to_reporting_year(first.get("fiscal_year"), first.get("report_kind")),
+        "report_kind": first.get("report_kind"),
         "filename": (current_version or {}).get("filename"),"slot_status": first.get("slot_status"),
         "mapping_required": bool(first.get("mapping_key") or first.get("caliber_conflict_candidate")),
         "current_version": current_version,"version_count": len(projected),"analysis_task_count": len(allowed_jobs),
@@ -150,9 +162,14 @@ def project_material(rows: list[dict]) -> dict:
 
 
 def run_summary(row: dict) -> dict:
-    return {"job_id":row.get("job_uuid"),"status":row.get("status"),
-            "analysis_revision":row.get("analysis_revision"),"created_at":iso(row.get("created_at")),
-            "completed_at":iso(row.get("completed_at"))}
+    return {
+        "job_id": row.get("job_uuid"),
+        "status": row.get("status"),
+        "analysis_revision": row.get("analysis_revision"),
+        "current_fact_revision_id": row.get("current_fact_revision_id"),
+        "created_at": iso(row.get("created_at")),
+        "completed_at": iso(row.get("completed_at")),
+    }
 
 
 async def load_unlinked_reports(conn: Any, *, job_accessible: Callable[[dict], bool]) -> list[dict]:
@@ -173,7 +190,9 @@ async def load_unlinked_reports(conn: Any, *, job_accessible: Callable[[dict], b
         items.append({"item_id":f"history:{row['job_uuid']}","slot_id":None,
             "job_id":row["job_uuid"],"organization_id":row.get("organization_id"),
             "organization_name":row.get("organization_name"),"filename":row.get("filename"),
-            "fiscal_year":year,"report_year":year,"report_kind":row.get("report_kind") or "unknown",
+            "fiscal_year":year,"report_year":year,
+            "reporting_year":to_reporting_year(year, row.get("report_kind") or "unknown"),
+            "report_kind":row.get("report_kind") or "unknown",
             "review":{"status":"history_only","confirmed_count":None},"version_count":None,
             "analysis_task_count":1,"current_version":None,"versions":[],
             "original_checksum":row.get("file_hash"),
@@ -241,6 +260,16 @@ def organization_review_status(items: list[dict], catalog_ids: set[str]) -> dict
     return result
 
 
+def _item_reporting_year(item: dict) -> Optional[int]:
+    raw = item.get("reporting_year")
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    fiscal_year = item.get("fiscal_year")
+    if fiscal_year is None:
+        fiscal_year = item.get("report_year")
+    return to_reporting_year(fiscal_year, item.get("report_kind"))
+
+
 def report_page(items: list[dict], *, organization_ids: Optional[set[str]], unassigned: bool,
                 catalog_ids: set[str], year: str, kind: str, keyword: str, review: str,
                 page: int, page_size: int, report_category: str = "all") -> dict:
@@ -258,14 +287,23 @@ def report_page(items: list[dict], *, organization_ids: Optional[set[str]], unas
         # 部门本级的单位材料与部门汇总材料可能共用组织ID，不能用层级或名称代替材料口径。
         material_scope = "department_summary" if report_category == "department" else "unit_self"
         scope = [item for item in scope if item.get("material_scope") == material_scope]
-    years = sorted({i["fiscal_year"] for i in scope if i.get("fiscal_year")},reverse=True)
+    years = sorted({ry for i in scope if (ry := _item_reporting_year(i)) is not None}, reverse=True)
     query = keyword.strip().casefold()
-    selected = [i for i in scope if (not year or str(i.get("fiscal_year") or "unknown") == year)
+    selected = [i for i in scope if (not year or (
+        _item_reporting_year(i) is None if year == "unknown" else str(_item_reporting_year(i) or "") == year))
         and (kind == "all" or i.get("report_kind") == kind)
         and (review == "all" or i["review"]["status"] == review)
         and (not query or any(query in str(i.get(k) or "").casefold()
                              for k in ("filename","organization_name","job_id","slot_id")))]
-    selected.sort(key=lambda i:(i.get("fiscal_year") or 0,i.get("updated_at") or "",i["item_id"]),reverse=True)
+    selected.sort(
+        key=lambda i: (
+            _item_reporting_year(i) or 0,
+            1 if i.get("report_kind") == "budget" else 0,
+            i.get("updated_at") or "",
+            i["item_id"],
+        ),
+        reverse=True,
+    )
     total = len(selected)
     pages = (total + page_size - 1)//page_size
     page = min(page,max(1,pages))
@@ -279,7 +317,7 @@ def report_page(items: list[dict], *, organization_ids: Optional[set[str]], unas
     active = any(v.get("status") in ("processing","queued","running","analyzing","pending")
                  for i in items for v in [(i.get("current_version") or {}).get("current_run") or {}])
     return {"items":visible,"total":total,"page":page,"page_size":page_size,"page_count":pages,
-            "years":years,"has_unknown_year":any(not i.get("fiscal_year") for i in scope),
+            "years":years,"has_unknown_year":any(_item_reporting_year(i) is None for i in scope),
             "organization_report_counts":dict(counts),"unassigned_total":sum(unresolved(i) for i in items),
             "organization_unit_report_counts":dict(unit_counts),"uncategorized_total":uncategorized_total,
             "material_total":sum(bool(i.get("slot_id")) for i in scope),

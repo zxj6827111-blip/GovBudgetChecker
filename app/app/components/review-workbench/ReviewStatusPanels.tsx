@@ -276,7 +276,7 @@ export function ReviewInfoPanel({
               AI 文字检查本身已全部完成；“检查未完成”指本次分析仍有内部关系未完成，结果尚不完整。
             </p>
           ) : null}
-          <p className="mt-2 text-xs text-slate-500">AI 候选须对照原文判断：已核实的进入“必须处理”，待核实、证据不足的在“参考”。</p>
+          <p className="mt-2 text-xs text-slate-500">大模型复核发现在问题清单中独立分区展示，可对照原文确认入整改清单（不阻断完成复核）；证据不足条目留在下方“仅供参考”。</p>
           <button type="button" className={`${BUTTON} mt-2`} onClick={() => onShowReference("ai")}>查看大模型参考条目</button>
         </section>
       </div>

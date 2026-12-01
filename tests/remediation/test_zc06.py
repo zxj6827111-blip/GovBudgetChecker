@@ -388,3 +388,40 @@ def test_zc06_review_lifecycle_does_not_count_ai_candidate_as_formal() -> None:
     by_id = {item.issue_id: item for item in problems}
     assert by_id["ai-candidate"].is_formal is False
     assert by_id["rule-formal"].is_formal is True
+
+
+def test_zc06_no_identity_claimed_ai_candidate_is_not_rejected() -> None:
+    candidate = AIFindingsService(AnalysisConfig())._build_ai_issue_item(
+        raw_issue={
+            "original": "部门预算",
+            "context": "第一部分：部门决算单位构成中出现部门预算字样。",
+            "severity": "medium",
+            "candidate_id": "candidate-semantic-1",
+        },
+        context=JobContext(
+            job_id="job-semantic-only",
+            pdf_path="final.pdf",
+            fact_context={},
+            meta={},
+        ),
+        idx=0,
+        page_number=6,
+    )
+    summary = FindingsMerger(AnalysisConfig()).merge_findings([candidate], [])
+
+    assert candidate.metrics["ai_candidate_contract_state"] == "no_identity_claimed"
+    assert candidate.metrics["ai_merge_eligible"] is False
+    assert candidate.id in summary.candidate_issue_ids
+    assert candidate.id not in summary.manual_review_issue_ids
+    assert summary.relations == [
+        {
+            "relation_id": summary.relations[0]["relation_id"],
+            "check_relation_id": candidate.rule_id,
+            "fact_ids": [],
+            "ai_issue_ids": [candidate.id],
+            "rule_issue_ids": [],
+            "representative_issue_id": None,
+            "status": "ai_candidate",
+            "conflict_reasons": [],
+        }
+    ]

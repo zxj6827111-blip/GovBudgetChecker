@@ -639,3 +639,48 @@ def test_department_matrix_falls_back_to_slot_name_snapshot():
     )
 
     assert data.department.department_name == "规划局（旧名）"
+
+
+def test_filters_emit_natural_reporting_year_or_clause():
+    """自然年度筛选必须精确匹配 当年预算 OR 上年决算，不改写原始 fiscal_year。"""
+    where, params = MaterialSlotFilters(reporting_year=2026).where()
+
+    assert where == "((report_kind = 'budget' AND fiscal_year = $1) OR (report_kind = 'final' AND fiscal_year = $2))"
+    assert params == [2026, 2025]
+
+
+def test_department_matrix_groups_current_budget_and_previous_final_by_reporting_year():
+    rows = [
+        make_matrix_row(
+            id="slot-b26",
+            slot_key="k-b26",
+            department_org_id="dept-1",
+            subject_org_id="dept-1",
+            subject_org_name="规划局",
+            subject_kind="department",
+            material_scope="department_summary",
+            fiscal_year=2026,
+            report_kind="budget",
+        ),
+        make_matrix_row(
+            id="slot-f25",
+            slot_key="k-f25",
+            department_org_id="dept-1",
+            subject_org_id="dept-1",
+            subject_org_name="规划局",
+            subject_kind="department",
+            material_scope="department_summary",
+            fiscal_year=2025,
+            report_kind="final",
+        ),
+    ]
+
+    data = MaterialLedgerQueryService.aggregate_department_matrix(
+        rows, department_id="dept-1", reporting_year=2026
+    )
+
+    assert data.reporting_year == 2026
+    assert data.fiscal_year == 2026
+    row = data.groups.department_summary[0]
+    assert row.budget.slot is not None and row.budget.slot.fiscal_year == 2026
+    assert row.final.slot is not None and row.final.slot.fiscal_year == 2025

@@ -82,7 +82,7 @@ class PDFBBoxLocator:
         return None
 
     def _lookup_native_span(
-        self, evidence: Dict[str, Any], page: Optional[int]
+        self, evidence: Dict[str, Any], page: Optional[int], *, anchor_only: bool = False,
     ) -> Optional[tuple[List[float], str]]:
         """Verify source_span offset & uniqueness on the binder's native page text."""
         if (evidence.get("source_method") != "native_text"
@@ -156,7 +156,17 @@ class PDFBBoxLocator:
                     or self._native_text(text).count(needle) != 1 or characters.count(needle) != 1):
                 return None
             found = characters.index(needle)
+            if anchor_only:
+                anchor = str(evidence.get("anchor_text") or "")
+                offset = evidence.get("anchor_offset")
+                target = self._native_text(anchor)
+                if type(offset) is not int or offset < 0 or not target or not needle.startswith(target, offset):
+                    return None
+                found += offset
+                needle, quote = target, anchor
             source_chars = positions[found:found + len(needle)]
+            if anchor_only and max(c["top"] for c in source_chars) >= min(c["bottom"] for c in source_chars):
+                return None
             bbox = self._normalize_bbox([
                 min(float(char["x0"]) for char in source_chars),
                 min(float(char["top"]) for char in source_chars),
@@ -359,6 +369,7 @@ class PDFBBoxLocator:
             or not source_identity_complete
         ):
             ref.pop("bbox", None)
+            ref.pop("anchor_bbox", None)
             ref["location_level"] = (
                 "region"
                 if (ref.get("table") or ref.get("section") or ref.get("row") or ref.get("field"))
@@ -375,6 +386,7 @@ class PDFBBoxLocator:
 
     def _validate_evidence(self, raw_evidence: Dict[str, Any]) -> Dict[str, Any]:
         evidence = dict(raw_evidence)
+        evidence.pop("anchor_bbox", None)
         page = self._to_positive_int(evidence.get("page"))
         if page is None:
             page = self._to_positive_int(evidence.get("physical_page"))
@@ -428,6 +440,11 @@ class PDFBBoxLocator:
             evidence["verification_status"] = "verified"
             if exact_location_valid:
                 evidence["bbox"] = bbox
+                if (native_span and evidence.get("role") in {"正文总额", "正文分项金额"}
+                        and (anchor := self._lookup_native_span(evidence, page, anchor_only=True)) is not None):
+                    anchor_bbox, anchor_quote = anchor
+                    if self._valid_source_bbox(page, anchor_bbox) and self._region_text_matches(page, anchor_bbox, anchor_quote):
+                        evidence["anchor_bbox"] = anchor_bbox
             else:
                 evidence.pop("bbox", None)
                 evidence["location_level"] = "region"

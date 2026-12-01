@@ -263,8 +263,8 @@ def test_batch_update_issues_updates_multiple_findings_and_syncs_report(client: 
         "result": {
             "issues": {
                 "all": [
-                    {"id": "issue-1", "severity": "medium", "title": "问题1"},
-                    {"id": "issue-2", "severity": "high", "title": "问题2"},
+                    {"id": "issue-1", "rule_id": "CMM-024", "severity": "medium", "title": "问题1"},
+                    {"id": "issue-2", "rule_id": "CMM-024", "severity": "high", "title": "问题2"},
                 ]
             }
         }

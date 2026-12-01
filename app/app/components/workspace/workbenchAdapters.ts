@@ -1,5 +1,6 @@
 import type { JobSummaryRecord } from "../../../lib/uiAdapters";
 import { getDisplayIssueTotal, normalizeUiTaskStatus } from "../../../lib/uiAdapters";
+import { toReportingYear } from "../../../lib/reportingYear";
 
 /** 与审核台采用同一材料问题数；缺少计数信息时保留未知态。 */
 export function resolveIssueCountText(job: JobSummaryRecord): string {
@@ -413,7 +414,10 @@ function jobMatchesYear(job: JobSummaryRecord, year: string): boolean {
   if (year === "unresolved") {
     return job.report_year === null || job.report_year === undefined;
   }
-  return String(job.report_year ?? "") === year;
+  const reportingYear = toReportingYear(job.report_year, job.report_kind, {
+    fallbackUnknownKind: true,
+  });
+  return String(reportingYear ?? "") === year;
 }
 
 function jobMatchesStatus(job: JobSummaryRecord, status: WorkbenchStatusFilter): boolean {
@@ -462,8 +466,11 @@ export function collectAvailableYears(jobs: JobSummaryRecord[] | null | undefine
   }
   const years = new Set<number>();
   for (const job of jobs) {
-    if (typeof job.report_year === "number" && Number.isFinite(job.report_year)) {
-      years.add(job.report_year);
+    const reportingYear = toReportingYear(job.report_year, job.report_kind, {
+      fallbackUnknownKind: true,
+    });
+    if (reportingYear !== null) {
+      years.add(reportingYear);
     }
   }
   return Array.from(years).sort((a, b) => b - a);

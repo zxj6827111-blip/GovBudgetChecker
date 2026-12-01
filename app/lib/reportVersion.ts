@@ -8,11 +8,60 @@ export function fileAnalysisRevision(value: unknown): string | undefined {
   return revision;
 }
 
-export function reportDownloadUrl(jobId: string, format: string, revision?: string): string {
+export type ReportDownloadFormat =
+  | "pdf"
+  | "json"
+  | "csv"
+  | "docx"
+  | "xlsx"
+  | "clean_pdf"
+  | "zip"
+  | "bundle";
+
+export function reportVersionTag(value: unknown): string | undefined {
+  if (typeof value !== "string" || !value.trim()) return undefined;
+  const tag = value.trim();
+  if (!/^[A-Za-z0-9_-]{1,32}$/.test(tag)) {
+    throw new Error("导出版本标识无效");
+  }
+  return tag;
+}
+
+export function reportDownloadUrl(
+  jobId: string,
+  format: ReportDownloadFormat | (string & {}),
+  revision?: string,
+  versionTag?: string,
+): string {
   const params = new URLSearchParams({ job_id: jobId, format });
   const bound = fileAnalysisRevision(revision);
   if (bound) params.set("analysis_revision", bound);
+  const tag = reportVersionTag(versionTag);
+  if (tag) params.set("version_tag", tag);
   return `/api/reports/download?${params.toString()}`;
+}
+
+export function reviewedBundleDownloadUrl(
+  jobId: string,
+  revision?: string,
+  versionTag?: string,
+): string {
+  return reportDownloadUrl(jobId, "zip", revision, versionTag);
+}
+
+export function materialVersionsBundleDownloadUrl(slotId: string): string {
+  const cleaned = slotId.trim();
+  if (
+    !cleaned ||
+    cleaned.includes("/") ||
+    cleaned.includes("\\") ||
+    cleaned.includes("..") ||
+    cleaned.includes("\0") ||
+    cleaned.startsWith(".")
+  ) {
+    throw new Error("材料标识无效");
+  }
+  return `/api/reports/material-versions/download?${new URLSearchParams({ slot_id: cleaned }).toString()}`;
 }
 
 export function displayedAnalysisRevision(job: Record<string, unknown>): string | undefined {

@@ -399,6 +399,27 @@ def _select(doc, view, code, indicator):
     return (None, f'{table.title}科目{code}/{indicator}：{reason}') if reason else (fact, None)
 
 
+_INDICATOR_LABELS = {
+    'total_actual': '决算合计',
+    'basic_actual': '基本支出',
+    'project_actual': '项目支出',
+    'income_actual': '收入决算',
+    'expenditure_actual': '支出决算',
+    'fiscal_allocation': '财政拨款收入',
+    'superior_subsidy_income': '上级补助收入',
+    'business_income': '事业收入',
+    'operational_income': '经营收入',
+    'subsidiary_income': '附属单位上缴收入',
+    'other_income': '其他收入',
+    'general_public_budget': '一般公共预算',
+    'government_fund_budget': '政府性基金预算',
+    'state_capital_budget': '国有资本经营预算',
+    'to_superior_actual': '上缴上级支出',
+    'operational_actual': '经营支出',
+    'subsidiary_actual': '对附属单位补助支出',
+}
+
+
 def _compare(rule, doc, title, key, code, indicator, parent, children, *, column_total=False, table_view=None):
     facts = [parent] + children
     scope = ('instance_uid', 'org_scope', 'fund_scope', 'fiscal_year', 'budget_stage')
@@ -427,16 +448,18 @@ def _compare(rule, doc, title, key, code, indicator, parent, children, *, column
         refs.append(ref)
     pages = sorted({r['physical_page'] for f in facts for r in f.extra_dims.get('evidence_refs', [])
                     if r.get('physical_page')})
+    ind_label = _INDICATOR_LABELS.get(indicator, indicator)
+    code_label = '合计行' if code == 'total' else f'科目{code}'
     if level == 'rounding_hint':
-        message = f'{title}科目{code}/{indicator}与其明细之和差额{diff:.2f}万元，可能为取整误差。'
+        message = f'{title}{code_label}（{ind_label}）与其明细之和差额{diff:.2f}万元，可能为取整误差。'
     elif column_total and isinstance(parent, NativeBlankTerm) and total != 0:
-        message = (f'{title}合计单元格漏填({indicator})：表内合计格留空，'
+        message = (f'{title}合计单元格漏填（{ind_label}）：表内合计格留空，'
                    f'各类明细之和为{total:.2f}万元。')
     elif column_total:
-        message = (f'{title}合计行列校验失败({indicator})：合计({parent.normalized_value:.2f}) '
+        message = (f'{title}合计行列校验失败({ind_label})：合计({parent.normalized_value:.2f}) '
                    f'!= 明细之和({total:.2f})，差额{diff:.2f}万元。')
     else:
-        suffix = '' if indicator == 'total_actual' else f'/{indicator}'
+        suffix = '' if indicator == 'total_actual' else f'（{ind_label}）'
         message = (f'层级校验失败({code}{suffix}): 父级金额({parent.normalized_value:.2f}) '
                    f'!= 子级之和({total:.2f})，差额{diff:.2f}万元。')
     if column_total and indicator in {'basic_actual', 'project_actual'}:

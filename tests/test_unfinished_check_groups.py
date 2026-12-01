@@ -332,3 +332,90 @@ def test_scoped_decisions_require_every_blocking_location():
         "OBL-TXT-T5", {}, required_scopes=scopes,
         scoped_decisions={"grp:a": {"decision": "verified_ok"}},
     ) is False
+
+
+def test_near_subject_rows_and_narrative_related_location_boxes(tmp_path):
+    """未匹配基金科目时：主定位精准框住近似科目行(而非表题)，并附带说明原文页与高亮框。"""
+    import pymupdf
+
+    pdf_path = tmp_path / "fund_near_rows.pdf"
+    doc = pymupdf.open()
+    p1 = doc.new_page(width=595, height=842)
+    p1.insert_text((72, 100), "封面\n2025年度单位决算", fontname="china-s", fontsize=12)
+
+    p2 = doc.new_page(width=595, height=842)
+    p2.insert_text((180, 90), "政府性基金预算财政拨款收入支出决算表", fontname="china-s", fontsize=12)
+    p2.insert_text((80, 150), "21208 国有土地使用权出让收入安排的支出 35,825.68", fontname="china-s", fontsize=10)
+    p2.insert_text((80, 210), "21219 国有土地使用权出让收入对应专项债务收入 50,000.00", fontname="china-s", fontsize=10)
+    p2.insert_text((80, 250), "2121999 其他国有土地使用权出让收入对应专项债务收入 50,000.00", fontname="china-s", fontsize=10)
+
+    p3 = doc.new_page(width=595, height=842)
+    p3.insert_text((72, 90), "八、政府性基金预算财政拨款收入支出决算情况说明", fontname="china-s", fontsize=11)
+    p3.insert_text(
+        (72, 140),
+        "2、城乡社区支出（类）国有土地使用权出让收入对应专项债务收入安排的支出（款）\n"
+        "其他国有土地使用权出让收入对应专项债务收入安排的支出（项）50,000.00万元。",
+        fontname="china-s",
+        fontsize=10,
+    )
+    page_texts = [p.get_text() for p in doc]
+    doc.save(str(pdf_path))
+    doc.close()
+
+    detail = (
+        "政府性基金：说明项「城乡社区支出（类）国有土地使用权出让收入对应专项债务收入安排的支出（款）"
+        "其他国有土地使用权出让收入对应专项债务收入安排的支出（项）」（第3页）"
+        "在《政府性基金预算财政拨款收入支出决算表》（第2页）未在表内定位到同名同级的功能分类项"
+        "（表内近似科目：21219 国有土地使用权出让收入对应专项债务收入、"
+        "2121999 其他国有土地使用权出让收入对应专项债务收入），该句不形成正式比较"
+    )
+    checks = [{
+        "id": "OBL-TXT-FUND-DETAIL",
+        "record_type": "unfinished_check",
+        "title": "政府性基金/国有资本经营表 与 对应说明逐项一致",
+        "detail": detail,
+        "reason_codes": ["subject_name_unlocated"],
+        "missing_operands": [{
+            "source": "table",
+            "table_code": "FIN_08_gov_fund",
+            "role": "政府性基金：说明第3页「城乡社区支出（类）…」",
+            "page": 2,
+            "row_key": "城乡社区支出（类）…",
+            "column": "科目名称",
+        }],
+    }]
+
+    groups_with_pdf = build_unfinished_check_groups(
+        checks,
+        {"FIN_08_gov_fund": "政府性基金预算财政拨款收入支出决算表"},
+        page_texts=page_texts,
+        blocking_obligation_ids=["OBL-TXT-FUND-DETAIL"],
+        pdf_path=pdf_path,
+    )
+    groups_without_pdf = build_unfinished_check_groups(
+        checks,
+        {"FIN_08_gov_fund": "政府性基金预算财政拨款收入支出决算表"},
+        page_texts=page_texts,
+        blocking_obligation_ids=["OBL-TXT-FUND-DETAIL"],
+        pdf_path=None,
+    )
+    assert len(groups_with_pdf) == 1
+    group = groups_with_pdf[0]
+    assert group["page"] == 2
+    assert group["location_level"] == "exact"
+    assert len(group["evidence"]) == 2
+    # 两框应落在 y=195..260（21219 与 2121999 行），绝不是表题 y≈80..95，也不是 21208 y≈140
+    for ev in group["evidence"]:
+        assert ev["page"] == 2
+        assert ev["bbox"][1] > 180
+        assert ev["bbox"][3] < 270
+        assert ev["bbox"][2] > 200
+
+    related = group.get("related_locations") or []
+    assert len(related) == 1
+    assert related[0]["page"] == 3
+    assert related[0]["label"] == "说明原文"
+    assert len(related[0]["evidence"]) >= 1
+    assert all(ref["page"] == 3 and ref["bbox"][1] > 120 for ref in related[0]["evidence"])
+    assert "第 3 页说明原文" in group["action_hint"]
+    assert group["decision_scope"] == groups_without_pdf[0]["decision_scope"]

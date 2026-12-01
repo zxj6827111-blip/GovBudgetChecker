@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from src.schemas.review_worklist import ReviewWorklistData, ReviewWorklistItem
+from src.utils.reporting_year import to_reporting_year
 
 WORKLIST_STATUS_FILTERS = frozenset(
     ("todo", "all", "pending", "in_progress", "invalidated", "completed", "waiting_analysis", "history_only")
@@ -29,6 +30,7 @@ WORKLIST_PRIORITY: Dict[str, int] = {
     "waiting_analysis": 4,
     "history_only": 5,
 }
+WORKLIST_SORT_MODES = frozenset(("updated", "severity"))
 
 
 @dataclass(frozen=True)
@@ -38,6 +40,7 @@ class ReviewWorklistFilters:
     year: str = ""
     organization: str = ""
     kind: str = "all"
+    sort: str = "updated"
 
 
 def _parse_positive_int(raw: Any, default: int, *, maximum: int) -> int:
@@ -58,12 +61,16 @@ def parse_worklist_filters(params: Mapping[str, Any]) -> Tuple[ReviewWorklistFil
     kind = str(params.get("kind") or "all").strip()
     if kind not in WORKLIST_KIND_FILTERS:
         kind = "all"
+    sort = str(params.get("sort") or "updated").strip()
+    if sort not in WORKLIST_SORT_MODES:
+        sort = "updated"
     filters = ReviewWorklistFilters(
         status=status,
         keyword=str(params.get("q") or ""),
         year=str(params.get("year") or "").strip(),
         organization=str(params.get("org") or "").strip(),
         kind=kind,
+        sort=sort,
     )
     page = _parse_positive_int(params.get("page"), 1, maximum=1_000_000)
     page_size = _parse_positive_int(params.get("page_size"), 20, maximum=200)
@@ -86,6 +93,12 @@ def _parse_iso_ms(value: Optional[str]) -> float:
         return 0.0
 
 
+def _item_reporting_year(item: ReviewWorklistItem) -> Optional[int]:
+    if item.reporting_year is not None:
+        return item.reporting_year
+    return to_reporting_year(item.fiscal_year, item.report_kind)
+
+
 def _matches_filters(item: ReviewWorklistItem, filters: ReviewWorklistFilters, keyword: str) -> bool:
     if filters.status == "todo":
         if item.review_status not in WORKLIST_TODO_STATUSES:
@@ -93,11 +106,12 @@ def _matches_filters(item: ReviewWorklistItem, filters: ReviewWorklistFilters, k
     elif filters.status != "all" and item.review_status != filters.status:
         return False
 
+    reporting_year = _item_reporting_year(item)
     if filters.year:
         if filters.year == "unknown":
-            if item.fiscal_year is not None:
+            if reporting_year is not None:
                 return False
-        elif item.fiscal_year is None or str(item.fiscal_year) != filters.year:
+        elif reporting_year is None or str(reporting_year) != filters.year:
             return False
 
     if filters.organization and item.organization_id != filters.organization:
@@ -114,6 +128,7 @@ def _matches_filters(item: ReviewWorklistItem, filters: ReviewWorklistFilters, k
                 item.organization_name,
                 item.department_name,
                 item.fiscal_year,
+                reporting_year,
                 item.job_id,
             )
         ).lower()
@@ -123,6 +138,35 @@ def _matches_filters(item: ReviewWorklistItem, filters: ReviewWorklistFilters, k
     return True
 
 
+def _severity_sort_key(item: ReviewWorklistItem) -> Tuple[Any, ...]:
+    by_sev = item.pending_by_severity or {}
+    return (
+        WORKLIST_PRIORITY.get(item.review_status, 99),
+        -int(by_sev.get("critical") or 0),
+        -int(by_sev.get("high") or 0),
+        -int(by_sev.get("medium") or 0),
+        -int(by_sev.get("low") or 0),
+        -int(by_sev.get("manual_review") or 0),
+        -int(item.pending_findings or 0),
+        -_parse_iso_ms(item.updated_at),
+        item.item_id,
+    )
+
+
+def sort_worklist_items(items: List[ReviewWorklistItem], sort: str = "updated") -> List[ReviewWorklistItem]:
+    if sort == "severity":
+        items.sort(key=_severity_sort_key)
+    else:
+        items.sort(
+            key=lambda item: (
+                WORKLIST_PRIORITY.get(item.review_status, 99),
+                -_parse_iso_ms(item.updated_at),
+                item.item_id,
+            )
+        )
+    return items
+
+
 def filter_and_sort_worklist_items(
     items: Sequence[ReviewWorklistItem],
     filters: ReviewWorklistFilters,
@@ -130,14 +174,7 @@ def filter_and_sort_worklist_items(
     """按复核清单页同口径筛选并排序。"""
     keyword = filters.keyword.strip().lower()
     filtered = [item for item in items if _matches_filters(item, filters, keyword)]
-    filtered.sort(
-        key=lambda item: (
-            WORKLIST_PRIORITY.get(item.review_status, 99),
-            -_parse_iso_ms(item.updated_at),
-            item.item_id,
-        )
-    )
-    return filtered
+    return sort_worklist_items(filtered, filters.sort)
 
 
 def build_worklist_counts_view(data: ReviewWorklistData) -> Dict[str, Any]:
@@ -168,7 +205,7 @@ def build_worklist_page_view(
     visible = filtered[start : start + safe_page_size]
 
     years = sorted(
-        {item.fiscal_year for item in items if item.fiscal_year is not None},
+        {ry for item in items if (ry := _item_reporting_year(item)) is not None},
         reverse=True,
     )
     orgs_map: Dict[str, str] = {}
@@ -209,8 +246,10 @@ __all__ = [
     "WORKLIST_TODO_STATUSES",
     "WORKLIST_KIND_FILTERS",
     "WORKLIST_PRIORITY",
+    "WORKLIST_SORT_MODES",
     "ReviewWorklistFilters",
     "parse_worklist_filters",
+    "sort_worklist_items",
     "filter_and_sort_worklist_items",
     "build_worklist_counts_view",
     "build_worklist_page_view",

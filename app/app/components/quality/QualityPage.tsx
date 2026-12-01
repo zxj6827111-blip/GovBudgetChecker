@@ -22,6 +22,8 @@
  */
 "use client";
 
+import { RuleFalsePositiveCard } from "./RuleFalsePositiveCard";
+
 import { useEffect, useMemo, useState } from "react";
 import { AlertTriangle } from "lucide-react";
 
@@ -429,6 +431,7 @@ export function QualityPage() {
           ))}
         </ul>
       </Card>
+      <RuleFalsePositiveCard />
     </div>
   );
 }

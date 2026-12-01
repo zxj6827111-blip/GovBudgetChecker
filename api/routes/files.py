@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from pathlib import Path
-from typing import List, Optional
+import threading
+from typing import List, Optional, Tuple
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
@@ -13,6 +15,24 @@ from api import runtime
 from api.auth_utils import require_job_access
 
 router = APIRouter()
+
+_PREVIEW_CACHE: OrderedDict[Tuple[object, ...], bytes] = OrderedDict()
+_PREVIEW_CACHE_MAX_ENTRIES = 160
+_PREVIEW_CACHE_MAX_BYTES = 24 * 1024 * 1024
+_PREVIEW_CACHE_BYTES = 0
+_PREVIEW_CACHE_LOCK = threading.Lock()
+
+_PAGE_GEOMETRY_CACHE: OrderedDict[Tuple[str, int, int], dict] = OrderedDict()
+_PAGE_GEOMETRY_CACHE_MAX_ENTRIES = 32
+_PAGE_GEOMETRY_CACHE_LOCK = threading.Lock()
+
+
+def _pdf_stat_sig(pdf_path: Path) -> Optional[Tuple[int, int]]:
+    try:
+        st = pdf_path.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
 
 
 def _resolve_source_pdf(job_id: str) -> Path:
@@ -90,6 +110,15 @@ def _native_to_viewport(page):
 
 
 def _page_geometry(pdf_path: Path) -> dict:
+    sig = _pdf_stat_sig(pdf_path)
+    cache_key = (str(pdf_path), sig[0], sig[1]) if sig is not None else None
+    if cache_key is not None:
+        with _PAGE_GEOMETRY_CACHE_LOCK:
+            cached = _PAGE_GEOMETRY_CACHE.get(cache_key)
+            if cached is not None:
+                _PAGE_GEOMETRY_CACHE.move_to_end(cache_key)
+                return cached
+
     try:
         import fitz  # PyMuPDF
     except Exception as exc:
@@ -100,8 +129,15 @@ def _page_geometry(pdf_path: Path) -> dict:
             transform = _native_to_viewport(page)
             if transform is not None:
                 pages[str(index)] = transform.values()
-    return {"source_space": "native_rotated_mediabox_points", "target_space": "preview_page_points",
-            "native_to_preview": pages}
+    result = {"source_space": "native_rotated_mediabox_points", "target_space": "preview_page_points",
+              "native_to_preview": pages}
+    if cache_key is not None:
+        with _PAGE_GEOMETRY_CACHE_LOCK:
+            _PAGE_GEOMETRY_CACHE[cache_key] = result
+            _PAGE_GEOMETRY_CACHE.move_to_end(cache_key)
+            while len(_PAGE_GEOMETRY_CACHE) > _PAGE_GEOMETRY_CACHE_MAX_ENTRIES:
+                _PAGE_GEOMETRY_CACHE.popitem(last=False)
+    return result
 
 
 def _render_preview_png(
@@ -112,6 +148,28 @@ def _render_preview_png(
     padding: float,
     scale: float,
 ) -> bytes:
+    global _PREVIEW_CACHE_BYTES
+    sig = _pdf_stat_sig(pdf_path)
+    cache_key = (
+        (
+            str(pdf_path),
+            sig[0],
+            sig[1],
+            int(page_number),
+            tuple(round(float(v), 3) for v in bbox) if bbox else None,
+            round(float(padding), 3),
+            round(float(scale), 3),
+        )
+        if sig is not None
+        else None
+    )
+    if cache_key is not None:
+        with _PREVIEW_CACHE_LOCK:
+            cached = _PREVIEW_CACHE.get(cache_key)
+            if cached is not None:
+                _PREVIEW_CACHE.move_to_end(cache_key)
+                return cached
+
     try:
         import fitz  # PyMuPDF
     except Exception as exc:
@@ -143,7 +201,22 @@ def _render_preview_png(
 
         matrix = fitz.Matrix(scale, scale)
         pixmap = page.get_pixmap(matrix=matrix, clip=fitz.Rect(*clip_bbox), alpha=False)
-        return pixmap.tobytes("png")
+        png_bytes = pixmap.tobytes("png")
+
+    if cache_key is not None and len(png_bytes) <= _PREVIEW_CACHE_MAX_BYTES:
+        with _PREVIEW_CACHE_LOCK:
+            previous = _PREVIEW_CACHE.pop(cache_key, None)
+            if previous is not None:
+                _PREVIEW_CACHE_BYTES -= len(previous)
+            _PREVIEW_CACHE[cache_key] = png_bytes
+            _PREVIEW_CACHE_BYTES += len(png_bytes)
+            while (
+                len(_PREVIEW_CACHE) > _PREVIEW_CACHE_MAX_ENTRIES
+                or _PREVIEW_CACHE_BYTES > _PREVIEW_CACHE_MAX_BYTES
+            ) and _PREVIEW_CACHE:
+                _, evicted = _PREVIEW_CACHE.popitem(last=False)
+                _PREVIEW_CACHE_BYTES -= len(evicted)
+    return png_bytes
 
 
 @router.get("/api/files/{job_id}/source")
@@ -182,7 +255,7 @@ async def get_source_preview(
     return Response(
         content=png_bytes,
         media_type="image/png",
-        headers={"Cache-Control": "no-store"},
+        headers={"Cache-Control": "private, max-age=300"},
     )
 
 

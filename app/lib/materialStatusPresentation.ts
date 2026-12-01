@@ -321,3 +321,16 @@ export function formatMaterialTimestamp(value: string | null | undefined): strin
     `${pad(parsed.getHours())}:${pad(parsed.getMinutes())}`
   );
 }
+
+const publicationDateInShanghai = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
+});
+
+/** 公开日期与客户报告使用相同的上海自然日口径。 */
+export function formatMaterialPublicationDate(value: string | null | undefined): string {
+  if (!value) return UNKNOWN_METRIC_TEXT;
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) return UNKNOWN_METRIC_TEXT;
+  const parts = publicationDateInShanghai.formatToParts(parsed);
+  return ["year", "month", "day"].map((part) => parts.find(({ type }) => type === part)?.value).join("-");
+}

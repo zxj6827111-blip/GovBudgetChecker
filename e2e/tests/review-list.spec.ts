@@ -126,7 +126,9 @@ test("进入工作台自动开始复核，返回后仍保留筛选", async ({ pa
   await expect(page.getByTestId("gbc-review-preview-notice")).toHaveCount(0);
   await expect(page.getByTestId("gbc-review-start")).toHaveCount(0);
   expect(state.writes).toEqual(["/api/reviews/slot-a/start"]);
-  await expect(page.getByTestId("gbc-review-complete")).toBeDisabled();
+  await page.getByTestId("gbc-review-complete").click();
+  await expect(page.getByTestId("gbc-review-complete-dialog")).toContainText("还不能完成复核");
+  await page.keyboard.press("Escape");
   await page.getByTestId("gbc-review-back-button").click();
   await expect(page.getByTestId("gbc-review-list-year")).toHaveValue("2026");
   await expect(page.getByTestId("gbc-review-list-search")).toHaveValue("部门甲");

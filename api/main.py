@@ -141,7 +141,7 @@ async def _warm_job_list_caches() -> None:
 
             conn = await DatabaseConnection.acquire()
             warmed_slots = await warm_review_worklist_cache(conn)
-            logger.info("Review worklist cache warmed for %d slots", warmed_slots)
+            logger.info("Review worklist cache warmed for %d slots", int(warmed_slots))
         except Exception:
             logger.warning("Review worklist cache warm-up skipped", exc_info=True)
         finally:

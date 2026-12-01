@@ -58,6 +58,11 @@ _ANY_OR_GROUP_RE = re.compile(
     r"\s+OR\s+[a-z_]+ = ANY\(\$\d+::text\[\]\)\s*\)$"
 )
 
+_REPORTING_YEAR_PREDICATE_RE = re.compile(
+    r"^\(\(report_kind = 'budget' AND fiscal_year = \$(?P<budget_idx>\d+)\)"
+    r"\s+OR\s+\(report_kind = 'final' AND fiscal_year = \$(?P<final_idx>\d+)\)\)$"
+)
+
 
 def _split_top_level(clause: str, separator: str = " AND ") -> List[str]:
     """按顶层分隔符切分，括号内的分隔符不算。
@@ -157,6 +162,17 @@ def _predicates(sql: str, args: Iterable[Any]) -> List[Any]:
         return []
     predicates: List[Any] = []
     for fragment in _split_top_level(clause):
+        ry_match = _REPORTING_YEAR_PREDICATE_RE.match(fragment)
+        if ry_match is not None:
+            budget_year = params[int(ry_match.group("budget_idx")) - 1]
+            final_year = params[int(ry_match.group("final_idx")) - 1]
+            predicates.append(
+                lambda row, by=budget_year, fy=final_year: (
+                    (row.get("report_kind") == "budget" and row.get("fiscal_year") == by)
+                    or (row.get("report_kind") == "final" and row.get("fiscal_year") == fy)
+                )
+            )
+            continue
         group = _ANY_OR_GROUP_RE.match(fragment)
         if group is not None:
             column = group.group("first")

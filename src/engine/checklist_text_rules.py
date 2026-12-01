@@ -421,6 +421,8 @@ class CMM010_AmountFormat(Rule):
                         self, f"金额数字格式不规范（{label}）：“{match.group(0).strip()}”，"
                         "应使用半角逗号作千分位、保留一个小数点（如 7,985.49万元）。",
                         page, text, start, end, severity="warn", checklist_item="C-15",
+                        defect_type="invalid_text_number_format",
+                        raw_value=match.group(0).strip(),
                     ))
             for match in _MANY_DECIMALS_RE.finditer(flat):
                 if not any(match.start() < e and s < match.end() for s, e in taken):
@@ -672,8 +674,16 @@ class CMM011_AmountUnitWan(Rule):
     def apply(self, doc: Document) -> List[Issue]:
         issues: List[Issue] = []
         integer_hits: List[Tuple[int, str, int, int]] = []
-        for page, text in iter_pages(doc):
-            flat, positions = page_flat(doc, page, text)
+        flat_pages = [
+            (page, text, *page_flat(doc, page, text))
+            for page, text in iter_pages(doc)
+        ]
+        for idx, (page, text, flat, positions) in enumerate(flat_pages):
+            next_flat = (
+                flat_pages[idx + 1][2]
+                if idx + 1 < len(flat_pages) and flat_pages[idx + 1][0] == page + 1
+                else ""
+            )
             for match in _DUPLICATED_UNIT_RE.finditer(flat):
                 start, end = flat_span(positions, match.start(), match.end())
                 literal = text[start:end].strip()
@@ -733,7 +743,12 @@ class CMM011_AmountUnitWan(Rule):
                     before = chunk[max(0, match.start() - 14):match.start()]
                     if re.search(r"[万亿千百]$", before):
                         continue
-                    after = chunk[match.end():match.end() + 6]
+                    abs_end = paragraph.start() + match.end("amount")
+                    if abs_end + 6 > len(flat) and next_flat:
+                        # 跨页折行把“万元”切到下一页页首时，拼接相邻下一页首部再判单位。
+                        after = flat[abs_end:] + next_flat[:8]
+                    else:
+                        after = flat[abs_end:abs_end + 8]
                     # 2026-11-16：后接“万万元/元元”等重复单位时，缺单位问题
                     # 由重复单位检查独立报出；同一处不能再追加一条“缺少万元”。
                     if re.match(r"\s*(?:万万元|亿亿元|元元|万元万|元|万元|亿元|％|%)", after):

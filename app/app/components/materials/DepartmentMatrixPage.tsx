@@ -100,13 +100,14 @@ export function DepartmentMatrixPage({ departmentId, fiscalYear = "" }: Departme
   const url = useMemo(
     () =>
       effectiveYear
-        ? `/api/materials/departments/${encodeURIComponent(departmentId)}/matrix?fiscal_year=${effectiveYear}`
+        ? `/api/materials/departments/${encodeURIComponent(departmentId)}/matrix?reporting_year=${effectiveYear}`
         : null,
     [departmentId, effectiveYear],
   );
 
   const response = useMaterialResource<DepartmentMatrixResponse>(url, readDepartmentMatrixPayload);
   const matrix = response.data?.data ?? null;
+  const displayYear = matrix ? (matrix.reporting_year ?? matrix.fiscal_year) : null;
   const groups = useMemo(() => buildDepartmentGroups(matrix?.groups ?? null), [matrix]);
   const subjectTotal = useMemo(() => countDepartmentSubjects(matrix?.groups ?? null), [matrix]);
 
@@ -146,7 +147,7 @@ export function DepartmentMatrixPage({ departmentId, fiscalYear = "" }: Departme
 
       <div className="mt-5 flex flex-wrap items-center gap-3">
         <label className="text-sm text-slate-600" htmlFor="gbc-material-department-year">
-          财政年度（必填）
+          自然年度（必填）
         </label>
         <input
           id="gbc-material-department-year"
@@ -154,7 +155,7 @@ export function DepartmentMatrixPage({ departmentId, fiscalYear = "" }: Departme
           inputMode="numeric"
           value={yearInput}
           onChange={(event) => submitYear(event.target.value)}
-          placeholder={`如 ${FISCAL_YEAR_MIN + 25}`}
+          placeholder="如 2026"
           data-testid="gbc-material-department-year-filter"
           className="w-[160px] rounded-md border border-border bg-white px-3 py-2 text-sm text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400"
         />
@@ -179,7 +180,7 @@ export function DepartmentMatrixPage({ departmentId, fiscalYear = "" }: Departme
           className="mt-5 rounded-card border border-dashed border-border bg-white p-8 text-center text-sm text-slate-500"
           data-testid="gbc-material-department-need-year"
         >
-          请先选择财政年度：材料按财政年度建立槽位，未指定年度时无法确定要看哪一年。
+          请先选择自然年度（例如 2026 年度包含 2026 年预算和 2025 年决算）。
         </div>
       ) : null}
 
@@ -226,7 +227,9 @@ export function DepartmentMatrixPage({ departmentId, fiscalYear = "" }: Departme
               className="mt-4 flex flex-wrap gap-x-6 gap-y-1 text-xs text-slate-500"
               data-testid="gbc-material-department-summary"
             >
-              <span data-testid="gbc-material-department-year">财政年度 {matrix.fiscal_year}</span>
+              <span data-testid="gbc-material-department-year">
+                自然年度 {displayYear}（{displayYear} 年预算 + {(displayYear ?? 0) - 1} 年决算）
+              </span>
               <span data-testid="gbc-material-department-subject-count">
                 覆盖主体 {subjectTotal} 个
               </span>
@@ -247,10 +250,10 @@ export function DepartmentMatrixPage({ departmentId, fiscalYear = "" }: Departme
                             主体
                           </th>
                           <th className="whitespace-nowrap border-b border-border bg-surface-100 px-4 py-2.5 text-left text-xs font-semibold uppercase tracking-wide text-slate-500">
-                            预算
+                            {displayYear} 年预算
                           </th>
                           <th className="whitespace-nowrap border-b border-border bg-surface-100 px-4 py-2.5 text-left text-xs font-semibold uppercase tracking-wide text-slate-500">
-                            决算
+                            {(displayYear ?? 0) - 1} 年决算
                           </th>
                           <th className="w-[240px] whitespace-nowrap border-b border-border bg-surface-100 px-4 py-2.5 text-left text-xs font-semibold uppercase tracking-wide text-slate-500">
                             文种待确认

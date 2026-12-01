@@ -33,7 +33,7 @@ import { ClipboardCheck, RefreshCw, Trash2 } from "lucide-react";
 import { Badge, StageProgress, Td, Th } from "@/components/ui";
 import type { BadgeTone } from "@/components/ui";
 import type { JobSummaryRecord } from "@/lib/uiAdapters";
-import { isUiTaskFinished, normalizeUiTaskStatus } from "@/lib/uiAdapters";
+import { inferReportSubjectType, isUiTaskFinished, normalizeUiTaskStatus, resolveReportLabel } from "@/lib/uiAdapters";
 import { reviewDetailPath } from "../review-workbench/reviewListAdapters";
 
 import {
@@ -132,11 +132,8 @@ function formatYearLabel(reportYear: JobSummaryRecord["report_year"]): string {
 }
 
 function formatDocTypeLabel(job: JobSummaryRecord): string {
-  if (job.report_kind === "budget") {
-    return "部门预算";
-  }
-  if (job.report_kind === "final") {
-    return "部门决算";
+  if (job.report_kind === "budget" || job.report_kind === "final") {
+    return resolveReportLabel(job.report_kind, inferReportSubjectType(job));
   }
   return "待复核";
 }
@@ -201,7 +198,7 @@ function ReviewEntryLink({ job, returnTo }: { job: JobSummaryRecord; returnTo: s
       aria-label={`进入任务 ${job.filename ?? jobId} 的人工复核工作台`}
       title="进入人工复核工作台，查看问题、填写复核意见并完成复核"
       data-testid={`gbc-workbench-queue-review-${jobId}`}
-      className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-border px-2.5 py-1.5 text-xs font-medium text-primary-700 transition-colors hover:border-primary-300 hover:bg-primary-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400"
+      className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-primary-600 bg-primary-600 px-2.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-primary-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400"
     >
       <ClipboardCheck className="h-3.5 w-3.5" aria-hidden="true" />
       查看复核

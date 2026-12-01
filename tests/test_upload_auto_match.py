@@ -105,6 +105,7 @@ def test_upload_auto_matches_organization_from_filename(tmp_path: Path, monkeypa
     status = runtime.get_job_status_payload(payload["job_id"])
     assert status["organization_id"] == org_id
     assert status["organization_name"] == "上海市普陀区民政局"
+    assert status["organization_level"] == "department"
     assert status["organization_match_type"] == "auto"
 
     link = runtime.require_org_storage().get_job_org(payload["job_id"])
@@ -783,4 +784,10 @@ def test_unknown_org_upload_auto_registers_and_binds_without_blocking(
     assert created_org is not None
     assert created_org.name == "上海市普陀区新设测试中心（本级）"
     assert created_org.level == "unit"
+
+    # 详情与列表摘要都要带出层级，前端才能把文种写成“单位预算”而不是“部门预算”。
+    status = runtime.get_job_status_payload(payload["job_id"])
+    assert status["organization_level"] == "unit"
+    summary = runtime.collect_job_summary(runtime.UPLOAD_ROOT / payload["job_id"])
+    assert summary["organization_level"] == "unit"
 

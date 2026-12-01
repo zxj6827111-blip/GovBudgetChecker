@@ -8,9 +8,9 @@
  */
 
 export const IGNORE_REASON_OPTIONS = [
+  { code: "false_positive", label: "规则误报" },
   { code: "rounding", label: "取整误差" },
   { code: "scope", label: "口径不同" },
-  { code: "false_positive", label: "规则误报" },
   { code: "disclosed", label: "已在其他章节披露" },
   { code: "other", label: "其他" },
 ] as const;
@@ -18,6 +18,7 @@ export const IGNORE_REASON_OPTIONS = [
 export type IgnoreReasonCode = (typeof IGNORE_REASON_OPTIONS)[number]["code"];
 
 export interface IgnoreReason {
+  code?: IgnoreReasonCode | string;
   label: string;
   detail: string;
 }

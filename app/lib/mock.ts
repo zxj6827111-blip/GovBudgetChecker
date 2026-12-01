@@ -10,6 +10,11 @@ export interface ProblemEvidenceRef {
   operandId?: string;
   sourceCellId?: string;
   blankAsZero?: boolean;
+  tableName?: string;
+  measureCode?: string;
+  measureName?: string;
+  subjectCode?: string;
+  subjectName?: string;
   page: number;
   locationText: string;
   valueText?: string;
@@ -29,6 +34,46 @@ export interface ExpenditureContext {
   rows: Array<{ code: string; name: string; rowDifference: string; rowStatus: string;
     cells: Array<{ key: string; indicator: string; value: string; page: number; bbox: number[]; blankAsZero: boolean }> }>;
   columns: Array<{ indicator: string; actual: string; computed: string; difference: string; status: string }>;
+}
+
+export interface ColumnShiftPair {
+  detailRole: string;
+  detailLabel: string;
+  detailSum: string;
+  totalRole: string;
+  totalLabel: string;
+  total: string;
+}
+
+export interface ColumnShiftContext {
+  direction: "left" | "right";
+  missingLabel?: string;
+  blankLabel?: string;
+  rowsChecked?: number;
+  rowsMismatched?: number;
+  pairs: ColumnShiftPair[];
+}
+
+export interface NarrativeSumItemDetail {
+  index: number;
+  kind?: "budget" | "final";
+  page?: number;
+  span?: string;
+  itemHead?: string;
+  raw: string;
+  unit?: string;
+  unitOriginal?: string;
+  valueWan?: string;
+}
+
+export interface NarrativeSumEvidence {
+  kind?: "budget" | "final";
+  label?: string;
+  includedCount: number;
+  items: NarrativeSumItemDetail[];
+  subtotalWan?: string;
+  statedTotalWan?: string;
+  differenceWan?: string;
 }
 
 export interface Problem {
@@ -54,6 +99,10 @@ export interface Problem {
   evidenceRefs?: ProblemEvidenceRef[];
   roundingCases?: ProblemRoundingCase[];
   expenditureContext?: ExpenditureContext;
+  narrativeSumEvidences?: NarrativeSumEvidence[];
+  columnShift?: ColumnShiftContext;
+  tableCode?: string;
+  columnIndicator?: string;
   jobId?: string;
   expectedName?: string;
   actualName?: string;
@@ -91,6 +140,12 @@ export interface Problem {
   /** Explicit source provenance used by the review workbench comparison views. */
   findingSources?: Array<"ai" | "rule">;
   sourceRelationLabel?: string;
+  /** Original manual_review record_type (e.g. "ai_candidate") when projected from review_report. */
+  manualReviewType?: string;
+  /** Original severity preserved before manual_review normalization. */
+  originalSeverity?: Severity;
+  /** Document kind ("budget" | "final" | "unknown") for context-aware wording. */
+  reportKind?: "budget" | "final" | "unknown";
 }
 
 export interface Task {

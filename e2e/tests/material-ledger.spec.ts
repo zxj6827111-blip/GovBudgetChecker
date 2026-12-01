@@ -409,7 +409,7 @@ test.describe("材料台账首页（06）", () => {
     await page.getByTestId("gbc-material-ledger-year-filter").fill("2025");
     await page.getByTestId("gbc-material-ledger-kind-filter").selectOption("final");
 
-    await expect.poll(() => requested.some((search) => search.includes("fiscal_year=2025"))).toBe(true);
+    await expect.poll(() => requested.some((search) => search.includes("reporting_year=2025"))).toBe(true);
     await expect
       .poll(() => requested.some((search) => search.includes("report_kind=final")))
       .toBe(true);
@@ -430,7 +430,7 @@ test.describe("材料台账首页（06）", () => {
 
     await expect(page.getByTestId("gbc-material-ledger-year-hint")).toBeVisible();
     await expect
-      .poll(() => requested.filter((search) => search.includes("fiscal_year")))
+      .poll(() => requested.filter((search) => search.includes("reporting_year")))
       .toEqual([]);
   });
 });
@@ -519,7 +519,7 @@ test.describe("06 → 07 → 08 下钻链路", () => {
     );
   });
 
-  test("缺财政年度时提示选择年度，且不向后端发矩阵请求", async ({ page }) => {
+  test("缺自然年度时提示选择年度，且不向后端发矩阵请求", async ({ page }) => {
     const requested: string[] = [];
     await installMaterialMocks(page);
     page.on("request", (request) => {
@@ -532,7 +532,7 @@ test.describe("06 → 07 → 08 下钻链路", () => {
     await page.goto(`/materials/department/${DEPT_ID}`);
 
     await expect(page.getByTestId("gbc-material-department-need-year")).toBeVisible();
-    await expect(page.getByTestId("gbc-material-department-need-year")).toContainText("请先选择财政年度");
+    await expect(page.getByTestId("gbc-material-department-need-year")).toContainText("请先选择自然年度");
     expect(requested).toEqual([]);
 
     await page.getByTestId("gbc-material-department-year-filter").fill("2025");

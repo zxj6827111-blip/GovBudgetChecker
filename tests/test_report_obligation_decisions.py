@@ -55,9 +55,11 @@ def _mock_database(monkeypatch, review, *, pointer="rev-current", generation=3, 
             assert options == {"isolation": "repeatable_read", "readonly": True}
             yield
 
-        async def fetchrow(self, _query, job_id):
-            assert job_id == "job-1"
-            return {"current_fact_revision_id": pointer, "analysis_revision": generation}
+        async def fetchrow(self, query, *args):
+            if "analysis_jobs" in str(query):
+                assert args == ("job-1",)
+                return {"current_fact_revision_id": pointer, "analysis_revision": generation}
+            return None
 
     async def with_connection(callback):
         return await callback(Connection())
@@ -183,3 +185,51 @@ def test_four_format_downloads_include_manual_obligation_records_and_refresh_pdf
     assert set(job_dir.glob("annotated-*.pdf")) > old_files
     with fitz.open(stream=response.content, filetype="pdf") as doc:
         assert block["items"][0]["note"] in "\n".join(page.get_text() for page in doc)
+
+
+def test_load_export_obligation_review_preserves_scope_decisions_when_top_decision_is_none(monkeypatch):
+    review = _review()
+    review["obligation_review"]["items"] = [
+        {
+            "obligation_id": "OBL-INTERNAL-DETAIL",
+            "title": "明细表合计核对",
+            "decision": None,
+            "decision_revision": None,
+            "decided_by": None,
+            "decided_at": None,
+            "note": None,
+            "evidence_reference": None,
+            "locations": [{"page": 3}, {"page": 5}],
+            "scope_decisions": {
+                "grp:page3": {
+                    "decision": "verified_issue",
+                    "decision_revision": 1,
+                    "decided_by": "reviewer",
+                    "decided_at": "2026-11-05T10:00:00Z",
+                    "note": "第3页科目明细加总不平",
+                    "evidence_reference": "第3页 2010101",
+                },
+                "grp:page5": {
+                    "decision": "verified_ok",
+                    "decision_revision": 1,
+                    "decided_by": "reviewer",
+                    "decided_at": "2026-11-05T10:05:00Z",
+                    "note": "第5页已核对一致",
+                    "evidence_reference": "第5页",
+                },
+                "grp:pending": {
+                    "decision": None,
+                },
+            },
+        }
+    ]
+    _mock_database(monkeypatch, review)
+    payload = {"analysis_revision": "rev-current", "structured_ingest": {"document_version_id": 7}}
+    block = asyncio.run(reports._load_export_obligation_review("job-1", payload, {"is_admin": True}))
+    assert block["available"] is True
+    assert len(block["items"]) == 1
+    item = block["items"][0]
+    assert item["decision"] is None
+    assert set(item["scope_decisions"]) == {"grp:page3", "grp:page5"}
+    assert item["scope_decisions"]["grp:page3"]["decision"] == "verified_issue"
+    assert item["scope_decisions"]["grp:page3"]["note"] == "第3页科目明细加总不平"

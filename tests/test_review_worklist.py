@@ -425,3 +425,43 @@ async def test_q1_processing_to_q2_done_caches_under_effective_post_merge_signat
     q1_done = True
     second = await load_review_worklist(conn, jobs=[], visible_org_ids=None, job_accessible=lambda _: True, viewer="r")
     assert second.items[0].review_status == "invalidated" and q2_calls == 1
+
+
+def test_review_worklist_filters_and_collects_by_natural_reporting_year():
+    from src.schemas.review_worklist import ReviewWorklistData, ReviewWorklistItem
+    from src.services.review_worklist_query import build_worklist_page_view
+
+    items = [
+        ReviewWorklistItem(
+            item_id="slot:b26",
+            slot_id="b26",
+            job_id="jb26",
+            fiscal_year=2026,
+            reporting_year=2026,
+            report_kind="budget",
+            review_status="pending",
+        ),
+        ReviewWorklistItem(
+            item_id="slot:f25",
+            slot_id="f25",
+            job_id="jf25",
+            fiscal_year=2025,
+            reporting_year=2026,
+            report_kind="final",
+            review_status="pending",
+        ),
+        ReviewWorklistItem(
+            item_id="slot:f24",
+            slot_id="f24",
+            job_id="jf24",
+            fiscal_year=2024,
+            report_kind="final",
+            review_status="pending",
+        ),
+    ]
+    data = ReviewWorklistData(items=items, viewer="reviewer")
+    view = build_worklist_page_view(data, ReviewWorklistFilters(status="todo", year="2026"))
+    assert view["years"] == [2026, 2025]
+    assert [item["job_id"] for item in view["items"]] == ["jb26", "jf25"]
+    view_2025 = build_worklist_page_view(data, ReviewWorklistFilters(status="todo", year="2025"))
+    assert [item["job_id"] for item in view_2025["items"]] == ["jf24"]

@@ -829,3 +829,141 @@ def test_item_only_fund_table_still_reports_a_real_difference():
     assert len(issues) == 1
     assert issues[0].location["code"] == "2120806"
     assert issues[0].location["difference"] == "24.50"
+
+
+def _unlocated_subject_doc(
+    *,
+    scope_kind: str,
+    table_title: str,
+    section_heading: str,
+    table_rows: List[List[str]],
+    narrative_item_line: str,
+) -> Any:
+    """构造前置含“功能分类”表头的一般公共预算页与后置基金/国资页的测试文档。"""
+    general_public_rows = [
+        ["项目", "合计", "基本支出", "项目支出"],
+        ["功能分类", "科目名称", "", ""],
+        ["212", "城乡社区支出", "100.00", "10.00", "90.00"],
+    ]
+    if scope_kind == "gov_fund":
+        narrative = (
+            f"{section_heading}\n"
+            "政府性基金预算财政拨款收入 50,000.00 万元，支出 50,000.00 万元，支出具体情况如下：\n"
+            + narrative_item_line
+            + "\n九、国有资本经营预算财政拨款收入支出决算情况说明\n"
+            "某某中心 2025 年度无国有资本经营预算财政拨款收入和支出。\n"
+        )
+    else:
+        narrative = (
+            "八、政府性基金预算财政拨款收入支出决算情况说明\n"
+            "某某中心 2025 年度无政府性基金预算财政拨款收入和支出。\n"
+            f"{section_heading}\n"
+            "国有资本经营预算财政拨款收入 100.00 万元，支出 100.00 万元，支出具体情况如下：\n"
+            + narrative_item_line
+        )
+    return _document({
+        "doc_id": f"CONTRACT-FUND-LOC-{scope_kind}",
+        "page_texts": [
+            "上海市某某中心\n2025 年度单位决算\n",
+            "一般公共预算财政拨款支出决算表\n单位：万元\n功能分类\n",
+            f"{table_title}\n单位：万元\n",
+            "第三部分 2025年度单位决算情况说明\n" + narrative,
+        ],
+        "page_tables": [
+            [],
+            [general_public_rows],
+            [table_rows],
+            [],
+        ],
+    })
+
+
+@pytest.mark.parametrize(
+    ("scope_kind", "expected_table_code", "expected_scope", "table_title", "section_heading", "table_rows", "narrative_item_line"),
+    [
+        (
+            "gov_fund",
+            "FIN_08_gov_fund",
+            "政府性基金",
+            FIN_08_TITLE,
+            "八、政府性基金预算财政拨款收入支出决算情况说明",
+            [
+                ["项目", "", "年初结转和\n结余", "本年收入", "本年支出", "", "", "年末结转和\n结余"],
+                ["功能分类\n科目编码", "科目名称", "", "", "", "", "", ""],
+                ["合计", "", "0.00", "85,825.68", "合计", "基本支出", "项目支出", "0.00"],
+                ["212", "城乡社区支出", "0.00", "85,825.68", "85,825.68", "0.00", "85,825.68", "0.00"],
+                ["21208", "国有土地使用权出让收入安排的支出", "0.00", "35,825.68", "35,825.68", "0.00", "35,825.68", "0.00"],
+                ["2120803", "城市建设支出", "0.00", "35,825.68", "35,825.68", "0.00", "35,825.68", "0.00"],
+                ["21219", "国有土地使用权出让收入对应专项债务收入", "0.00", "50,000.00", "50,000.00", "0.00", "50,000.00", "0.00"],
+                ["2121999", "其他国有土地使用权出让收入对应专项债务收入", "0.00", "50,000.00", "50,000.00", "0.00", "50,000.00", "0.00"],
+            ],
+            "2、城乡社区支出（类）国有土地使用权出让收入对应专项债务收入安排的支出（款）"
+            "其他国有土地使用权出让收入对应专项债务收入安排的支出（项）50,000.00 万元。"
+            "年初预算为 0 万元，支出决算为 50,000.00 万元。",
+        ),
+        (
+            "state_capital",
+            "FIN_09_state_capital",
+            "国有资本经营",
+            FIN_09_TITLE,
+            "九、国有资本经营预算财政拨款收入支出决算情况说明",
+            [
+                ["项目", "", "年初结转和\n结余", "本年收入", "本年支出", "", "", "年末结转和\n结余"],
+                ["功能分类\n科目编码", "科目名称", "", "", "", "", "", ""],
+                ["合计", "", "0.00", "100.00", "合计", "基本支出", "项目支出", "0.00"],
+                ["223", "国有资本经营预算支出", "0.00", "100.00", "100.00", "0.00", "100.00", "0.00"],
+                ["22301", "解决历史遗留问题及改革成本", "0.00", "100.00", "100.00", "0.00", "100.00", "0.00"],
+                ["2230199", "其他解决历史遗留问题及改革成本", "0.00", "100.00", "100.00", "0.00", "100.00", "0.00"],
+            ],
+            "1、国有资本经营预算支出（类）解决历史遗留问题及改革成本安排的支出（款）"
+            "其他解决历史遗留问题及改革成本安排的支出（项）100.00 万元。"
+            "年初预算为 100.00 万元，支出决算为 100.00 万元。",
+        ),
+    ],
+)
+def test_unlocated_fund_subject_points_to_fund_table_and_narrative_not_general_public_page(
+    scope_kind: str,
+    expected_table_code: str,
+    expected_scope: str,
+    table_title: str,
+    section_heading: str,
+    table_rows: List[List[str]],
+    narrative_item_line: str,
+):
+    """说明项未在基金/国资表内定位到同名同级项时，缺数位置必须指向该表页(第3页)与说明页(第4页)，不得错落前面一般公共预算表(第2页)。"""
+    from src.engine.diagnostic_fields import diagnostics_for_texts
+
+    doc = _unlocated_subject_doc(
+        scope_kind=scope_kind,
+        table_title=table_title,
+        section_heading=section_heading,
+        table_rows=table_rows,
+        narrative_item_line=narrative_item_line,
+    )
+    with pytest.raises(RuleDeferred) as excinfo:
+        _run(doc)
+
+    detail = _rule_detail(excinfo.value)
+    assert "未在表内定位到同名同级的功能分类项" in detail
+    assert "表内近似科目：" in detail
+    assert "第3页" in detail
+    assert "第4页" in detail
+    assert "第2页" not in detail
+    if scope_kind == "gov_fund":
+        assert "21219 国有土地使用权出让收入对应专项债务收入" in detail
+        assert "2121999 其他国有土地使用权出让收入对应专项债务收入" in detail
+        assert "21208" not in detail
+        assert "2120803" not in detail
+    else:
+        assert "22301 解决历史遗留问题及改革成本" in detail
+        assert "2230199 其他解决历史遗留问题及改革成本" in detail
+
+    texts = [str(excinfo.value.detail or excinfo.value), *(excinfo.value.unresolved_reasons or [])]
+    diagnostics = diagnostics_for_texts(doc, texts, rule_id=RULE_ID)
+    assert diagnostics, "应当通过 record_gap 产出结构化诊断"
+    operands = [op for diag in diagnostics for op in diag.get("missing_operands", [])]
+    assert len(operands) == 1
+    assert operands[0]["source"] == "table"
+    assert operands[0]["table_code"] == expected_table_code
+    assert operands[0]["page"] == 3
+    assert operands[0]["fund_scope"] == expected_scope

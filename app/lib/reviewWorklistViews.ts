@@ -1,5 +1,6 @@
 import {
   filterReviewList,
+  reviewItemReportingYear,
   type ReviewListData,
   type ReviewListFilters,
   type ReviewListItem,
@@ -54,6 +55,7 @@ export function reviewWorklistPageSearchParams(
   if (filters.year) params.set("year", filters.year);
   if (filters.organization) params.set("org", filters.organization);
   if (filters.kind !== "all") params.set("kind", filters.kind);
+  if (filters.sort) params.set("sort", filters.sort);
   return params;
 }
 
@@ -69,7 +71,7 @@ export function buildLocalReviewWorklistPageView(
   const page = Math.min(Math.max(1, Math.floor(filters.page) || 1), pageCount);
   const visible = filtered.slice((page - 1) * safePageSize, page * safePageSize);
   const years = Array.from(
-    new Set(items.map(item => item.fiscal_year).filter((year): year is number => year !== null)),
+    new Set(items.map(item => reviewItemReportingYear(item)).filter((year): year is number => year !== null)),
   ).sort((a, b) => b - a);
   const organizations = Array.from(
     new Map(

@@ -223,9 +223,15 @@ class FindingsMerger:
             item = ai_findings[index]
             candidate_issue_ids.append(item.id)
             metrics = item.metrics if isinstance(item.metrics, Mapping) else {}
+            contract_state = str(metrics.get("ai_candidate_contract_state") or "").strip()
+            # 纯文字/语义 AI 发现未声明事实或检查关系身份（no_identity_claimed）属于正常候选，
+            # 仅跳过自动合并，不得被误标为契约被拒（rejected_candidate）。
             rejected_candidate = (
-                metrics.get("ai_merge_eligible") is False
-                or metrics.get("ai_candidate_contract_state") == "rejected"
+                contract_state == "rejected"
+                or (
+                    metrics.get("ai_merge_eligible") is False
+                    and contract_state != "no_identity_claimed"
+                )
             )
             if rejected_candidate:
                 manual_review_issue_ids.append(item.id)

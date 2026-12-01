@@ -63,6 +63,15 @@ logger = logging.getLogger(__name__)
 STRUCTURED_REVIEW_ID_MARKER = ":structured-review:"
 
 
+def finding_rule_id(item: Mapping[str, Any]) -> str:
+    """返回实际的规则编号，缺失或占位值不能作为批量复核依据。"""
+    for key in ("rule_id", "rule", "code"):
+        value = str(item.get(key) or "").strip()
+        if value:
+            return value if value.upper() != "UNKNOWN" else ""
+    return ""
+
+
 @dataclass(frozen=True)
 class ReviewProblem:
     """一条需要人工表态的复核问题。
@@ -76,8 +85,13 @@ class ReviewProblem:
     title: str
     severity: str
     is_formal: bool
+    review_kind: str = ""
     #: 已并组成员（旧成员报告 id）。只用于兼容查询；门禁仍只按 issue_id 计一次。
     member_issue_ids: tuple = ()
+    #: 是否为不阻断门禁但允许人工确认入账的大模型候选发现。
+    is_ai_candidate: bool = False
+    #: 原始发现来源（ai / rule / ...），供统计与快照区分。
+    finding_source: str = ""
 
     @property
     def is_blocking_candidate(self) -> bool:
@@ -351,12 +365,14 @@ def collect_review_problems(
                 if isinstance(value, list):
                     members.extend(str(entry) for entry in value if entry)
         members = tuple(dict.fromkeys(entry for entry in members if entry and entry != issue_id))
+        raw_source = _text(item.get("source")).lower()
         problems.append(
             ReviewProblem(
                 issue_id=issue_id,
                 source=PROBLEM_SOURCE_FINDING,
                 title=_text(item.get("title")) or _text(item.get("message")),
                 severity=_text(item.get("severity")),
+                review_kind=_text(item.get("review_kind")).lower(),
                 # 与 ReviewReport v3 同一口径：只有来源身份和证据绑定
                 # 均已核实的 finding 才是正式问题；旧 severity/缺元数据
                 # 的 finding 只能作为参考候选，不能继续阻塞完成复核。
@@ -366,6 +382,8 @@ def collect_review_problems(
                     and _is_confirmed_business_finding(item)
                 ),
                 member_issue_ids=members,
+                is_ai_candidate=bool(item.get("_merge_candidate_review")) and raw_source == "ai",
+                finding_source=raw_source,
             )
         )
     return problems

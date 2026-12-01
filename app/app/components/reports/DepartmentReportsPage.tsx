@@ -4,16 +4,21 @@ import Link from "next/link";
 import type { Route } from "next";
 import { useRouter } from "next/navigation";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Building2, ChevronLeft, ChevronRight, FolderOpen, LayoutGrid, List, RefreshCw, Search, Star } from "lucide-react";
+import { AlertTriangle, Building2, ChevronLeft, ChevronRight, Download, FolderOpen, LayoutGrid, List, RefreshCw, Search, Star } from "lucide-react";
 import { Badge, Metric } from "@/components/ui";
 import { BUTTON_BASE_CLASSES, BUTTON_SIZE_CLASSES, BUTTON_VARIANT_CLASSES } from "@/components/ui/buttonStyles";
 import { resolvePollingDecisionFromActivity } from "@/lib/jobPolling";
 import { dispatchOrgTreeRefresh } from "@/lib/orgTreeEvents";
 import {
+  REVIEWED_BUNDLE_COPY,
+} from "@/lib/reportExport";
+import { BatchExportModal, type BatchExportModalContext } from "./BatchExportModal";
+import {
   buildMaterialDeleteTargets,
   directoryMaterialStatus,
   formatMaterialDeleteSuccess,
   materialReportDisplayTitle,
+  materialReportingYear,
   openReviewCount,
   reviewLabel,
   type LatestMaterialStatus,
@@ -22,6 +27,7 @@ import {
   type MaterialReportPage,
   type OrganizationReviewStatus,
 } from "./materialReportAdapters";
+import { expectedFiscalYearForKind, formatReportingYearComposition } from "@/lib/reportingYear";
 import { MaterialReportCard, MaterialReportCardEmpty } from "./MaterialReportCard";
 import { MaterialReportTable } from "./MaterialReportTable";
 import { flattenOrganizationTree, type OrganizationFilterOption } from "../workspace/OrganizationFilterSelect";
@@ -30,7 +36,7 @@ import {
   groupReportsByFiscalYear,
   type DepartmentReportQuery, type ReportKindFilter,
 } from "./departmentReportAdapters";
-import { aggregateDirectoryCounts, buildReportDirectoryIndex, CARD_PAGE_SIZE, DIRECTORY_PAGE_SIZE, reportCardView, sortDirectoryItems, type DirectorySort, DIRECTORY_PAGE_SIZES, SHANGHAI_DISTRICTS, isReportRegion, REPORT_PAGE_SIZE, reportDetailHref, reportDirectoryHref, reportDirectoryItems, reportDirectoryPath, reportDepartmentId, reportOrganizationLevelLabel, reportManagementDirectory, reportManagementScope, reportViewForOrganization, resolveReportView, type ReportManagementScope, type ReportViewState } from "./departmentDirectory";
+import { aggregateDirectoryCounts, buildReportDirectoryIndex, CARD_PAGE_SIZE, DIRECTORY_PAGE_SIZE, reportCardView, reportDirectoryRegion, reportShowSubordinateDirectory, sortDirectoryItems, type DirectorySort, DIRECTORY_PAGE_SIZES, SHANGHAI_DISTRICTS, isReportRegion, REPORT_PAGE_SIZE, reportDetailHref, reportDirectoryHref, reportDirectoryItems, reportDirectoryPath, reportDepartmentId, reportOrganizationLevelLabel, reportManagementDirectory, reportManagementScope, reportViewForOrganization, resolveReportView, type ReportManagementScope, type ReportViewState } from "./departmentDirectory";
 
 const KINDS: Array<[ReportKindFilter, string]> = [["all", "全部材料"], ["budget", "预算"], ["final", "决算"], ["unknown", "类型待确认"]];
 const REPORT_TABS = [["department", "部门"], ["units", "下属单位"]] as const;
@@ -60,7 +66,7 @@ function latestMaterials(status: OrganizationReviewStatus | undefined, unitScope
  */
 function buildReportQuery(view: ReportViewState, organizationDetail: boolean, cardView: boolean, filters: { year: string; kind: ReportKindFilter; keyword: string; reviewStatus: string; page: number }): DepartmentReportQuery {
   return {
-    organizationId: view.organizationId, includeDescendants: view.includeDescendants, year: filters.year, kind: filters.kind, keyword: filters.keyword, reviewStatus: filters.reviewStatus, page: filters.page, pageSize: cardView ? CARD_PAGE_SIZE : REPORT_PAGE_SIZE,
+    organizationId: view.organizationId, includeDescendants: view.includeDescendants, year: filters.year, kind: cardView ? "all" : filters.kind, keyword: filters.keyword, reviewStatus: filters.reviewStatus, page: filters.page, pageSize: cardView ? CARD_PAGE_SIZE : REPORT_PAGE_SIZE,
     reportCategory: organizationDetail ? view.reportTab : "all",
     managementScope: view.organizationId === "unassigned" ? "all" : view.managementScope,
     managementRegionId: view.organizationId === "unassigned" ? "" : view.regionId,
@@ -105,11 +111,13 @@ export function DepartmentReportsPage({ routeOrganizationId }: { routeOrganizati
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const [exportNotice, setExportNotice] = useState<{ tone: "warning" | "danger" | "success"; message: string } | null>(null);
+  const [batchModalContext, setBatchModalContext] = useState<BatchExportModalContext | null>(null);
   const pageRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     // 切换材料口径时从标题开始，避免沿用长目录的滚动位置。
     pageRef.current?.scrollIntoView({ block: "start" });
-  }, [organizationId, reportTab]);
+  }, [organizationId, reportTab, includeDescendants]);
   useEffect(() => {
     // 旧版驾驶舱链接与书签（/reports?organization=）改到部门独立地址。
     const legacyOrganization = detailMode ? null : new URLSearchParams(window.location.search).get("organization");
@@ -129,6 +137,8 @@ export function DepartmentReportsPage({ routeOrganizationId }: { routeOrganizati
   const reportCounts = isDetailView && reportTab === "units" ? reportView?.organization_unit_report_counts : reportView?.organization_report_counts;
   const directory = useMemo(() => buildReportDirectoryIndex(organizations, reportCounts ?? {}), [organizations, reportCounts]);
   const cardView = reportCardView(directory, { organizationId, includeDescendants, reportTab, managementScope, regionId, directoryId: "" });
+  const showSubordinateDirectory = reportShowSubordinateDirectory(directory, { organizationId, includeDescendants, reportTab, managementScope, regionId, directoryId });
+  const isSingleUnitView = isDetailView && reportTab === "units" && cardView;
   const reportQuery = useMemo<DepartmentReportQuery>(() => buildReportQuery(
     { organizationId, includeDescendants, reportTab, managementScope, regionId, directoryId: "" }, isDetailView, cardView,
     { year, kind, keyword, reviewStatus, page: reportPage + 1 },
@@ -167,6 +177,7 @@ export function DepartmentReportsPage({ routeOrganizationId }: { routeOrganizati
     setManagementScope(view.managementScope); setRegionId(view.regionId); setDirectoryId(view.directoryId);
     setYear(""); setKind("all"); setKeyword(""); setReviewStatus("all"); setReportPage(0);
     setOrgKeyword(""); setFavoritesOnly(false); setDirectoryPage(0); setCardYear("");
+    setExportNotice(null);
   }, []);
   const load = useCallback(async () => {
     try {
@@ -400,14 +411,21 @@ export function DepartmentReportsPage({ routeOrganizationId }: { routeOrganizati
   const currentReportPage = Math.max(0, (activeReportView?.page ?? 1) - 1);
   const groups = useMemo(() => groupReportsByFiscalYear(activeReportView?.items ?? []), [activeReportView]);
   const scopeName = managementScope === "city" ? "市级部门" : directory.byId.get(regionId)?.name ?? "区级部门";
-  const selectedName = organizationId === "unassigned" ? "待确认归属（当前账号授权范围）" : isDetailView && currentOrganization ? currentOrganization.name : `${scopeName} · 全部材料`;
+  const selectedName = organizationId === "unassigned"
+    ? "待确认归属（当前账号授权范围）"
+    : isDetailView && currentOrganization
+      ? !includeDescendants ? `${currentOrganization.name}（本级）` : currentOrganization.name
+      : `${scopeName} · 全部材料`;
   const directoryHref = reportDirectoryHref(directory, managementScope, regionId);
   /** 单位地址本身就是单位口径，不再附带口径参数。 */
   const detailHref = (id: string, view: { units?: boolean; onlySelf?: boolean; year?: string } = {}) => reportDetailHref(id, directory.byId.get(id)?.level === "unit" ? { year: view.year } : view);
-  // 年度卡片：地址指定的年度不在本主体年度中时显示最新年度。
+  // 年度卡片：地址指定的自然年度不在本主体年度中时显示最新年度。
   const selectedCardYear = cardView && years.length ? years.includes(cardYear) ? cardYear : years[0] : "";
   const cardItems = useMemo(() => {
-    const inYear = (activeReportView?.items ?? []).filter((item) => String(item.fiscal_year ?? "unknown") === selectedCardYear);
+    const inYear = (activeReportView?.items ?? []).filter((item) => {
+      const ry = materialReportingYear(item);
+      return (ry === null ? "unknown" : String(ry)) === selectedCardYear;
+    });
     return { budget: inYear.filter((item) => item.report_kind === "budget"), final: inYear.filter((item) => item.report_kind === "final"), other: inYear.filter((item) => item.report_kind !== "budget" && item.report_kind !== "final") };
   }, [activeReportView, selectedCardYear]);
   const viewHref = (cardYearValue: string) => detailHref(organizationId, { onlySelf: isDetailView && !includeDescendants, units: isDetailView && reportTab === "units", year: cardView ? cardYearValue || undefined : undefined });
@@ -457,13 +475,78 @@ export function DepartmentReportsPage({ routeOrganizationId }: { routeOrganizati
       try { window.localStorage.setItem(favoriteStorageKey.current, JSON.stringify(next)); } catch { /* 保留本次访问中的收藏。 */ }
     }
   };
+  const openBatchExportModal = useCallback((ctx: BatchExportModalContext) => {
+    setExportNotice(null);
+    setBatchModalContext(ctx);
+  }, []);
+  const modalDepartmentOptions = useMemo(() => {
+    if (!batchModalContext) return [];
+    const scoped =
+      batchModalContext.managementScope === "all"
+        ? directory
+        : reportManagementDirectory(
+            directory,
+            batchModalContext.managementScope,
+            batchModalContext.managementRegion,
+          );
+    const depts = Array.from(scoped.byId.values())
+      .filter((item) => item.level === "department")
+      .map((item) => ({ id: item.id, name: item.name }))
+      .sort((a, b) => a.name.localeCompare(b.name, "zh-CN"));
+    if (
+      batchModalContext.defaultDepartmentId &&
+      !depts.some((item) => item.id === batchModalContext.defaultDepartmentId)
+    ) {
+      const target = directory.byId.get(batchModalContext.defaultDepartmentId);
+      if (target) depts.unshift({ id: target.id, name: target.name });
+    }
+    return depts;
+  }, [batchModalContext, directory]);
   const filterClass = "rounded-md border border-border bg-white px-3 py-2 text-sm text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400 disabled:opacity-50";
   const toggleClass = (active: boolean) => `${filterClass} ${active ? "border-primary-400 bg-primary-50 text-primary-700" : ""}`;
   const directoryTitle = orgKeyword.trim() ? "搜索结果" : favoritesOnly ? "收藏目录" : directoryOrganization && !isReportRegion(directoryOrganization) ? "下属单位（含部门本级）" : "部门与单位目录";
   const scopeRootId = !detailMode && regionId ? regionId : "";
   const unassignedTotal = reportView?.unassigned_total ?? 0;
   const reviewTotals = activeReportView?.review_status_counts;
+  const visibleCardKinds = (kind === "budget" ? ["budget"] : kind === "final" ? ["final"] : ["budget", "final"]) as Array<"budget" | "final">;
   const refreshButton = <button type="button" onClick={polling.refreshNow} disabled={polling.isManualRefreshing} className={`${filterClass} inline-flex items-center gap-1.5`} data-testid="gbc-reports-refresh"><RefreshCw className={`h-4 w-4 ${polling.isManualRefreshing ? "animate-spin" : ""}`} aria-hidden="true" />{polling.isManualRefreshing ? "刷新中…" : "刷新"}</button>;
+  const directoryFilterControls = (
+    <>
+      <select
+        aria-label="按自然年度筛选批量导出或目录"
+        value={year}
+        onChange={(event) => {
+          setYear(event.target.value);
+          setReportPage(0);
+        }}
+        className={filterClass}
+        data-testid="gbc-reports-directory-year"
+      >
+        <option value="">全部年度</option>
+        {years.map((value) => (
+          <option key={value} value={value}>
+            {value === "unknown" ? "年度待确认" : `${value} 年度`}
+          </option>
+        ))}
+      </select>
+      <select
+        aria-label="按预算或决算筛选批量导出或目录"
+        value={kind}
+        onChange={(event) => {
+          setKind(event.target.value as ReportKindFilter);
+          setReportPage(0);
+        }}
+        className={filterClass}
+        data-testid="gbc-reports-directory-kind"
+      >
+        {KINDS.map(([value, label]) => (
+          <option key={value} value={value}>
+            {label === "全部材料" ? "全部类型" : label}
+          </option>
+        ))}
+      </select>
+    </>
+  );
 
   const directoryContent = <div className="mt-4" data-testid="gbc-reports-unit-directory">
         {!detailMode && managementScope === "district" ? <div className="mb-3 flex flex-wrap items-center gap-1 text-sm" data-testid="gbc-reports-management-summary">
@@ -495,10 +578,39 @@ export function DepartmentReportsPage({ routeOrganizationId }: { routeOrganizati
         </div>
         <div className="mb-3 mt-4 flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-sm font-semibold text-slate-700" aria-live="polite">{directoryTitle} <span className="font-normal text-slate-500">· {directoryItems.length} 项</span></h2>
-          {scopeRootId ? <Link href={detailHref(scopeRootId) as Route} className="inline-flex items-center gap-1 rounded text-sm text-primary-700 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400" data-testid="gbc-reports-org-all">查看本范围全部材料{reportsCurrent && typeof visibleTotal === "number" ? `（${visibleTotal}）` : ""}<ChevronRight className="h-4 w-4" aria-hidden="true" /></Link> : null}
+          <div className="flex flex-wrap items-center gap-2">
+            {!detailMode ? (
+              <>
+                {directoryFilterControls}
+                <button
+                  type="button"
+                  onClick={() =>
+                    openBatchExportModal({
+                      scopeTitle: scopeName,
+                      managementScope,
+                      managementRegion: regionId,
+                      defaultAllDepartments: true,
+                      defaultDepartmentId: "",
+                      defaultIncludeDescendants: true,
+                      defaultYear: year,
+                      defaultKind: kind,
+                      fallbackFilename: `${scopeName}-已复核报告.zip`,
+                    })
+                  }
+                  title={REVIEWED_BUNDLE_COPY.bundleContentsHint}
+                  data-testid="gbc-reports-region-export-zip"
+                  className={`${BUTTON_BASE_CLASSES} ${BUTTON_SIZE_CLASSES.sm} ${BUTTON_VARIANT_CLASSES.primary} gap-1.5`}
+                >
+                  <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                  批量导出本范围(.zip)
+                </button>
+              </>
+            ) : null}
+            {scopeRootId ? <Link href={detailHref(scopeRootId) as Route} className="inline-flex items-center gap-1 rounded text-sm text-primary-700 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400" data-testid="gbc-reports-org-all">查看本范围全部材料{reportsCurrent && typeof visibleTotal === "number" ? `（${visibleTotal}）` : ""}<ChevronRight className="h-4 w-4" aria-hidden="true" /></Link> : null}
+          </div>
         </div>
         <div className={directoryView === "grid" ? "grid grid-cols-1 items-start gap-2 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4" : "rounded-card border border-border bg-white px-3"} data-testid="gbc-reports-directory-grid" data-view={directoryView}>
-          {directoryView === "list" && directoryItems.length > 0 ? <div className={`${LIST_COLUMNS} hidden border-b border-border py-2 text-xs text-slate-500 md:grid`} aria-hidden="true"><span className="pl-6">部门 / 单位</span><span>最新预算</span><span>最新决算</span><span className="text-right">待复核</span><span className="text-right">材料</span><span /></div> : null}
+          {directoryView === "list" && directoryItems.length > 0 ? <div className="hidden items-center gap-2 border-b border-border py-2 text-xs text-slate-500 md:flex" aria-hidden="true"><div className={`${LIST_COLUMNS} grid min-w-0 flex-1`}><span className="pl-6">部门 / 单位</span><span>最新预算</span><span>最新决算</span><span className="text-right">待复核</span><span className="text-right">材料</span><span /></div><span className="w-[4.75rem] shrink-0 text-right">导出</span></div> : null}
           {directoryItems.slice(currentDirectoryPage * directoryPageSize, (currentDirectoryPage + 1) * directoryPageSize).map((item) => {
             const ownCard = item.id === directoryId && !isReportRegion(item) && !orgKeyword.trim() && !favoritesOnly;
             const stats = scopedDirectory.stats.get(item.id)!;
@@ -517,30 +629,75 @@ export function DepartmentReportsPage({ routeOrganizationId }: { routeOrganizati
             const icon = <span className="mt-0.5 shrink-0 text-primary-700">{isReportRegion(item) ? <FolderOpen className="h-4 w-4" aria-hidden="true" /> : <Building2 className="h-4 w-4" aria-hidden="true" />}</span>;
             const stateClass = selectedCard ? "border-primary-400 bg-primary-50" : "border-border bg-white hover:border-primary-300 hover:bg-primary-50";
             const focusClass = "text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400";
+            const orgIsRegion = isReportRegion(item);
+            const orgIsUnit = item.level === "unit";
+            const orgModalContext: BatchExportModalContext = {
+              scopeTitle: item.name,
+              managementScope: detailMode ? reportManagementScope(directory, item.id) : managementScope,
+              managementRegion: detailMode ? regionId : (regionId || reportDirectoryRegion(directory, item.id)),
+              defaultAllDepartments: orgIsRegion,
+              defaultDepartmentId: orgIsRegion || orgIsUnit ? "" : item.id,
+              defaultIncludeDescendants: !ownCard && !orgIsUnit,
+              defaultYear: cardView ? "" : year,
+              defaultKind: cardView ? "all" : kind,
+              lockedUnit: orgIsUnit || ownCard ? { id: item.id, name: item.name } : null,
+              ownLevelOnly: ownCard,
+              fallbackFilename: `${item.name}-已复核报告.zip`,
+            };
+            const orgExportLink = (
+              <a
+                role="button"
+                href="#export"
+                aria-label={`导出 ${item.name} 已复核报告`}
+                title={REVIEWED_BUNDLE_COPY.bundleContentsHint}
+                data-testid={`gbc-reports-org-export-${item.id}`}
+                onClick={(event) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  openBatchExportModal(orgModalContext);
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === " " || event.key === "Enter") {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    openBatchExportModal(orgModalContext);
+                  }
+                }}
+                className="inline-flex shrink-0 items-center gap-1 self-center whitespace-nowrap rounded-md border border-primary-200 bg-primary-50 px-2.5 py-1 text-xs font-medium text-primary-700 transition-colors hover:bg-primary-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400"
+              >
+                {REVIEWED_BUNDLE_COPY.bundleShortLabel}
+              </a>
+            );
             if (directoryView === "list") {
-              return <button key={item.id} type="button" onClick={() => openDirectoryItem(item, ownCard)} aria-pressed={selectedCard} data-testid={`gbc-reports-org-${item.id}`}
-                className={`${LIST_COLUMNS} grid w-full min-w-0 items-center gap-y-1.5 border-b py-2.5 last:border-b-0 ${focusClass} ${stateClass}`}>
-                <span className="col-span-2 flex min-w-0 items-start gap-2 md:col-span-1">{icon}<span className="min-w-0">{name}<span className="mt-0.5 block text-xs text-slate-500">{level}</span>{path}</span></span>
-                {showLatest ? <><span className="min-w-0 pl-6 md:pl-0">{budgetBadge}</span><span className="min-w-0">{finalBadge}</span></> : <><span className="hidden md:block" /><span className="hidden md:block" /></>}
-                <span className={`pl-6 text-xs md:pl-0 md:text-right md:text-sm ${open ? "font-medium text-warning-700" : "text-slate-500"}`}><span className="md:hidden">待复核 </span>{open ?? "—"}</span>
-                <span className="text-xs text-slate-500 md:text-right md:text-sm">{materials ?? "—"} 份材料</span>
-                <ChevronRight className="hidden h-4 w-4 text-slate-400 md:block" aria-hidden="true" />
-              </button>;
+              return <div key={item.id} className="flex min-w-0 items-center gap-2 border-b py-1 last:border-b-0">
+                <button type="button" onClick={() => openDirectoryItem(item, ownCard)} aria-pressed={selectedCard} data-testid={`gbc-reports-org-${item.id}`}
+                  className={`${LIST_COLUMNS} grid min-w-0 flex-1 items-center gap-y-1.5 rounded px-1 py-1.5 ${focusClass} ${stateClass}`}>
+                  <span className="col-span-2 flex min-w-0 items-start gap-2 md:col-span-1">{icon}<span className="min-w-0">{name}<span className="mt-0.5 block text-xs text-slate-500">{level}</span>{path}</span></span>
+                  {showLatest ? <><span className="min-w-0 pl-6 md:pl-0">{budgetBadge}</span><span className="min-w-0">{finalBadge}</span></> : <><span className="hidden md:block" /><span className="hidden md:block" /></>}
+                  <span className={`pl-6 text-xs md:pl-0 md:text-right md:text-sm ${open ? "font-medium text-warning-700" : "text-slate-500"}`}><span className="md:hidden">待复核 </span>{open ?? "—"}</span>
+                  <span className="text-xs text-slate-500 md:text-right md:text-sm">{materials ?? "—"} 份材料</span>
+                  <ChevronRight className="hidden h-4 w-4 text-slate-400 md:block" aria-hidden="true" />
+                </button>
+                {orgExportLink}
+              </div>;
             }
-            return <button key={item.id} type="button" onClick={() => openDirectoryItem(item, ownCard)} aria-pressed={selectedCard} data-testid={`gbc-reports-org-${item.id}`}
-              className={`flex min-w-0 items-start gap-2 rounded-card border px-3 py-2.5 ${focusClass} ${stateClass}`}>
-              {icon}
-              <span className="min-w-0 flex-1">
-                {name}
-                <span className="mt-1 flex flex-wrap justify-between gap-x-2 text-xs text-slate-500">{level}<span>{materials ?? "—"} 份材料</span></span>
-                {showLatest && (latest.budget || latest.final || open) ? <span className="mt-2 flex flex-wrap items-center gap-1.5">
-                  {latest.budget || latest.final ? <>{budgetBadge}{finalBadge}</> : null}
-                  {open ? <span className="text-xs font-medium text-warning-700" data-testid={`gbc-reports-org-${item.id}-open`}>{open} 份待复核</span> : null}
-                </span> : null}
-                {path}
-              </span>
-              <ChevronRight className="mt-1 h-4 w-4 shrink-0 text-slate-400" aria-hidden="true" />
-            </button>;
+            return <div key={item.id} className={`flex min-w-0 items-stretch gap-1.5 rounded-card border p-1 ${stateClass}`}>
+              <button type="button" onClick={() => openDirectoryItem(item, ownCard)} aria-pressed={selectedCard} data-testid={`gbc-reports-org-${item.id}`}
+                className={`flex min-w-0 flex-1 items-start gap-2 rounded px-2 py-1.5 ${focusClass}`}>
+                {icon}
+                <span className="min-w-0 flex-1">
+                  {name}
+                  <span className="mt-1 flex flex-wrap justify-between gap-x-2 text-xs text-slate-500">{level}<span>{materials ?? "—"} 份材料</span></span>
+                  {showLatest && (latest.budget || latest.final || open) ? <span className="mt-2 flex flex-wrap items-center gap-1.5">
+                    {latest.budget || latest.final ? <>{budgetBadge}{finalBadge}</> : null}
+                    {open ? <span className="text-xs font-medium text-warning-700" data-testid={`gbc-reports-org-${item.id}-open`}>{open} 份待复核</span> : null}
+                  </span> : null}
+                  {path}
+                </span>
+                <ChevronRight className="mt-1 h-4 w-4 shrink-0 text-slate-400" aria-hidden="true" />
+              </button>
+              {orgExportLink}
+            </div>;
           })}
         </div>
         {loaded && directoryItems.length === 0 ? <p role="status" className="rounded-card border border-dashed border-border bg-white p-6 text-center text-sm text-slate-500">{orgKeyword.trim() ? "没有找到匹配的部门或单位，可以缩短关键词或切换到全部地区。" : favoritesOnly ? "当前地区还没有收藏，进入部门或单位后点击标题旁的星标即可收藏。" : "当前目录没有下级组织。"}</p> : null}
@@ -555,7 +712,7 @@ export function DepartmentReportsPage({ routeOrganizationId }: { routeOrganizati
       {!detailMode ? <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-3">
         <div className="min-w-0">
           <h1 className="text-2xl font-bold text-slate-900">部门报告</h1>
-          <p className="mt-1 text-sm text-slate-500">按市级、区级管理范围查找部门与单位，进入部门后按财政年度查看预算和决算。</p>
+          <p className="mt-1 text-sm text-slate-500">按市级、区级管理范围查找部门与单位，进入部门后按自然年度查看当年预算和上年决算。</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Link href={"/history" as Route} className="rounded px-2 py-2 text-sm text-slate-500 hover:text-primary-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400">任务历史</Link>
@@ -568,6 +725,28 @@ export function DepartmentReportsPage({ routeOrganizationId }: { routeOrganizati
         <div role="status" className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-md border border-success-200 bg-success-50 p-3 text-sm text-success-700" data-testid="material-report-delete-notice">
           <span>{actionNotice}</span>
           <button type="button" onClick={() => setActionNotice(null)} className="text-xs underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400">关闭</button>
+        </div>
+      ) : null}
+      {exportNotice ? (
+        <div
+          role={exportNotice.tone === "danger" ? "alert" : "status"}
+          data-testid="material-report-export-notice"
+          className={`mt-4 flex flex-wrap items-center justify-between gap-2 rounded-md border p-3 text-sm ${
+            exportNotice.tone === "warning"
+              ? "border-warning-200 bg-warning-50 text-warning-800"
+              : exportNotice.tone === "danger"
+                ? "border-danger-200 bg-danger-50 text-danger-700"
+                : "border-success-200 bg-success-50 text-success-700"
+          }`}
+        >
+          <span>{exportNotice.message}</span>
+          <button
+            type="button"
+            onClick={() => setExportNotice(null)}
+            className="text-xs underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400"
+          >
+            关闭
+          </button>
         </div>
       ) : null}
       {!loaded && !error ? <p className="mt-4 text-sm text-slate-500">正在加载部门报告…</p> : null}
@@ -587,10 +766,81 @@ export function DepartmentReportsPage({ routeOrganizationId }: { routeOrganizati
           <Metric label="等待分析" value={reviewTotals ? reviewTotals.waiting_analysis ?? 0 : null} desc="分析完成后才能复核" data-testid="gbc-reports-summary-waiting" />
         </div> : null}
         {choosingDistrict ? <div className="mt-4" data-testid="gbc-reports-district-picker">
-          <h2 className="mb-1 text-sm font-semibold text-slate-800">选择管理区</h2>
-          <p className="mb-4 text-xs text-slate-500">选择区 → 选择部门 → 查看单位与材料。未配置组织目录的区暂不可进入。</p>
-          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-            {districtCards.map(({ name, organization }) => <button key={organization?.id ?? name} type="button" disabled={!organization} onClick={() => organization && chooseRegion(organization.id)} className="flex min-w-0 items-center justify-between gap-2 rounded-card border border-border bg-white px-4 py-4 text-left text-sm font-medium text-slate-800 hover:border-primary-300 hover:bg-primary-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400 disabled:bg-slate-50 disabled:text-slate-400 disabled:hover:border-border disabled:hover:bg-slate-50" data-testid={`gbc-reports-district-${organization?.id ?? name}`}><span className="break-words">{name}</span>{organization ? <ChevronRight className="h-4 w-4 shrink-0" aria-hidden="true" /> : <span className="text-xs font-normal">未配置</span>}</button>)}
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="mb-1 text-sm font-semibold text-slate-800">选择管理区</h2>
+              <p className="text-xs text-slate-500">选择区 → 选择部门 → 查看单位与材料。未配置组织目录的区暂不可进入。</p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {directoryFilterControls}
+            </div>
+          </div>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            {districtCards.map(({ name, organization }) => {
+              return (
+                <div
+                  key={organization?.id ?? name}
+                  className={`flex min-w-0 items-stretch gap-1.5 rounded-card border p-1.5 ${
+                    organization ? "border-border bg-white" : "border-border bg-slate-50"
+                  }`}
+                >
+                  <button
+                    type="button"
+                    disabled={!organization}
+                    onClick={() => organization && chooseRegion(organization.id)}
+                    className="flex min-w-0 flex-1 items-center justify-between gap-2 rounded px-2.5 py-2.5 text-left text-sm font-medium text-slate-800 hover:bg-primary-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400 disabled:bg-slate-50 disabled:text-slate-400 disabled:hover:bg-slate-50"
+                    data-testid={`gbc-reports-district-${organization?.id ?? name}`}
+                  >
+                    <span className="break-words">{name}</span>
+                    {organization ? <ChevronRight className="h-4 w-4 shrink-0" aria-hidden="true" /> : <span className="text-xs font-normal">未配置</span>}
+                  </button>
+                  {organization ? (
+                    <a
+                      role="button"
+                      href="#export"
+                      aria-label={`导出 ${organization.name} 已复核报告`}
+                      title={REVIEWED_BUNDLE_COPY.bundleContentsHint}
+                      data-testid={`gbc-reports-district-export-${organization.id}`}
+                      onClick={(event) => {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        openBatchExportModal({
+                          scopeTitle: organization.name,
+                          managementScope: "district",
+                          managementRegion: organization.id,
+                          defaultAllDepartments: true,
+                          defaultDepartmentId: "",
+                          defaultIncludeDescendants: true,
+                          defaultYear: year,
+                          defaultKind: kind,
+                          fallbackFilename: `${organization.name}-已复核报告.zip`,
+                        });
+                      }}
+                      onKeyDown={(event) => {
+                        if (event.key === " " || event.key === "Enter") {
+                          event.preventDefault();
+                          event.stopPropagation();
+                          openBatchExportModal({
+                            scopeTitle: organization.name,
+                            managementScope: "district",
+                            managementRegion: organization.id,
+                            defaultAllDepartments: true,
+                            defaultDepartmentId: "",
+                            defaultIncludeDescendants: true,
+                            defaultYear: year,
+                            defaultKind: kind,
+                            fallbackFilename: `${organization.name}-已复核报告.zip`,
+                          });
+                        }
+                      }}
+                      className="inline-flex shrink-0 items-center self-center whitespace-nowrap rounded-md border border-primary-200 bg-primary-50 px-2.5 py-1.5 text-xs font-medium text-primary-700 transition-colors hover:bg-primary-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400"
+                    >
+                      {REVIEWED_BUNDLE_COPY.bundleShortLabel}
+                    </a>
+                  ) : null}
+                </div>
+              );
+            })}
           </div>
           {loaded && districtCards.length === 0 ? <p className="mt-4 text-sm text-slate-500">当前账号没有可访问的区级组织目录。</p> : null}
         </div> : directoryContent}
@@ -600,9 +850,127 @@ export function DepartmentReportsPage({ routeOrganizationId }: { routeOrganizati
         <div className="mt-3"><Link href={"/reports" as Route} className="text-primary-700 underline" data-testid="gbc-reports-back-directory">返回部门目录</Link></div>
       </div> : null}
       {detailMode && routeStatus === "ready" ? <section className="min-w-0" aria-label="当前部门与单位的报告" data-testid="gbc-reports-selected">
-          <div className="mb-4 flex items-center justify-between gap-3">
-            <Link href={directoryHref as Route} className={`${filterClass} inline-flex items-center gap-1`} data-testid="gbc-reports-back-directory"><ChevronLeft className="h-4 w-4" aria-hidden="true" />返回部门目录</Link>
-            {refreshButton}
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2">
+              {isSingleUnitView && departmentId ? (
+                <button type="button" onClick={() => openView(departmentId, { units: true })} className={`${filterClass} inline-flex items-center gap-1`} data-testid="gbc-reports-back-units">
+                  <ChevronLeft className="h-4 w-4" aria-hidden="true" />
+                  返回下属单位
+                </button>
+              ) : null}
+              <Link href={directoryHref as Route} className={`${filterClass} inline-flex items-center gap-1`} data-testid="gbc-reports-back-directory"><ChevronLeft className="h-4 w-4" aria-hidden="true" />返回部门目录</Link>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {isDetailView && currentOrganization ? (
+                currentOrganization.level === "unit" || !includeDescendants ? (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      openBatchExportModal({
+                        scopeTitle: currentOrganization.name,
+                        managementScope,
+                        managementRegion: regionId,
+                        defaultAllDepartments: false,
+                        defaultDepartmentId: "",
+                        defaultIncludeDescendants: false,
+                        defaultYear: cardView ? selectedCardYear : year,
+                        defaultKind: kind,
+                        lockedUnit: { id: currentOrganization.id, name: currentOrganization.name },
+                        ownLevelOnly: !includeDescendants && currentOrganization.level !== "unit",
+                        keyword: cardView ? "" : keyword,
+                        fallbackFilename: `${currentOrganization.name}-已复核报告.zip`,
+                      })
+                    }
+                    title={REVIEWED_BUNDLE_COPY.bundleContentsHint}
+                    data-testid="gbc-reports-unit-export"
+                    className={`${BUTTON_BASE_CLASSES} ${BUTTON_SIZE_CLASSES.sm} ${BUTTON_VARIANT_CLASSES.primary} gap-1.5`}
+                  >
+                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                    {!includeDescendants && currentOrganization.level !== "unit"
+                      ? "导出本级(.zip)"
+                      : "批量导出本单位(.zip)"}
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        openBatchExportModal({
+                          scopeTitle: currentOrganization.name,
+                          managementScope,
+                          managementRegion: regionId,
+                          defaultAllDepartments: false,
+                          defaultDepartmentId: currentOrganization.id,
+                          defaultIncludeDescendants: false,
+                          defaultYear: cardView ? selectedCardYear : year,
+                          defaultKind: kind,
+                          keyword: cardView ? "" : keyword,
+                          fallbackFilename: `${currentOrganization.name}-本部门已复核报告.zip`,
+                        })
+                      }
+                      title={REVIEWED_BUNDLE_COPY.bundleContentsHint}
+                      data-testid="gbc-reports-dept-export-self"
+                      className={`${BUTTON_BASE_CLASSES} ${BUTTON_SIZE_CLASSES.sm} ${BUTTON_VARIANT_CLASSES.secondary} gap-1.5`}
+                    >
+                      <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                      批量导出本部门(.zip)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        openBatchExportModal({
+                          scopeTitle: currentOrganization.name,
+                          managementScope,
+                          managementRegion: regionId,
+                          defaultAllDepartments: false,
+                          defaultDepartmentId: currentOrganization.id,
+                          defaultIncludeDescendants: true,
+                          defaultYear: cardView ? selectedCardYear : year,
+                          defaultKind: kind,
+                          keyword: cardView ? "" : keyword,
+                          fallbackFilename: `${currentOrganization.name}-含下属单位已复核报告.zip`,
+                        })
+                      }
+                      title={REVIEWED_BUNDLE_COPY.bundleContentsHint}
+                      data-testid="gbc-reports-dept-export-all"
+                      className={`${BUTTON_BASE_CLASSES} ${BUTTON_SIZE_CLASSES.sm} ${BUTTON_VARIANT_CLASSES.primary} gap-1.5`}
+                    >
+                      <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                      导出含下属单位(.zip)
+                    </button>
+                  </>
+                )
+              ) : (
+                <button
+                  type="button"
+                  onClick={() =>
+                    openBatchExportModal({
+                      scopeTitle: selectedName,
+                      managementScope: organizationId === "unassigned" ? "all" : managementScope,
+                      managementRegion:
+                        organizationId === "unassigned"
+                          ? ""
+                          : (currentOrganization?.id ?? organizationId),
+                      defaultAllDepartments: true,
+                      defaultDepartmentId: "",
+                      defaultIncludeDescendants: organizationId !== "unassigned",
+                      defaultYear: year,
+                      defaultKind: kind,
+                      unassigned: organizationId === "unassigned",
+                      keyword,
+                      fallbackFilename: `${selectedName}-已复核报告.zip`,
+                    })
+                  }
+                  title={REVIEWED_BUNDLE_COPY.bundleContentsHint}
+                  data-testid="gbc-reports-region-detail-export"
+                  className={`${BUTTON_BASE_CLASSES} ${BUTTON_SIZE_CLASSES.sm} ${BUTTON_VARIANT_CLASSES.primary} gap-1.5`}
+                >
+                  <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                  批量导出本范围(.zip)
+                </button>
+              )}
+              {refreshButton}
+            </div>
           </div>
           {currentOrganization ? <nav aria-label="当前位置" className="mb-2 break-words text-xs text-slate-500" data-testid="gbc-reports-selected-path">
             {(directory.paths.get(currentOrganization.id) ?? []).map((item, index, path) => <Fragment key={item.id}>
@@ -618,26 +986,50 @@ export function DepartmentReportsPage({ routeOrganizationId }: { routeOrganizati
           {organizationId === "unassigned" ? <p className="mt-2 text-xs text-slate-500">这些材料尚未确认所属部门或材料口径，范围为当前账号已有授权。</p> : null}
           {!isDetailView && organizationId !== "unassigned" ? <p className="mt-2 text-xs text-slate-500">本范围内各部门及下属单位的全部材料。</p> : null}
           {isDetailView ? <>
-            <div className="mt-4 flex gap-2 border-b border-border" role="tablist" aria-label="材料口径">
-              {REPORT_TABS.map(([value, label]) => <button key={value} type="button" role="tab" aria-selected={reportTab === value} onClick={() => switchReportTab(value)} className={`border-b-2 px-5 py-3 text-sm font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400 ${reportTab === value ? "border-primary-600 text-primary-700" : "border-transparent text-slate-500"}`} data-testid={`gbc-reports-tab-${value}`}>{label}</button>)}
-            </div>
-            <p className="mt-3 text-xs text-slate-500">{reportTab === "department" ? "部门：查看部门汇总口径的预算和决算材料。" : "下属单位：查看部门本级及各下属单位的单位口径材料。"}</p>
-            {reportTab === "units" ? directoryContent : null}
-            {reportsCurrent && (activeReportView?.uncategorized_total ?? 0) > 0 ? <p className="mt-3 text-xs text-slate-500">另有 {activeReportView?.uncategorized_total} 条材料口径待确认，暂不计入两个标签{regionId ? <>，可在<Link href={detailHref(regionId) as Route} className="text-primary-700 underline">本范围全部材料</Link>中查看</> : null}。</p> : null}
+            {!isSingleUnitView ? (
+              <div className="mt-4 flex gap-2 border-b border-border" role="tablist" aria-label="材料口径">
+                {REPORT_TABS.map(([value, label]) => <button key={value} type="button" role="tab" aria-selected={reportTab === value} onClick={() => switchReportTab(value)} className={`border-b-2 px-5 py-3 text-sm font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400 ${reportTab === value ? "border-primary-600 text-primary-700" : "border-transparent text-slate-500"}`} data-testid={`gbc-reports-tab-${value}`}>{label}</button>)}
+              </div>
+            ) : null}
+            <p className={isSingleUnitView ? "mt-2 text-xs text-slate-500" : "mt-3 text-xs text-slate-500"}>
+              {reportTab === "department"
+                ? "部门：查看部门汇总口径的预算和决算材料。"
+                : isSingleUnitView
+                  ? !includeDescendants
+                    ? "当前查看部门本级的单位口径预算和决算材料。"
+                    : "当前查看本单位的预算和决算材料。"
+                  : "下属单位：查看部门本级及各下属单位的单位口径材料。"}
+            </p>
+            {showSubordinateDirectory ? directoryContent : null}
+            {reportsCurrent && (activeReportView?.uncategorized_total ?? 0) > 0 ? <p className="mt-3 text-xs text-slate-500">另有 {activeReportView?.uncategorized_total} 条材料口径待确认，{isSingleUnitView ? "暂不计入当前视图" : "暂不计入两个标签"}{regionId ? <>，可在<Link href={detailHref(regionId) as Route} className="text-primary-700 underline">本范围全部材料</Link>中查看</> : null}。</p> : null}
           </> : null}
           {cardView ? <>
-            {years.length ? <div className="mt-4 flex flex-wrap gap-2" role="tablist" aria-label="财政年度" data-testid="gbc-reports-year-tabs">
-              {years.map((value) => <button key={value} type="button" role="tab" aria-selected={value === selectedCardYear} onClick={() => selectCardYear(value)} className={`${toggleClass(value === selectedCardYear)} ${value === selectedCardYear ? "font-medium" : ""}`} data-testid={`gbc-reports-year-tab-${value}`}>{value === "unknown" ? "年度待确认" : `${value} 年度`}</button>)}
-            </div> : null}
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
+              {years.length ? <div className="flex flex-wrap gap-2" role="tablist" aria-label="自然年度" data-testid="gbc-reports-year-tabs">
+                {years.map((value) => <button key={value} type="button" role="tab" aria-selected={value === selectedCardYear} onClick={() => selectCardYear(value)} className={`${toggleClass(value === selectedCardYear)} ${value === selectedCardYear ? "font-medium" : ""}`} data-testid={`gbc-reports-year-tab-${value}`}>{value === "unknown" ? "年度待确认" : `${value} 年度`}</button>)}
+              </div> : <div />}
+              <select
+                aria-label="按预算或决算筛选"
+                value={kind === "unknown" ? "all" : kind}
+                onChange={(event) => setKind(event.target.value as ReportKindFilter)}
+                className={filterClass}
+                data-testid="gbc-reports-card-kind"
+              >
+                <option value="all">全部类型</option>
+                <option value="budget">预算</option>
+                <option value="final">决算</option>
+              </select>
+            </div>
+            {selectedCardYear && selectedCardYear !== "unknown" ? <p className="mt-2 text-xs text-slate-500" data-testid="gbc-reports-year-composition">{selectedCardYear} 年度包含 {formatReportingYearComposition(selectedCardYear)}。</p> : null}
             {loaded && !reportsCurrent ? <p className="mt-4 text-sm text-slate-500" role="status">正在加载当前范围的材料…</p> : null}
             {loaded && reportsCurrent && !years.length ? <p className="mt-5 rounded-md border border-dashed border-border bg-white p-8 text-center text-sm text-slate-500">这里还没有材料。未关联到部门的文件可在部门目录的“待确认材料”中查看。</p> : null}
             {reportsCurrent && selectedCardYear ? <section className="mt-4" role="tabpanel" aria-label={selectedCardYear === "unknown" ? "年度待确认" : `${selectedCardYear} 年度`} data-testid={`gbc-reports-year-${selectedCardYear}`}>
-              <div className="grid gap-3 md:grid-cols-2">
-                {(["budget", "final"] as const).map((value) => <div key={value} className="flex min-w-0 flex-col gap-3">
-                  {cardItems[value].length ? cardItems[value].map((item) => <MaterialReportCard key={item.item_id} item={item} returnTo={currentHref} subjectId={organizationId} isAdmin={isAdmin} onDelete={(target) => openDeleteConfirm([target])} />) : <MaterialReportCardEmpty kind={value} year={selectedCardYear} />}
+              <div className={`grid gap-3 ${visibleCardKinds.length === 2 ? "md:grid-cols-2" : "md:grid-cols-1"}`}>
+                {visibleCardKinds.map((value) => <div key={value} className="flex min-w-0 flex-col gap-3">
+                  {cardItems[value].length ? cardItems[value].map((item) => <MaterialReportCard key={item.item_id} item={item} returnTo={currentHref} subjectId={organizationId} isAdmin={isAdmin} onDelete={(target) => openDeleteConfirm([target])} />) : <MaterialReportCardEmpty kind={value} year={expectedFiscalYearForKind(selectedCardYear, value)} />}
                 </div>)}
               </div>
-              {cardItems.other.length ? <>
+              {kind !== "budget" && kind !== "final" && cardItems.other.length ? <>
                 <h2 className="mb-2 mt-5 text-sm font-semibold text-slate-700">类型待确认的材料 · {cardItems.other.length} 条</h2>
                 <MaterialReportTable
                   items={cardItems.other}
@@ -649,6 +1041,7 @@ export function DepartmentReportsPage({ routeOrganizationId }: { routeOrganizati
                   onDelete={(target) => openDeleteConfirm([target])}
                   onBatchDelete={openDeleteConfirm}
                   onClearSelection={() => setSelectedItemIds(new Set())}
+                  onExportError={(message) => setExportNotice({ tone: "danger", message })}
                 />
               </> : null}
             </section> : null}
@@ -656,9 +1049,9 @@ export function DepartmentReportsPage({ routeOrganizationId }: { routeOrganizati
             {loaded && reportsCurrent ? <p className="mt-4 text-xs text-slate-500">本范围已登记材料 {activeReportView?.material_total ?? "—"} 份 · 未归属记录 {activeReportView?.legacy_total ?? "—"} 条</p> : null}
           </> : <>
             <div className="mt-3 flex flex-wrap items-center gap-2">
-              <select aria-label="按财政年度查看报告" value={year} onChange={(event) => { setYear(event.target.value); setReportPage(0); }} className={filterClass} data-testid="gbc-reports-year">
-                <option value="">全部财政年度</option>
-                {years.map((value) => <option key={value} value={value}>{value === "unknown" ? "年度待确认" : `${value} 年`}</option>)}
+              <select aria-label="按自然年度查看报告" value={year} onChange={(event) => { setYear(event.target.value); setReportPage(0); }} className={filterClass} data-testid="gbc-reports-year">
+                <option value="">全部年度</option>
+                {years.map((value) => <option key={value} value={value}>{value === "unknown" ? "年度待确认" : `${value} 年度`}</option>)}
               </select>
               <select aria-label="按复核状态查看材料" value={reviewStatus} onChange={(event) => { setReviewStatus(event.target.value); setReportPage(0); }} className={filterClass}>
                 <option value="all">全部复核状态</option><option value="pending">待复核</option><option value="in_progress">复核中</option><option value="completed">已复核</option><option value="invalidated">需重新复核</option><option value="waiting_analysis">等待分析后复核</option><option value="history_only">未归属记录</option>
@@ -673,7 +1066,7 @@ export function DepartmentReportsPage({ routeOrganizationId }: { routeOrganizati
             {loaded && reportsCurrent ? <p className="mt-3 text-xs text-slate-500">本范围已登记材料 {activeReportView?.material_total ?? "—"} 份 · 未归属记录 {activeReportView?.legacy_total ?? "—"} 条</p> : null}
             {groups.map(([fiscalYear, reports]) => (
               <section key={fiscalYear} className="mt-5" data-testid={`gbc-reports-year-${fiscalYear}`}>
-                <h2 className="mb-2 text-sm font-semibold text-slate-700">{fiscalYear === "unknown" ? "财政年度待确认" : `${fiscalYear} 年度`} · {reports.length} 条材料记录{reportPageCount > 1 ? "（本页）" : ""}</h2>
+                <h2 className="mb-2 text-sm font-semibold text-slate-700">{fiscalYear === "unknown" ? "年度待确认" : `${fiscalYear} 年度（${formatReportingYearComposition(fiscalYear)}）`} · {reports.length} 条材料记录{reportPageCount > 1 ? "（本页）" : ""}</h2>
                 <MaterialReportTable
                   items={reports}
                   returnTo={currentHref}
@@ -684,6 +1077,7 @@ export function DepartmentReportsPage({ routeOrganizationId }: { routeOrganizati
                   onDelete={(target) => openDeleteConfirm([target])}
                   onBatchDelete={openDeleteConfirm}
                   onClearSelection={() => setSelectedItemIds(new Set())}
+                  onExportError={(message) => setExportNotice({ tone: "danger", message })}
                 />
               </section>
             ))}
@@ -751,6 +1145,14 @@ export function DepartmentReportsPage({ routeOrganizationId }: { routeOrganizati
           </div>
         </div>
       ) : null}
+      <BatchExportModal
+        open={Boolean(batchModalContext)}
+        initialContext={batchModalContext}
+        departmentOptions={modalDepartmentOptions}
+        fallbackYears={years}
+        onClose={() => setBatchModalContext(null)}
+        onSuccess={(message) => setExportNotice({ tone: "success", message })}
+      />
     </div>
   );
 }

@@ -1,4 +1,5 @@
 import type { BadgeTone } from "../ui/badgeStyles";
+import { toReportingYear } from "../../../lib/reportingYear";
 
 export interface MaterialReview {
   status: string;
@@ -9,7 +10,8 @@ export interface MaterialReview {
 export interface MaterialRun {
   job_id: string;
   status: string;
-  analysis_revision?: number | null;
+  analysis_revision?: number | string | null;
+  current_fact_revision_id?: string | null;
   created_at?: string | null;
   completed_at?: string | null;
 }
@@ -39,6 +41,7 @@ export interface MaterialReport {
   material_scope?: string;
   fiscal_year: number | null;
   report_year: number | null;
+  reporting_year?: number | null;
   report_kind: string;
   current_version: MaterialVersion | null;
   version_count: number | null;
@@ -166,6 +169,15 @@ export function buildMaterialDeleteTargets(items: MaterialReport[]): {
   }
 
   return { slotIds, jobIds };
+}
+
+export function materialReportingYear(
+  item: Pick<MaterialReport, "reporting_year" | "fiscal_year" | "report_year" | "report_kind">,
+): number | null {
+  if (typeof item.reporting_year === "number" && Number.isInteger(item.reporting_year)) {
+    return item.reporting_year;
+  }
+  return toReportingYear(item.fiscal_year ?? item.report_year, item.report_kind);
 }
 
 export function materialReportDisplayTitle(item: MaterialReport): string {

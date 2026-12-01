@@ -187,6 +187,7 @@ class MaterialSlotFilters:
 
     __slots__ = (
         "fiscal_year",
+        "reporting_year",
         "report_kind",
         "status",
         "jurisdiction_id",
@@ -198,6 +199,7 @@ class MaterialSlotFilters:
         self,
         *,
         fiscal_year: Optional[int] = None,
+        reporting_year: Optional[int] = None,
         report_kind: str = "all",
         status: Optional[str] = None,
         jurisdiction_id: Optional[str] = None,
@@ -205,6 +207,7 @@ class MaterialSlotFilters:
         visible_org_ids: Optional[Sequence[str]] = None,
     ) -> None:
         self.fiscal_year = fiscal_year
+        self.reporting_year = reporting_year
         self.report_kind = report_kind
         self.status = status
         self.jurisdiction_id = jurisdiction_id
@@ -223,6 +226,16 @@ class MaterialSlotFilters:
 
         if self.fiscal_year is not None:
             add("fiscal_year = ${n}", int(self.fiscal_year))
+        if self.reporting_year is not None:
+            ry = int(self.reporting_year)
+            params.append(ry)
+            budget_idx = len(params)
+            params.append(ry - 1)
+            final_idx = len(params)
+            clauses.append(
+                f"((report_kind = 'budget' AND fiscal_year = ${budget_idx})"
+                f" OR (report_kind = 'final' AND fiscal_year = ${final_idx}))"
+            )
         # ``all`` 只是查询参数，不是数据库状态：预算与决算都查时**不**加文种条件，
         # 文种未识别的槽位因此同样计入（它们不会被塞进预算或决算任何一边）。
         if self.report_kind in ("budget", "final"):
@@ -490,6 +503,7 @@ class MaterialLedgerQueryService:
         # 一旦打开父区县页，同区其它部门的材料就会全部泄露。
         scoped = MaterialSlotFilters(
             fiscal_year=filters.fiscal_year,
+            reporting_year=filters.reporting_year,
             report_kind=filters.report_kind,
             status=filters.status,
             jurisdiction_id=district_id,
@@ -601,13 +615,14 @@ class MaterialLedgerQueryService:
         self,
         *,
         department_id: str,
-        fiscal_year: int,
+        fiscal_year: Optional[int] = None,
+        reporting_year: Optional[int] = None,
         department_name: Optional[str] = None,
         jurisdiction_id: Optional[str] = None,
         jurisdiction_name: Optional[str] = None,
         visible_org_ids: Optional[Sequence[str]] = None,
     ) -> DepartmentMatrixData:
-        """某主管部门在指定财政年度的主体矩阵。一条 SQL，不做聚合。
+        """某主管部门在指定年度的主体矩阵。一条 SQL，不做聚合。
 
         槽位行数被"部门 + 年度"限死（通常几十条），因此直接取明细再在 Python 里
         按主体归并，比"SQL 里做多层嵌套聚合"更容易读，也更容易验证。
@@ -617,9 +632,12 @@ class MaterialLedgerQueryService:
         "身份已确认的槽位优先于按文档临时安置的占位槽位"就可以被直接测到，
         而 SQL ORDER BY 与 Python 选择规则分居两处必然漂移。
         """
+        if fiscal_year is None and reporting_year is None:
+            raise ValueError("fiscal_year or reporting_year is required")
         scoped = MaterialSlotFilters(
             department_id=department_id,
-            fiscal_year=fiscal_year,
+            fiscal_year=fiscal_year if reporting_year is None else None,
+            reporting_year=reporting_year,
             visible_org_ids=visible_org_ids,
         )
         where, params = scoped.where()
@@ -656,6 +674,7 @@ class MaterialLedgerQueryService:
             rows,
             department_id=department_id,
             fiscal_year=fiscal_year,
+            reporting_year=reporting_year,
             department_name=department_name,
             jurisdiction_id=jurisdiction_id,
             jurisdiction_name=jurisdiction_name,
@@ -666,7 +685,8 @@ class MaterialLedgerQueryService:
         rows: Iterable[Dict[str, Any]],
         *,
         department_id: str,
-        fiscal_year: int,
+        fiscal_year: Optional[int] = None,
+        reporting_year: Optional[int] = None,
         department_name: Optional[str] = None,
         jurisdiction_id: Optional[str] = None,
         jurisdiction_name: Optional[str] = None,
@@ -773,6 +793,9 @@ class MaterialLedgerQueryService:
         for rows_in_group in groups.values():
             rows_in_group.sort(key=lambda item: _sort_key(item.subject_org_name, item.subject_org_id))
 
+        if fiscal_year is None and reporting_year is None:
+            raise ValueError("fiscal_year or reporting_year is required")
+        effective_year = int(reporting_year if reporting_year is not None else fiscal_year)
         return DepartmentMatrixData(
             department=DepartmentRef(
                 department_id=str(department_id),
@@ -780,7 +803,8 @@ class MaterialLedgerQueryService:
                 jurisdiction_id=jurisdiction_id or seen_jurisdiction_id,
                 jurisdiction_name=jurisdiction_name or seen_jurisdiction_name,
             ),
-            fiscal_year=int(fiscal_year),
+            fiscal_year=effective_year,
+            reporting_year=int(reporting_year) if reporting_year is not None else None,
             groups=groups,
         )
 

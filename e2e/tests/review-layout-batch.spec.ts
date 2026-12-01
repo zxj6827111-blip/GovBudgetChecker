@@ -77,14 +77,12 @@ async function expectGateBlockers(page: Page, text: string | null) {
   await page.getByTestId("gbc-review-info-panel-close").click();
 }
 
-/** 问题列表按需展开：断言列表行之前先展开（已展开时不重复点击）。 */
+/** 问题列表在 Plan A 右栏手风琴中默认展开。 */
 async function openIssueList(page: Page) {
-  const toggle = page.getByTestId("gbc-review-toggle-list");
-  if ((await toggle.getAttribute("aria-expanded")) !== "true") await toggle.click();
-  await expect(page.getByTestId("gbc-review-list-panel")).toBeVisible();
+  await expect(page.getByTestId("gbc-review-issues-list")).toBeVisible();
 }
 
-test("原文与完整解释并排：解释区占满问题栏，列表按需展开，放大解释保留原文，证据与工作流保持联动", async ({page}) => {
+test("原文与完整解释并排：Plan A 手风琴原地展开，预设宽度/拖动持久化，证据与工作流保持联动", async ({page}) => {
   await page.setViewportSize({width: 1440, height: 900});
   await session(page);
   await reviewMocks(page);
@@ -96,17 +94,14 @@ test("原文与完整解释并排：解释区占满问题栏，列表按需展�
   const main = await page.getByTestId("gbc-review-split-pane").boundingBox();
   const problems = await page.getByTestId("gbc-review-problems-pane").boundingBox();
   const detail = await page.getByTestId("gbc-review-issue-detail-pane").boundingBox();
-  expect(problems!.width / main!.width).toBeGreaterThan(0.45);
-  // 列表默认收起，解释区独占问题栏的大部分高度。
-  await expect(page.getByTestId("gbc-review-list-panel")).toHaveCount(0);
+  expect(problems!.width / main!.width).toBeGreaterThan(0.38);
   expect(detail!.height / main!.height).toBeGreaterThan(0.6);
-  // 打开即选中首条：详情与原文都对应它，不用先点一下。
+  // 打开即选中首条并在手风琴原地展开详情，原文同步跳转。
   await expect(page.getByTestId("gbc-review-issue-detail")).toHaveAttribute("data-detail-problem-id", "layout-issue");
   await expect(page.getByTestId("gbc-review-pdf-page-input")).toHaveValue("2");
   await openIssueList(page);
-  await expect(page.getByTestId("gbc-review-issues-count")).toContainText("正式问题（1）");
+  await expect(page.getByTestId("gbc-review-issues-count")).toContainText("共 1 条");
   await expect(page.getByTestId("gbc-review-issue-card-layout-issue")).toHaveAttribute("aria-current", "true");
-  await page.getByTestId("gbc-review-close-list").click();
 
   await page.getByTestId("gbc-workspace-sidebar-toggle").click();
   await expect(page.getByTestId("gbc-workspace-sidebar")).toHaveAttribute("data-collapsed", "false");
@@ -114,37 +109,36 @@ test("原文与完整解释并排：解释区占满问题栏，列表按需展�
   await page.getByTestId("gbc-review-toggle-thumbnails").click();
   await expect(page.getByTestId("gbc-review-thumbnail-rail")).toBeVisible();
   await page.getByTestId("gbc-review-toggle-thumbnails").click();
-  await openIssueList(page);
   await page.getByTestId("gbc-review-toggle-source-details").click();
-  await expect(page.getByTestId("gbc-review-source-summary")).toBeVisible();
+  await expect(page.getByTestId("gbc-review-source-filter")).toBeVisible();
   await page.getByTestId("gbc-review-toggle-source-details").click();
-  await page.getByTestId("gbc-review-close-list").click();
   const handle = page.getByTestId("gbc-review-resize-handle");
+  const initialShare = Number(await handle.getAttribute("aria-valuenow"));
   await handle.focus();
   await page.keyboard.press("ArrowLeft");
-  await expect(handle).toHaveAttribute("aria-valuenow", "48");
+  await expect.poll(async () => Number(await handle.getAttribute("aria-valuenow"))).toBeLessThan(initialShare);
   const bounds = await handle.boundingBox();
   await page.mouse.move(bounds!.x + bounds!.width / 2, bounds!.y + 30);
   await page.mouse.down();
   await page.mouse.move(bounds!.x - 70, bounds!.y + 30);
   await page.mouse.up();
-  expect(Number(await handle.getAttribute("aria-valuenow"))).toBeLessThan(48);
+  expect(Number(await handle.getAttribute("aria-valuenow"))).toBeLessThan(initialShare);
   await handle.focus();
   await page.keyboard.press("Home");
-  await expect(handle).toHaveAttribute("aria-valuenow", "50");
+  await expect(handle).toHaveAttribute("aria-valuenow", String(initialShare));
   // 拖动后的宽度按浏览器记住，刷新后仍然生效。
   await page.keyboard.press("ArrowRight");
+  const rightShare = Number(await handle.getAttribute("aria-valuenow"));
   await page.reload();
-  await expect(page.getByTestId("gbc-review-resize-handle")).toHaveAttribute("aria-valuenow", "52");
+  await expect(page.getByTestId("gbc-review-resize-handle")).toHaveAttribute("aria-valuenow", String(rightShare));
   await handle.focus();
   await page.keyboard.press("Home");
-  // 放大解释：原文栏收窄但仍在，页签收起；还原后回到原宽度。
+  // 详情优先模式：原文栏保留且收窄；切回均衡恢复原宽度。
   await page.getByTestId("gbc-review-focus-toggle").click();
   await expect(page.getByTestId("gbc-review-document-pane")).toBeVisible();
-  await expect(handle).toHaveAttribute("aria-valuenow", "36");
-  await expect(page.getByTestId("gbc-review-tabs")).toHaveCount(0);
-  await page.getByTestId("gbc-review-focus-toggle").click();
-  await expect(handle).toHaveAttribute("aria-valuenow", "50");
+  await expect.poll(async () => Number(await handle.getAttribute("aria-valuenow"))).toBeLessThan(initialShare);
+  await page.getByTestId("gbc-review-preset-balanced").click();
+  await expect(handle).toHaveAttribute("aria-valuenow", String(initialShare));
   await expect(page.getByTestId("gbc-review-pdf-page-input")).toHaveValue("2");
   await expect(page.getByTestId("gbc-review-evidence-highlight")).toBeVisible();
   await page.getByTestId("gbc-review-pdf-zoom-in").click();
@@ -155,12 +149,10 @@ test("原文与完整解释并排：解释区占满问题栏，列表按需展�
   await page.screenshot({path: "output/ui-layout-batch/review-workbench.png"});
   await page.getByTestId("gbc-review-issue-confirm-layout-issue").click();
   await expectStatusCounts(page, "已确认 1");
+  await expect(page.getByTestId("gbc-review-all-clear")).toBeVisible();
+  await page.getByTestId("gbc-review-scope-pending-toggle").click();
   await expect(page.getByTestId("gbc-review-issues-empty")).toBeVisible();
-  await openIssueList(page);
-  await page.getByTestId("gbc-review-source-rule").click();
-  await expect(page.getByTestId("gbc-review-issue-card-layout-issue")).toHaveCount(0);
-  await openIssueList(page);
-  await page.getByTestId("gbc-review-scope-all").click();
+  await page.getByTestId("gbc-review-scope-pending-toggle").click();
   await expect(page.getByTestId("gbc-review-issue-card-layout-issue")).toBeVisible();
   await page.reload();
   await expectStatusCounts(page, "已确认 1");

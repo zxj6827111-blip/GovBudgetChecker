@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { buildDepartmentReportPageLocally, departmentReportPageQuery, filterDepartmentReports, groupReportsByFiscalYear } from "../app/components/reports/departmentReportAdapters";
 import { jobPageSearchParams } from "../lib/jobListViews";
-import { aggregateDirectoryCounts, buildReportDirectoryIndex, reportCardView, organizationReportCountsFromJobs, sortDirectoryItems, reportDetailHref, reportDirectoryHref, reportDirectoryItems, reportDirectoryPath, reportDirectoryRegion, reportDepartmentId, reportManagementDirectory, reportManagementScope, reportViewForOrganization, resolveReportView, DIRECTORY_PAGE_SIZE, DIRECTORY_PAGE_SIZES } from "../app/components/reports/departmentDirectory";
+import { aggregateDirectoryCounts, buildReportDirectoryIndex, reportCardView, reportShowSubordinateDirectory, organizationReportCountsFromJobs, sortDirectoryItems, reportDetailHref, reportDirectoryHref, reportDirectoryItems, reportDirectoryPath, reportDirectoryRegion, reportDepartmentId, reportManagementDirectory, reportManagementScope, reportViewForOrganization, resolveReportView, DIRECTORY_PAGE_SIZE, DIRECTORY_PAGE_SIZES } from "../app/components/reports/departmentDirectory";
 import type { OrganizationFilterOption } from "../app/components/workspace/OrganizationFilterSelect";
 import type { JobSummaryRecord } from "../lib/uiAdapters";
 
@@ -20,11 +20,12 @@ const jobs: JobSummaryRecord[] = [
 const base = { organizationId: "dept", year: "", kind: "all" as const, keyword: "" };
 const filtered = filterDepartmentReports(jobs, organizations, base);
 assert.deepEqual(filtered.map((job) => job.job_id), ["budget26", "final25", "final24"]);
-assert.deepEqual(groupReportsByFiscalYear(filtered).map(([year]) => year), ["2026", "2025", "2024"]);
-assert.deepEqual(filterDepartmentReports(jobs, organizations, { ...base, year: "2024", kind: "final" }).map((job) => job.job_id), ["final24"]);
+assert.deepEqual(groupReportsByFiscalYear(filtered).map(([year]) => year), ["2026", "2025"]);
+assert.deepEqual(filterDepartmentReports(jobs, organizations, { ...base, year: "2026", kind: "final" }).map((job) => job.job_id), ["final25"]);
+assert.deepEqual(filterDepartmentReports(jobs, organizations, { ...base, year: "2025", kind: "final" }).map((job) => job.job_id), ["final24"]);
 assert.deepEqual(filterDepartmentReports(jobs, organizations, { ...base, kind: "budget" }).map((job) => job.job_id), ["budget26"]);
 assert.deepEqual(filterDepartmentReports(jobs, organizations, { ...base, organizationId: "unassigned" }).map((job) => job.job_id), ["unassigned"]);
-assert.deepEqual(groupReportsByFiscalYear(jobs).map(([year]) => year), ["2026", "2025", "2024", "unknown"]);
+assert.deepEqual(groupReportsByFiscalYear(jobs).map(([year]) => year), ["2026", "2025", "unknown"]);
 assert.deepEqual(filterDepartmentReports(jobs, organizations, { ...base, includeDescendants: false }).map((job) => job.job_id), ["budget26", "final25"]);
 
 const directoryOrganizations: OrganizationFilterOption[] = [
@@ -74,7 +75,7 @@ assert.equal(jobPageSearchParams(departmentReportPageQuery({ ...pageQuery, inclu
 const localPage = buildDepartmentReportPageLocally(jobs, organizations, { ...pageQuery, page: 5 });
 assert.deepEqual(localPage.items.map((job) => job.job_id), ["final24"], "超出范围的页码收敛到最后一页");
 assert.deepEqual([localPage.total, localPage.page, localPage.page_count], [3, 2, 2]);
-assert.deepEqual(localPage.years, [2026, 2025, 2024]);
+assert.deepEqual(localPage.years, [2026, 2025]);
 assert.equal(localPage.has_unknown_year, false, "年份选项只看组织范围内的报告");
 assert.equal(buildDepartmentReportPageLocally(jobs, organizations, { ...pageQuery, organizationId: "" }).has_unknown_year, true);
 assert.deepEqual(localPage.organization_report_counts, { dept: 2, unit: 1, other: 1 });
@@ -156,3 +157,13 @@ assert.equal(reportCardView(cityOnly, viewOf("unassigned")), false);
 assert.equal(reportDetailHref("dept-a", { year: "2025" }), "/reports/dept-a?year=2025");
 assert.equal(reportDetailHref("dept-a", { onlySelf: true, year: "unknown" }), "/reports/dept-a?self=1&year=unknown");
 console.log("department report card view regression tests passed");
+
+// 仅在“下属单位”总览（或仍有下级单位的节点）展示下属单位目录；单一单位或部门本级直接展示报告卡片。
+assert.equal(reportShowSubordinateDirectory(cityOnly, viewOf("dept-a")), false);
+assert.equal(reportShowSubordinateDirectory(cityOnly, viewOf("dept-a", "tab=units")), true);
+assert.equal(reportShowSubordinateDirectory(cityOnly, viewOf("dept-a", "self=1")), false);
+assert.equal(reportShowSubordinateDirectory(cityOnly, viewOf("unit-b")), false);
+assert.equal(reportShowSubordinateDirectory(cityOnly, viewOf("unit-a")), true);
+assert.equal(reportShowSubordinateDirectory(cityOnly, viewOf("city")), false);
+assert.equal(reportShowSubordinateDirectory(cityOnly, viewOf("unassigned")), false);
+console.log("department subordinate directory visibility regression tests passed");

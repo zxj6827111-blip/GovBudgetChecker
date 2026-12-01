@@ -140,6 +140,7 @@ assert.equal(obligationDecisionTone(null), "lowconf");
 const label = blockerLabel("blocking_obligations", 2);
 assert.ok(label.includes("还有 2 项"), "计数必须说出来");
 assert.ok(label.includes("内部检查未完成"), "用页面上同一个说法");
+assert.ok(label.includes("需人工核对"), "要指明下一步是人工核对");
 assert.ok(!label.includes("未能自动核对"), "技术诊断不再生成业务补核卡片");
 assert.ok(!label.includes("检查补核"), "补核页签已取消，不能再指过去");
 assert.ok(!label.includes("将在"), "不再说能力『将来才有』");
@@ -308,6 +309,10 @@ assert.equal(
   "第4行第4列单元格 没有唯一当前事实",
 );
 assert.equal(readableObligationReason("PDF/表8 未识别到"), "PDF/表8 未识别到");
+assert.equal(
+  readableObligationReason("第14页UNKNOWN_P14_FOOTER：合计行的overseas/决算操作数缺失或不唯一；合计行的reception/决算操作数缺失或不唯一"),
+  "第14页第 14 页跨页续表：合计行的因公出国（境）费决算数值没取到（或取到不止一个）；合计行的公务接待费决算数值没取到（或取到不止一个）",
+);
 assert.equal(readableObligationReason(null), "");
 
 // IR09 跨层往返：后端 related 关联框必须成为可选证据引用（bbox 保留、
@@ -365,6 +370,68 @@ assert.equal(readableObligationReason(null), "");
   assert.deepEqual(cascadedChecksByProblemId({ ...block, available: false }), {});
   assert.deepEqual(cascadedChecksByProblemId({ available: true, reason: null, pending_total: 0, items: [] }), {},
     "旧后端没有 cascaded 字段时为空");
+}
+
+// ---- [P2-D] 按报告类型 / 前缀线索展开 T1..T9 表名，禁止预算卡点出现决算表名 ----
+{
+  const budgetBlocker = readableObligationReason("BUD_T3或BUD_T5表格缺失，无法核验T3↔T5勾稽");
+  assert.equal(
+    budgetBlocker,
+    "《支出预算总表》或《一般公共预算支出功能分类预算表》表格缺失，无法核验《支出预算总表》↔《一般公共预算支出功能分类预算表》勾稽",
+  );
+  assert.ok(!budgetBlocker.includes("决算"), "预算检查原因不得混入决算表名");
+
+  assert.equal(
+    readableObligationReason("无法核验T3↔T5勾稽", "budget"),
+    "无法核验《支出预算总表》↔《一般公共预算支出功能分类预算表》勾稽",
+  );
+  assert.equal(
+    readableObligationReason("无法核验T3↔T5勾稽", "final"),
+    "无法核验《支出决算表》↔《一般公共预算财政拨款支出决算表》勾稽",
+  );
+  assert.equal(
+    readableObligationReason("无法核验T3↔T5勾稽"),
+    "无法核验T3↔T5勾稽",
+    "未提供口径线索时不臆测决算或预算表名",
+  );
+  assert.equal(
+    readableObligationReason("核对T5说明一致性", "一般公共预算财政拨款支出决算表与说明一致"),
+    "核对《一般公共预算财政拨款支出决算表》说明一致性",
+    "同时含“一般公共预算”和“决算”的标题应判定为决算",
+  );
+
+  const budgetProblems = toObligationProblems(
+    {
+      available: true,
+      reason: null,
+      pending_total: 1,
+      items: [
+        {
+          obligation_id: "OBL-BUD-CROSS-T3-T5",
+          group_id: "g-bud",
+          group_title: "跨表勾稽",
+          title: "支出预算总表与一般公共预算支出功能分类预算表一致",
+          status: "insufficient_data",
+          reason: "blocked",
+          reason_label: "取数受阻",
+          detail: "BUD_T3或BUD_T5表格缺失，无法核验T3↔T5勾稽",
+          basis: null,
+          locations: [],
+          decision: null,
+          decision_revision: null,
+          decided_by: null,
+          decided_at: null,
+          note: null,
+          evidence_reference: null,
+        },
+      ],
+    },
+    "job-bud-cross",
+    "budget",
+  );
+  assert.equal(budgetProblems.length, 1);
+  assert.ok(budgetProblems[0].description.includes("《支出预算总表》↔《一般公共预算支出功能分类预算表》"));
+  assert.ok(!budgetProblems[0].description.includes("决算"));
 }
 
 console.log("reviewObligationAdapters.test.ts passed");

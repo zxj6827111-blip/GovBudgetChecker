@@ -26,6 +26,7 @@ import {
   presentRunStatus,
   type CoverageStatus,
 } from "../../../lib/materialDetailPresentation";
+import { toReportingYear } from "../../../lib/reportingYear";
 import type { MaterialSlotSummary } from "./materialLedgerAdapters";
 
 // ---- meta -------------------------------------------------------------------
@@ -52,6 +53,7 @@ export interface TimelineUnitRef {
 
 export interface TimelineYearRow {
   fiscal_year: number;
+  reporting_year?: number | null;
   budget_slots: MaterialSlotSummary[];
   final_slots: MaterialSlotSummary[];
   unclassified_slots: MaterialSlotSummary[];
@@ -283,7 +285,8 @@ export function buildDetailBreadcrumb(slot: MaterialSlotSummary): Array<{
     });
   }
   if (slot.department_org_id) {
-    const year = slot.fiscal_year ? `?year=${slot.fiscal_year}` : "";
+    const navYear = toReportingYear(slot.fiscal_year, slot.report_kind) ?? slot.fiscal_year;
+    const year = navYear ? `?year=${navYear}` : "";
     entries.push({
       label: slot.department_name ?? slot.department_org_id,
       href: `/materials/department/${encodeURIComponent(slot.department_org_id)}${year}`,
@@ -358,6 +361,7 @@ export function presentTimelineCell(slots: MaterialSlotSummary[] | null | undefi
 
 export interface TimelineRowView {
   fiscalYear: number;
+  reportingYear: number;
   budget: TimelineSlotCell;
   final: TimelineSlotCell;
   unclassified: TimelineSlotCell;
@@ -371,8 +375,10 @@ export function buildTimelineRows(data: UnitTimelineData | null): TimelineRowVie
     const budget = presentTimelineCell(row.budget_slots);
     const final = presentTimelineCell(row.final_slots);
     const unclassified = presentTimelineCell(row.unclassified_slots);
+    const reportingYear = row.reporting_year ?? row.fiscal_year;
     return {
-      fiscalYear: row.fiscal_year,
+      fiscalYear: reportingYear,
+      reportingYear,
       budget,
       final,
       unclassified,

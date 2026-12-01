@@ -120,7 +120,7 @@ def _report_source_availability(item: dict, *, history: bool = False) -> None:
 @router.get("/api/materials/reports")
 async def department_material_reports(
     request: Request, org: str = "", org_scope: str = Query("exact", pattern="^(exact|descendants)$"),
-    year: str = Query("", pattern="^(|unknown|20[0-9]{2})$"),
+    year: str = Query("", pattern="^(|unknown|20[0-9]{2}|2100)$"),
     kind: str = Query("all", pattern="^(all|budget|final|unknown)$"),
     review: str = Query("all", pattern="^(all|pending|in_progress|completed|invalidated|waiting_analysis|history_only)$"),
     q: str = Query("", max_length=200), page: int = Query(1, ge=1),
@@ -448,6 +448,7 @@ def _department_of(storage: Any, org_id: str) -> Tuple[Optional[str], Optional[s
 async def get_material_coverage(
     request: Request,
     fiscal_year: Optional[int] = Query(default=None, ge=2000, le=2099),
+    reporting_year: Optional[int] = Query(default=None, ge=2000, le=2100),
     report_kind: ReportKindFilter = Query(default="all"),
     status: Optional[MaterialStatus] = Query(default=None),
     jurisdiction_id: Optional[str] = Query(default=None, min_length=1),
@@ -474,7 +475,8 @@ async def get_material_coverage(
             _require_container_access(scope, jurisdiction_id, "jurisdiction access denied")
 
     filters = MaterialSlotFilters(
-        fiscal_year=fiscal_year,
+        fiscal_year=fiscal_year if reporting_year is None else None,
+        reporting_year=reporting_year,
         report_kind=report_kind,
         status=status,
         jurisdiction_id=jurisdiction_id,
@@ -495,6 +497,7 @@ async def get_district_departments(
     district_id: str,
     request: Request,
     fiscal_year: Optional[int] = Query(default=None, ge=2000, le=2099),
+    reporting_year: Optional[int] = Query(default=None, ge=2000, le=2100),
     report_kind: ReportKindFilter = Query(default="all"),
     status: Optional[MaterialStatus] = Query(default=None),
     q: Optional[str] = Query(default=None, max_length=100),
@@ -510,7 +513,8 @@ async def get_district_departments(
     district_name = _org_name(storage, district_id)
 
     filters = MaterialSlotFilters(
-        fiscal_year=fiscal_year,
+        fiscal_year=fiscal_year if reporting_year is None else None,
+        reporting_year=reporting_year,
         report_kind=report_kind,
         status=status,
         # 容器里的每一行仍按可见组织过滤：unit 授权的账号打开父部门页时，
@@ -550,14 +554,16 @@ async def get_district_departments(
 async def get_department_matrix(
     department_id: str,
     request: Request,
-    fiscal_year: int = Query(..., ge=2000, le=2099),
+    fiscal_year: Optional[int] = Query(default=None, ge=2000, le=2099),
+    reporting_year: Optional[int] = Query(default=None, ge=2000, le=2100),
 ) -> DepartmentMatrixResponse:
-    """某主管部门在指定财政年度的主体矩阵（部门汇总 / 本部单位 / 直属单位）。
+    """某主管部门在指定年度的主体矩阵（部门汇总 / 本部单位 / 直属单位）。
 
-    ``fiscal_year`` 必填：不传由 FastAPI 直接返回 422，**不**回退到"当前自然年"——
-    财政年度与发布日期是两件事，用今年的年份猜一份历史材料属于哪一年，
-    会让整页数字悄悄错位（2024 年度决算在 2025 年发布是常态）。
+    默认按自然年度 ``reporting_year``（例如 2026 年度 = 2026 预算 + 2025 决算）聚合，
+    兼容旧参数 ``fiscal_year``；两者皆空直接返回 422。
     """
+    if fiscal_year is None and reporting_year is None:
+        raise HTTPException(status_code=422, detail="fiscal_year or reporting_year is required")
     _, _, user = require_login(request)
     scope = _build_access_scope(user)
     _require_container_access(scope, department_id, "department access denied")
@@ -570,6 +576,7 @@ async def get_department_matrix(
         lambda service: service.department_matrix(
             department_id=department_id,
             fiscal_year=fiscal_year,
+            reporting_year=reporting_year,
             department_name=department_name,
             jurisdiction_id=jurisdiction_id,
             jurisdiction_name=jurisdiction_name,

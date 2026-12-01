@@ -16,7 +16,10 @@ from .base import BaseLLMProvider, LLMResponse, LLMError, LLMErrorType, sanitize
 
 class OpenAICompatProvider(BaseLLMProvider):
     """OpenAI 兼容提供商"""
-    
+
+    #: 官方 OpenAI 只接受这几个推理强度；"max" 等网关专用档位需要降级。
+    _OFFICIAL_REASONING_EFFORTS = frozenset({"minimal", "low", "medium", "high"})
+
     def __init__(self, 
                  api_key: str,
                  base_url: str = "https://api.openai.com/v1",
@@ -59,9 +62,45 @@ class OpenAICompatProvider(BaseLLMProvider):
     def _apply_reasoning_options(self, payload: Dict[str, Any]) -> None:
         """把推理强度/思考模式写入请求体；模型不支持时由服务商忽略或报错。"""
         if self.reasoning_effort:
-            payload["reasoning_effort"] = self.reasoning_effort
-        if self.thinking:
+            effort = self.reasoning_effort
+            # 官方 OpenAI 只接受 minimal/low/medium/high，传 "max" 会直接 400。
+            if self._is_official_openai() and effort not in self._OFFICIAL_REASONING_EFFORTS:
+                effort = "high"
+            payload["reasoning_effort"] = effort
+        # thinking 是第三方兼容网关（DeepSeek/智谱等）的字段，官方 OpenAI 收到会 400。
+        if self.thinking and not self._is_official_openai():
             payload["thinking"] = {"type": "enabled"}
+
+    def _is_official_openai(self) -> bool:
+        """是否直连官方 OpenAI 端点；官方端点与兼容网关的参数语义不同。"""
+        hostname = (urlsplit(self.base_url).hostname or "").lower()
+        return hostname == "api.openai.com" or hostname.endswith(".api.openai.com")
+
+    def _is_official_reasoning_model(self, model: Optional[str]) -> bool:
+        """官方 OpenAI 的推理模型：只认 max_completion_tokens，且不接受自定义 temperature。"""
+        name = (model or "").strip().lower()
+        return self._is_official_openai() and name.startswith(
+            ("gpt-5", "gpt-6", "o1", "o3", "o4")
+        )
+
+    def _build_payload(self, *, model: str, messages: List[Dict[str, Any]], temperature: float,
+                       max_tokens: Optional[int], stream: bool, **kwargs) -> Dict[str, Any]:
+        """按端点能力组装请求体；官方推理模型与兼容网关走不同字段。"""
+        payload: Dict[str, Any] = {"model": model, "messages": messages, "stream": stream}
+        if self._is_official_reasoning_model(model):
+            if max_tokens:
+                payload["max_completion_tokens"] = max_tokens
+        else:
+            payload["temperature"] = min(max(temperature, 0.0), 2.0)  # OpenAI 支持 0-2
+            if max_tokens and self._should_send_max_tokens():
+                payload["max_tokens"] = max_tokens
+
+        for key in ("top_p", "frequency_penalty", "presence_penalty", "stop", "logit_bias", "user"):
+            if key in kwargs:
+                payload[key] = kwargs[key]
+
+        self._apply_reasoning_options(payload)
+        return payload
 
     def _requires_opencode_session(self) -> bool:
         """OpenCode Zen/Go 网关缺少 x-opencode-session 时返回 400 MissingSessionID。"""
@@ -202,11 +241,10 @@ class OpenAICompatProvider(BaseLLMProvider):
         start_time: float,
         **kwargs,
     ) -> LLMResponse:
-        payload: Dict[str, Any] = {
-            "model": model,
-            "input": formatted_messages,
-            "temperature": min(max(temperature, 0.0), 2.0),
-        }
+        payload: Dict[str, Any] = {"model": model, "input": formatted_messages}
+        # 官方推理模型不接受自定义 temperature，省略即用服务商默认值。
+        if not self._is_official_reasoning_model(model):
+            payload["temperature"] = min(max(temperature, 0.0), 2.0)
         if max_tokens:
             payload["max_output_tokens"] = max_tokens
 
@@ -273,32 +311,15 @@ class OpenAICompatProvider(BaseLLMProvider):
         try:
             model = self.resolve_model(model)
             formatted_messages = self.format_messages(messages)
-            
-            payload = {
-                "model": model,
-                "messages": formatted_messages,
-                "temperature": min(max(temperature, 0.0), 2.0),  # OpenAI 支持 0-2
-                "stream": False
-            }
-            
-            if max_tokens and self._should_send_max_tokens():
-                payload["max_tokens"] = max_tokens
-            
-            # 添加其他参数
-            if "top_p" in kwargs:
-                payload["top_p"] = kwargs["top_p"]
-            if "frequency_penalty" in kwargs:
-                payload["frequency_penalty"] = kwargs["frequency_penalty"]
-            if "presence_penalty" in kwargs:
-                payload["presence_penalty"] = kwargs["presence_penalty"]
-            if "stop" in kwargs:
-                payload["stop"] = kwargs["stop"]
-            if "logit_bias" in kwargs:
-                payload["logit_bias"] = kwargs["logit_bias"]
-            if "user" in kwargs:
-                payload["user"] = kwargs["user"]
 
-            self._apply_reasoning_options(payload)
+            payload = self._build_payload(
+                model=model,
+                messages=formatted_messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                stream=False,
+                **kwargs,
+            )
             
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as session:
                 async with session.post(
@@ -404,22 +425,16 @@ class OpenAICompatProvider(BaseLLMProvider):
         """流式聊天接口"""
         model = self.resolve_model(model)
         formatted_messages = self.format_messages(messages)
-        
-        payload = {
-            "model": model,
-            "messages": formatted_messages,
-            "temperature": min(max(temperature, 0.0), 2.0),
-            "stream": True
-        }
-        
-        if max_tokens and self._should_send_max_tokens():
-            payload["max_tokens"] = max_tokens
-        
-        # 添加其他参数
-        for key in ["top_p", "frequency_penalty", "presence_penalty", "stop", "user"]:
-            if key in kwargs:
-                payload[key] = kwargs[key]
-        
+
+        payload = self._build_payload(
+            model=model,
+            messages=formatted_messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            stream=True,
+            **kwargs,
+        )
+
         try:
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as session:
                 async with session.post(

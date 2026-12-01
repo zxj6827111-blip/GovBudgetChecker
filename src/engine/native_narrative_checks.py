@@ -15,7 +15,7 @@ from .amount_math import rounding_envelope
 from .rule_policy import AMOUNT_TOLERANCE_WAN, amount_difference_exceeds_policy
 
 
-_NUMBER = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
+_NUMBER = r"(?<![\d.])(?<!\d,)(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?![\d.]|,\d)"
 _UNIT = r"(?:亿元|万元|元)"
 _FACTORS = {'元': Decimal('.0001'), '万元': Decimal('1'), '亿元': Decimal('10000')}
 # “收入支出总8101.41万元”虽漏“计”，业务主体、总额标志、金额及单位仍显式齐备。
