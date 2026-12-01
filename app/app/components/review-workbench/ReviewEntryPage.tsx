@@ -9,6 +9,6 @@ export function ReviewEntryPage() {
   const revision = params.get("analysis_revision")?.trim() ?? "";
   const summaryEnabled = params.get("review_read") !== "full";
   return job
-    ? <ReviewWorkbenchPage key={`${job}:${revision}:${summaryEnabled}`} preferSummary={summaryEnabled} />
+    ? <ReviewWorkbenchPage key={`${job}:${revision}:${params.get("review_session_id") ?? ""}:${summaryEnabled}`} preferSummary={summaryEnabled} />
     : <ReviewListPage />;
 }

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
@@ -107,8 +109,9 @@ def test_opposite_decision_from_old_link_loses_to_current_group_decision(group_p
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change,expected", [
     ("decision", "basis_changed"), ("version", "basis_changed"), ("completed", "review_completed"),
+    ("read", "published"), ("edit", "basis_changed"),
 ])
-async def test_publish_discards_result_if_review_basis_changes(group_payload, tmp_path, monkeypatch, change, expected):
+async def test_publish_checks_review_basis_and_source_changes(group_payload, tmp_path, monkeypatch, change, expected):
     payload = dict(group_payload)
     grouping = payload.pop(MAP_KEY)
     state = workflow._normalize_state({})
@@ -121,16 +124,78 @@ async def test_publish_discards_result_if_review_basis_changes(group_payload, tm
     monkeypatch.setattr(runtime, "get_job_status_payload", lambda *_, **__: dict(payload))
     monkeypatch.setattr(workflow, "_read_state", lambda: state)
     monkeypatch.setattr(workflow, "_state_lock", nullcontext)
+    original_stat = Path.stat
+    access_time_changed = False
+
+    def stat(path, *args, **kwargs):
+        result = original_stat(path, *args, **kwargs)
+        if path != original or not access_time_changed:
+            return result
+        return SimpleNamespace(
+            st_atime=result.st_atime + 1, st_dev=result.st_dev, st_ino=result.st_ino,
+            st_size=result.st_size, st_mtime_ns=result.st_mtime_ns, st_ctime_ns=result.st_ctime_ns,
+        )
+
+    monkeypatch.setattr(Path, "stat", stat)
 
     def match(_payload, _pdf):
+        nonlocal access_time_changed
         if change == "decision":
             state["decision_events"].append({"job_id": payload["job_id"], "event_id": "new-event"})
         elif change == "version":
             payload["analysis_revision"] = "rev-2"
-        else:
+        elif change == "completed":
             state["review_locks"][payload["job_id"]] = {"analysis_revision": "rev-1"}
+        elif change == "read":
+            access_time_changed = True
+        elif change == "edit":
+            original.write_bytes(b"changed original")
         return grouping
 
     monkeypatch.setattr("src.services.review_source_grouping.compile_grouping", match)
     assert (await prepare_current_grouping(payload["job_id"], publish=True))["status"] == expected
-    assert not grouping_path(job_dir, "rev-1").exists()
+    assert grouping_path(job_dir, "rev-1").exists() is (expected == "published")
+
+
+def test_yoy_rebuilds_split_rule_evidence_and_disambiguates_same_amounts():
+    from src.services.review_source_grouping import _bound_quotes, _year_on_year
+    from src.services.rule_source_binding import _native_span
+
+    prior = "与2024年度相比，"
+    intro = "收入支出总计913.26万元。"
+    claim = "收入支出总计增加14.70万元，增长16.36%。"
+    section = "一、总体说明。"
+    page = f"{section}{intro}{prior}{claim}四、财政拨款情况。财政拨款{intro}{prior}财政拨款{claim}"
+    digest = "a" * 64
+
+    def evidence(quote):
+        return {**_native_span(quote, 1, [page], digest),
+                "verification_status": "verified", "location_level": "exact_span"}
+
+    rule = {"location": {"fiscal_year": 2025, "indicator": "收入支出总计",
+                         "direction": "增加", "current_amount": "913.26", "delta_amount": "14.70",
+                         "declared_percent": "16.36", "unit": "万元", "delta_unit": "万元"},
+            "evidence": [evidence(prior + claim), evidence(section + intro)]}
+    ai = {"check": "增长率复算", "actual": "16.36%", "expected": "约1.64%（模型判断）",
+          "evidence": [{"page": 1, "quote": claim.rstrip("。")}]}
+    proof = _year_on_year(rule, ai, 2025, list(_bound_quotes(ai, [page], digest)), [page], digest)
+    assert proof["source_offset"] == len(section + intro + prior)
+    assert proof["recomputed_percent"] == "1.64"
+
+    ai["evidence"][0]["quote"] = "财政拨款" + claim
+    assert _year_on_year(rule, ai, 2025, list(_bound_quotes(ai, [page], digest)), [page], digest) is None
+
+
+def test_old_source_update_needs_analysis_revision_after_grouping(group_payload, tmp_path, monkeypatch):
+    from src.services.review_source_grouping import GROUP_DIRECTORY
+
+    monkeypatch.setattr(runtime, "UPLOAD_ROOT", tmp_path)
+    old_job = group_payload["job_id"]
+    (tmp_path / old_job / GROUP_DIRECTORY).mkdir(parents=True)
+    new_payload = {"job_id": old_job, "analysis_revision": "rev-2", "result": {}}
+    for token, code in [(None, "analysis_identity_required"), ("rev-1", "analysis_basis_changed")]:
+        with pytest.raises(HTTPException) as caught:
+            workflow._require_same_analysis(new_payload, token)
+        assert caught.value.status_code == 409
+        assert caught.value.detail["error"] == code
+    workflow._require_same_analysis(new_payload, "rev-2")

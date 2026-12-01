@@ -71,13 +71,13 @@ export function MaterialReviewHistory({ slotId, returnTo }: { slotId: string; re
 
   const handleExportVersion = async (item: CompletedVersionExport) => {
     if (downloadingKey) return;
-    const key = `v-${item.documentVersionId}`;
+    const key = item.reviewSessionId ?? `v-${item.documentVersionId}`;
     setDownloadingKey(key);
     setExportError(null);
     setExportNotice(null);
     try {
       const result = await executeZipDownload({
-        url: reviewedBundleDownloadUrl(item.jobId, item.analysisRevision, item.versionTag),
+        url: reviewedBundleDownloadUrl(item.jobId, item.analysisRevision, item.versionTag, item.reviewSessionId),
         fallbackFilename: `${slotId}_${item.versionTag || `V${item.versionNumber}`}.zip`,
       });
       if (!result.ok) setExportError(result.message);
@@ -136,7 +136,7 @@ export function MaterialReviewHistory({ slotId, returnTo }: { slotId: string; re
     ) : null}
     {versions?.map((version, index) => {
       const completedExport = completedByVersionId.get(version.document_version_id);
-      const versionKey = `v-${version.document_version_id}`;
+      const versionKey = completedExport?.reviewSessionId ?? `v-${version.document_version_id}`;
       return <section key={version.document_version_id} className={index ? "mt-3 border-t border-border pt-3" : ""}>
         <div className="flex flex-wrap items-center gap-2"><strong className="text-sm">文件版本 {version.version_number}</strong><Badge tone={version.is_current ? "processing" : "neutral"}>{version.is_current ? "当前版本" : "历史版本"}</Badge><span className="text-xs text-slate-500">登记时间：{materialTime(version.created_at)}</span></div>
         <p className="mt-1 break-all text-xs text-slate-500">{version.filename ?? "文件名未记录"} · 文件指纹 {version.file_hash?.slice(0, 12) ?? "未记录"}…</p>
@@ -161,7 +161,19 @@ export function MaterialReviewHistory({ slotId, returnTo }: { slotId: string; re
           <Link className="text-xs text-primary-700 underline" href={reviewDetailPath(run.job_id, returnTo) as Route}>查看材料与复核记录</Link>
           <AnalysisRevisions jobId={run.job_id} />
         </div>)}
-        {version.reviews?.filter(review => review.completed_at).map(review => <p key={review.analysis_basis_token} className="mt-2 text-xs text-slate-600">{version.is_current && version.review.status === "completed" && version.current_run?.job_id === review.analysis_job_uuid && review.analysis_basis_token === `${version.current_run.job_id}:${version.current_run.analysis_revision ?? 0}` && review.status === "completed" ? "当前复核" : "历史复核结论"} · {materialTime(review.completed_at)} · {review.completed_by ?? "复核人未记录"} · {typeof review.confirmed_count === "number" ? `确认问题 ${review.confirmed_count} 项` : "问题数未记录"}</p>)}
+        {version.reviews?.filter(review => review.completed_at).map(review => {
+          const report = completedExports.find(item => item.reviewSessionId && item.reviewSessionId === review.review_session_id);
+          return <p key={review.review_session_id ?? review.analysis_basis_token} className="mt-2 text-xs text-slate-600">
+            {report?.isCurrent ? "当前复核" : "历史复核结论"} · {materialTime(review.completed_at)} · {review.completed_by ?? "复核人未记录"} · {typeof review.confirmed_count === "number" ? `确认问题 ${review.confirmed_count} 项` : "问题数未记录"}
+            {report?.analysisRevision && report.reviewSessionId ? <>
+              {" · "}<Link className="text-primary-700 underline" href={`/review?${new URLSearchParams({
+                job: report.jobId, analysis_revision: report.analysisRevision, review_session_id: report.reviewSessionId,
+              })}` as Route}>查看该次复核</Link>
+              {" · "}<button type="button" disabled={Boolean(downloadingKey)} className="text-primary-700 underline"
+                onClick={() => void handleExportVersion(report)}>导出该次报告</button>
+            </> : review.review_session_id ? " · 分析版本未能定位" : null}
+          </p>;
+        })}
       </section>;
     })}
   </div>;

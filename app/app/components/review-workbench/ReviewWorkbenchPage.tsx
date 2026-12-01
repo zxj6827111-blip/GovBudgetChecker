@@ -218,6 +218,7 @@ export function ReviewWorkbenchPage({
   const returnTo = safeReviewReturnPath(searchParams.get("returnTo"));
   // 历史版本回看：只读展示当时的报告与核对分组，不写复核决定、不触发完成。
   const analysisRevision = (searchParams.get("analysis_revision") ?? "").trim() || undefined;
+  const historySessionId = analysisRevision ? searchParams.get("review_session_id")?.trim() || undefined : undefined;
 
   const [detail, setDetail] = useState<JobDetailRecord | null>(null);
   const [baseProblems, setProblems] = useState<Problem[]>([]);
@@ -496,14 +497,14 @@ export function ReviewWorkbenchPage({
       }
       // 生命周期独立读取，原文和问题不等待复核状态。
       if (!analysisRevision) void loadReviewContext();
-      const path = reviewJobReadPath(jobId, analysisRevision);
+      const path = reviewJobReadPath(jobId, analysisRevision, undefined, undefined, undefined, undefined, historySessionId);
       detailReadRef.current?.abort();
       const controller = new AbortController();
       detailReadRef.current = controller;
       setDetailError(null);
       try {
         let jobDetail = preferSummary
-          ? await readReviewJson<JobDetailRecord>(reviewJobReadPath(jobId, analysisRevision, "summary"), controller.signal)
+          ? await readReviewJson<JobDetailRecord>(reviewJobReadPath(jobId, analysisRevision, "summary", undefined, undefined, undefined, historySessionId), controller.signal)
           : null;
         let structured: StructuredIngestRecord | undefined;
         // 仅服务端声明引用不稳定的旧任务走兼容读取。权限和版本错误由页面直接显示。
@@ -554,7 +555,7 @@ export function ReviewWorkbenchPage({
         if (seq === loadSeqRef.current && !controller.signal.aborted) setLoading(false);
       }
     },
-    [analysisRevision, jobId, loadReviewContext, loadWorkflow, preferSummary],
+    [analysisRevision, historySessionId, jobId, loadReviewContext, loadWorkflow, preferSummary],
   );
 
   const loadProblemEvidence = useCallback(async (problem: Problem) => {
@@ -567,7 +568,7 @@ export function ReviewWorkbenchPage({
     setEvidenceRequest({ id: problem.id });
     try {
       const response = await readReviewJson<ReviewEvidence>(
-        reviewJobReadPath(jobId, analysisRevision, "evidence", revision, problem.id), controller.signal,
+        reviewJobReadPath(jobId, analysisRevision, "evidence", revision, problem.id, undefined, historySessionId), controller.signal,
       );
       if (controller.signal.aborted || detailRef.current?.analysis_revision !== revision) return;
       const loaded = mapReviewEvidence(basis, response, problem.id);
@@ -582,7 +583,7 @@ export function ReviewWorkbenchPage({
         setEvidenceRequest({ id: problem.id, error: describeReviewReadError(error) });
       }
     }
-  }, [analysisRevision, jobId]);
+  }, [analysisRevision, historySessionId, jobId]);
 
   // 首次详情由轮询控制器负责，避免 effect 与 controller.start 重复发起读取。
   // 两者都要：只拉详情会让"已确认/已忽略"在刷新后归零（工作流状态是另一条接口），
@@ -712,7 +713,7 @@ export function ReviewWorkbenchPage({
       : { revision: diagnosticRevision, items: [], loading: true });
     try {
       const report = await readReviewJson<{ diagnostic_total: number; next_cursor?: string }>(
-        reviewJobReadPath(jobId, analysisRevision, "diagnostics", diagnosticRevision, undefined, cursor), controller.signal,
+        reviewJobReadPath(jobId, analysisRevision, "diagnostics", diagnosticRevision, undefined, cursor, historySessionId), controller.signal,
       );
       const current = detailRef.current;
       if (controller.signal.aborted || current?.analysis_revision !== diagnosticRevision) return;
@@ -729,7 +730,7 @@ export function ReviewWorkbenchPage({
       setDiagnostics(previous => previous?.revision === diagnosticRevision
         ? { ...previous, loading: false, error: describeReviewReadError(error) } : previous);
     }
-  }, [analysisRevision, diagnosticRevision, jobId]);
+  }, [analysisRevision, historySessionId, diagnosticRevision, jobId]);
   useEffect(() => {
     if (!infoPanel || !summaryMode) return;
     void loadDiagnostics();
@@ -742,7 +743,7 @@ export function ReviewWorkbenchPage({
   const loadUnfinishedCheckDetail = useCallback(async (checkId: string, signal: AbortSignal) => {
     if (!diagnosticRevision) throw new ReviewReadError(409);
     const response = await readReviewJson<{ analysis_revision: string; check: Record<string, unknown> }>(
-      unfinishedCheckPath(jobId, analysisRevision, diagnosticRevision, checkId), signal,
+      unfinishedCheckPath(jobId, analysisRevision, diagnosticRevision, checkId, historySessionId), signal,
     );
     const current = detailRef.current;
     if (!current || response.analysis_revision !== diagnosticRevision
@@ -752,7 +753,7 @@ export function ReviewWorkbenchPage({
     const [check] = extractReviewDiagnostics({ ...current, review_report: { diagnostics: [response.check] } });
     if (!check) throw new ReviewReadError(404);
     return check.message;
-  }, [analysisRevision, diagnosticRevision, jobId]);
+  }, [analysisRevision, historySessionId, diagnosticRevision, jobId]);
   const unfinishedChecks = useMemo(() => extractReviewDiagnostics(detail, "unfinished_checks"), [detail]);
   const unfinishedGroups = useMemo(() => extractUnfinishedCheckGroups(detail, unfinishedChecks), [detail, unfinishedChecks]);
   const obligationAuthorityLive = Boolean(obligationBlock?.available);
@@ -1393,11 +1394,10 @@ export function ReviewWorkbenchPage({
     if (!jobId || !detail) {
       return;
     }
-    window.open(reportDownloadUrl(jobId, "pdf", displayedAnalysisRevision(detail)), "_blank");
-  }, [jobId, detail]);
+    window.open(reportDownloadUrl(jobId, "pdf", analysisRevision, undefined, historySessionId), "_blank");
+  }, [jobId, detail, analysisRevision, historySessionId]);
 
-  const exportRevision = detail ? displayedAnalysisRevision(detail) : undefined;
-  const zipExportUrl = jobId ? reviewedBundleDownloadUrl(jobId, exportRevision) : "";
+  const zipExportUrl = jobId ? reviewedBundleDownloadUrl(jobId, analysisRevision, undefined, historySessionId) : "";
   const [isExportingZip, setIsExportingZip] = useState(false);
   const [completeExportError, setCompleteExportError] = useState<string | null>(null);
 

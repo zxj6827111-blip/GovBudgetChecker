@@ -15,6 +15,7 @@ from src.services.rule_source_binding import _indexed_text, _native_span
 from src.services.text_source_relations import _verified_spans
 
 POLICY = "final-review-sources-v1"
+MATCHER_VERSION = 2
 MAP_KEY = "review_source_grouping"
 _BASIC = "一般公共预算财政拨款基本支出决算表"
 _THREE = "财政拨款“三公”经费支出决算表"
@@ -97,7 +98,7 @@ def _report_year(rule, ai, year, bounds, pages, digest):
 
 def _year_on_year(rule, ai, year, bounds, pages, digest):
     check = _compact(_claim(ai, "check"))
-    if not re.fullmatch(r"同比(?:降幅|增幅|比例|百分比)?(?:计算|复算)(?:异常)?", check):
+    if not re.fullmatch(r"(?:同比(?:降幅|增幅|增长率|下降率|比例|百分比)?|增长率|下降率)(?:计算|复算)(?:异常)?", check):
         return None
     loc = rule.get("location") or {}
     metric = _compact(loc.get("indicator"))
@@ -112,23 +113,41 @@ def _year_on_year(rule, ai, year, bounds, pages, digest):
         return None
     recomputed = change / prior * 100
     actual = re.fullmatch(rf"({_NUMBER})%", _compact(_claim(ai, "actual")))
-    expected = re.fullmatch(rf"(?:约)?({_NUMBER})%", _compact(_claim(ai, "expected")))
+    expected = re.fullmatch(rf"(?:约)?({_NUMBER})%(?:\(模型判断\))?", _compact(_claim(ai, "expected")))
     if (not actual or not expected or _number(actual[1]) != declared
             or abs(_number(expected[1]) - recomputed) > Decimal("0.1")
             or abs(declared - recomputed) <= Decimal("0.1")):
         return None
     trend = "(?:增长|提高|增加)" if direction == "增加" else "(?:下降|降低|减少)"
     disclosure = re.compile(
-        rf"{re.escape(metric)}({_NUMBER})万元[。,.]与({year - 1})年度?相比[,，]"
-        rf"(?P<claim>{re.escape(metric)}{direction}({_NUMBER})万元[,，]{trend}({_NUMBER})%)"
+        rf"{re.escape(metric)}(?P<current>{_NUMBER})万元[。,.]与{year - 1}年度?相比[,，]"
+        rf"(?P<claim>{re.escape(metric)}{direction}(?P<delta>{_NUMBER})万元[,，]{trend}(?P<percent>{_NUMBER})%)"
     )
+    rule_spans = {}
+    for page, start, normalized, offsets in _verified_spans(rule, pages, digest):
+        rule_spans.setdefault(page, []).append((start + offsets[0], start + offsets[-1] + 1))
     positions = set()
-    for page, start, quote, offsets in _verified_spans(rule, pages, digest):
-        for match in disclosure.finditer(quote):
-            if tuple(_number(match[index]) for index in (1, 4, 5)) != (current, change, declared):
+    for page, spans in rule_spans.items():
+        text, offsets = _indexed_text(pages[page - 1])
+        for match in disclosure.finditer(text):
+            if tuple(_number(match[key]) for key in ("current", "delta", "percent")) != (current, change, declared):
                 continue
-            begin, end = start + offsets[match.start("claim")], start + offsets[match.end() - 1] + 1
+            if metric == "收入支出总计" and text[max(0, match.start() - 4):match.start()] == "财政拨款":
+                continue
+            begin, end = offsets[match.start("claim")], offsets[match.end("claim") - 1] + 1
+            total_begin, total_end = offsets[match.start("current")], offsets[match.end("current") - 1] + 1
+            if not (any(left <= begin and end <= right for left, right in spans)
+                    and any(left <= total_begin and total_end <= right for left, right in spans)):
+                continue
             if any(_within(ref, page, begin, end) for ref in bounds):
+                positions.add((page, begin))
+                continue
+            # 缩短版引文可能也是另一指标的后缀。只认比较逗号后从指标全名开始的唯一原句。
+            quote = match["claim"]
+            contextual = [m.start() + 1 for m in re.finditer(rf"[,，]{re.escape(quote)}", text)]
+            if contextual == [match.start("claim")] and any(
+                p == page and _compact(q).rstrip("。") == quote for p, q in _ai_quotes(ai)
+            ):
                 positions.add((page, begin))
     if len(positions) == 1:
         page, begin = positions.pop()
@@ -148,16 +167,24 @@ def _cell_text(pdf, page, bbox):
 
 def _claims_cross_table(ai):
     check = _compact(_claim(ai, "check"))
-    return "三公" in check and ("基本支出" in check or "费用明细" in check) and "一致性" in check
+    return "三公" in check and ("基本支出" in check or "费用明细" in check or "科目跨表" in check) and "一致性" in check
 
 
 def _cross_table(rule, ai, year, bounds, pages, digest, pdf):
     loc = rule.get("location") or {}
     if not _claims_cross_table(ai):
         return None
-    if (loc.get("fiscal_year") != year or loc.get("san_gong_item") != "overseas"
-            or loc.get("unit") != "万元" or loc.get("code") != "30212"):
+    from src.engine.rules_v33 import _SAN_GONG_ECON_CODES_2025, _SAN_GONG_ECON_ITEM_SPECS
+
+    indicator = loc.get("san_gong_item")
+    spec = next((spec for spec in _SAN_GONG_ECON_ITEM_SPECS if spec[0] == indicator), None)
+    if not spec or loc.get("fiscal_year") != year or loc.get("unit") != "万元":
         return None
+    _, label, aliases, default_code = spec
+    econ_code = loc.get("code")
+    if econ_code not in {default_code, _SAN_GONG_ECON_CODES_2025.get(indicator)} or not econ_code:
+        return None
+    component = "(?:" + "|".join(re.escape(_compact(name)) for name in (label, *aliases)) + ")"
     claimed = _claim(ai, "actual")
     if isinstance(claimed, str) and claimed.startswith("{") and len(claimed) < 4096:
         # 历史序列化把模型的键值对转成了 Python 字面量。
@@ -172,18 +199,23 @@ def _cross_table(rule, ai, year, bounds, pages, digest, pdf):
             return None
     else:
         basic, three = _compact(claimed), _compact(_claim(ai, "expected"))
-    component = r"因公出国\(境\)费(?:用)?"
-    if not re.search(component, basic) or not re.search(rf"{component}.*决算数", three):
-        return None
-    basic_tokens, three_tokens = re.findall(rf"({_NUMBER})万元", basic), re.findall(rf"({_NUMBER})万元", three)
     values = (_number(loc.get("basic_amount")), _number(loc.get("three_public_amount")))
-    if (None in values or values[0] <= values[1] or len(basic_tokens) != 1 or len(three_tokens) != 1
-            or (_number(basic_tokens[0]), _number(three_tokens[0])) != values):
+    if None in values or values[0] <= values[1]:
         return None
+    if basic or three:
+        # 模型明确声称了金额与列：原件绑定须和这份声明一致。
+        if not re.search(component, basic) or not re.search(rf"{component}.*决算数", three):
+            return None
+        basic_tokens = re.findall(rf"({_NUMBER})万元", basic)
+        three_tokens = re.findall(rf"({_NUMBER})万元", three)
+        if len(basic_tokens) != 1 or len(three_tokens) != 1 or (
+            _number(basic_tokens[0]), _number(three_tokens[0])
+        ) != values:
+            return None
 
     refs = []
     for code, subject, column, value in zip(
-        ("FIN_06_basic_expenditure", "FIN_07_three_public"), ("30212", "total"), ("total_actual", "overseas"), values
+        ("FIN_06_basic_expenditure", "FIN_07_three_public"), (econ_code, "total"), ("total_actual", indicator), values
     ):
         matches = [ref for ref in rule.get("evidence") or []
                    if ref.get("table_code") == code and ref.get("subject_code") == subject
@@ -209,8 +241,28 @@ def _cross_table(rule, ai, year, bounds, pages, digest, pdf):
         return None
     if _compact(_THREE) not in _compact(pages[three_page - 1]):
         return None
-    basic_seen = any(ref["physical_page"] == basic_page and re.search(
-        rf"30212{component}{re.escape(basic_tokens[0])}(?![\d.])", _compact(ref["quote"])) for ref in bounds)
+    cell = refs[0]["bbox"]
+    pdf_page = pdf.pages[basic_page - 1]
+    code_hits = [hit for hit in pdf_page.search(rf"(?<!\d){econ_code}(?!\d)") or []
+                 if cell[1] <= (hit["top"] + hit["bottom"]) / 2 <= cell[3] and hit["x1"] < cell[0]]
+    if len(code_hits) != 1:
+        return None
+    row_label = _compact(pdf_page.within_bbox((code_hits[0]["x1"], cell[1], cell[0], cell[3])).extract_text())
+    if not re.fullmatch(component, row_label):
+        return None
+    row_amount = re.escape(_compact(refs[0].get("quote") or refs[0].get("current_value")))
+
+    def has_explicit_code(quote):
+        if not isinstance(quote, str):
+            return False
+        split = re.split(rf"(?<!\d){econ_code}(?!\d)", quote)
+        return len(split) == 2 and bool(re.match(rf"(?:{component})?{row_amount}(?![\d.])", _compact(split[1])))
+
+    # AI 可能只引用同一行的科目编码和金额，科目全名由原件的对应名称列核验。
+    basic_seen = any(page == basic_page and has_explicit_code(quote) for page, quote in _ai_quotes(ai))
+    if any(ref.get("page") == three_page and "预算数" in _compact(ref.get("table_or_section"))
+           for ref in (ai.get("location") or {}).get("evidence_pairs") or []):
+        return None
     # 表头/整行引文要覆盖已核验目标格所在原文行。重复的零值由列身份裁决。
     three_row = _compact(_cell_text(pdf, three_page, [0, refs[1]["bbox"][1],
                            pdf.pages[three_page - 1].width, refs[1]["bbox"][3]]))
@@ -318,7 +370,7 @@ def compile_grouping(payload, source_pdf: Path):
         return None
     return {"policy": POLICY, "job_id": payload.get("job_id"),
             "analysis_revision": payload["analysis_revision"], "file_hash": digest,
-            "groups": groups, "unresolved": unresolved, "created_at": datetime.now(timezone.utc).isoformat()}
+            "groups": groups, "unresolved": unresolved, "matcher_version": MATCHER_VERSION, "created_at": datetime.now(timezone.utc).isoformat()}
 
 
 GROUP_DIRECTORY = ".review-source-groups"
@@ -435,15 +487,32 @@ async def prepare_current_grouping(job_id, *, publish=False):
         generation = _decision_generation(workflow_state, job_id)
         initial = load()
     existing = initial.get(MAP_KEY)
-    if existing:
+    if existing and existing.get("matcher_version") == MATCHER_VERSION:
         return {"status": "already_published", "grouping": existing}
     if initial.get("status") not in runtime.TERMINAL_ANALYSIS_STATUSES:
         return {"status": "analysis_not_ready"}
     pdf = runtime.find_first_pdf(job_dir)
     if pdf is None:
         return {"status": "source_pdf_unavailable"}
-    source_stat = pdf.stat()
+
+    def source_identity():
+        source = pdf.stat()
+        # 核对原件是否被替换或修改。读取原件本身可能更新访问时间。
+        return source.st_dev, source.st_ino, source.st_size, source.st_mtime_ns, source.st_ctime_ns
+
+    source_stat = source_identity()
     grouping = await asyncio.to_thread(compile_grouping, initial, pdf)
+    if existing:
+        if grouping is None or existing.get("file_hash") != grouping["file_hash"]:
+            return {"status": "already_published", "grouping": existing}
+        # 升级未结任务时仅补充不冲突的新组，已生效的 ID 和归类证据保留。
+        members = {item[key] for item in existing["groups"] for key in ("rule_id", "ai_id")}
+        added = [item for item in grouping["groups"] if item["rule_id"] not in members and item["ai_id"] not in members]
+        if not added:
+            return {"status": "already_published", "grouping": existing}
+        grouping = {**existing, "groups": [*existing["groups"], *added],
+                    "unresolved": {key: value for key, value in grouping["unresolved"].items() if key not in members},
+                    "matcher_version": MATCHER_VERSION}
     if not grouping or not publish:
         return {"status": "proposed" if grouping else "no_groups", "grouping": grouping}
 
@@ -451,19 +520,26 @@ async def prepare_current_grouping(job_id, *, publish=False):
         with workflow._state_lock():
             state = workflow._read_state()
             latest = load()
-            if latest.get(MAP_KEY):
-                return {"status": "already_published", "grouping": latest[MAP_KEY]}
+            latest_grouping = latest.get(MAP_KEY)
+            if latest_grouping != existing:
+                if latest_grouping and latest_grouping.get("matcher_version") == MATCHER_VERSION:
+                    return {"status": "already_published", "grouping": latest_grouping}
+                return {"status": "basis_changed"}
             if (latest.get("analysis_revision") != grouping["analysis_revision"]
                     or latest.get("status") not in runtime.TERMINAL_ANALYSIS_STATUSES
                     or latest.get("result") != initial.get("result")
-                    or _decision_generation(state, job_id) != generation or pdf.stat() != source_stat):
+                    or _decision_generation(state, job_id) != generation or source_identity() != source_stat):
                 return {"status": "basis_changed"}
             if latest.get("review_status") == "completed" or job_id in state["review_locks"]:
                 return {"status": "review_completed"}
             path = grouping_path(job_dir, grouping["analysis_revision"])
             if path is None:
                 return {"status": "invalid_analysis_revision"}
-            grouping["created_at"] = datetime.now(timezone.utc).isoformat()
+            timestamp = datetime.now(timezone.utc).isoformat()
+            if existing:
+                grouping["updated_at"] = timestamp
+            else:
+                grouping["created_at"] = timestamp
             path.parent.mkdir(exist_ok=True)
             runtime.write_json_file(path, grouping)
             runtime.invalidate_job_summary_cache(job_id)

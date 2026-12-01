@@ -199,10 +199,14 @@ async def mutate_workflow(request: Request, background_tasks: BackgroundTasks):
     if action == "batch_update_issues":
         normalized_job_id = str(body.get("job_id") or "").strip()
         issue_ids = body.get("issue_ids")
+        expected_revision = body.get("expected_analysis_revision")
+        if expected_revision is not None and (not isinstance(expected_revision, str) or not expected_revision.strip()):
+            raise HTTPException(400, detail="expected_analysis_revision must be a non-empty string")
         _state = await issue_workflow_store.batch_update_issues(
             user,
             job_id=normalized_job_id,
             issue_ids=issue_ids,
+            expected_analysis_revision=expected_revision,
             status=str(body.get("status") or ""),
             note=body.get("note") if isinstance(body.get("note"), str) else None,
         )

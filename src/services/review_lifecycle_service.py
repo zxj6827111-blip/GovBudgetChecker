@@ -1679,8 +1679,11 @@ async def complete_review(
             # 问题身份随本次人工复核结论冻结，不能从后来的重新分析倒推旧问题。
             from src.services.supervision_query import confirmed_snapshot
             review_result["confirmed_findings"] = confirmed_snapshot(state)
+            revision = (state.analysis.result_row or {}).get("current_fact_revision_id")
+            if revision:
+                review_result["analysis_revision"] = revision
+            review_result["review_source_grouping"] = state.source_grouping
             if state.source_grouping:
-                review_result["review_source_grouping"] = state.source_grouping
                 review_result["review_grouped_decisions"] = state.grouped_decisions
 
             # 缺少槽位来源也要留在完成快照中，区分旧会话没有保存来源的情形。

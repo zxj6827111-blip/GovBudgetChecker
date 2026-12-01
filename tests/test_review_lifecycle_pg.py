@@ -2533,3 +2533,46 @@ def test_workflow_state_lock_is_exclusive_across_threads(tmp_path):
     holder.join(timeout=10)
     waiter.join(timeout=10)
     assert acquired.is_set(), "释放之后第二个线程必须拿到锁"
+
+
+async def test_historical_export_selects_completed_session_across_reopen_and_same_job_revision(review_db, monkeypatch):
+    from api import material_access
+    from api.routes import reports
+
+    schema, pool = review_db
+    async with _conn(schema, pool) as conn:
+        ctx = await _make_reviewable_slot(conn)
+        slot, job = ctx["slot_id"], ctx["job_uuid"]
+        await conn.execute("UPDATE analysis_jobs SET current_fact_revision_id='fact-v1' WHERE job_uuid=$1", job)
+        payload = {"job_id": job, "analysis_revision": "fact-v1",
+                   "structured_ingest": {"document_version_id": ctx["version_id"]}}
+
+        async def with_connection(callback):
+            return await callback(conn)
+
+        monkeypatch.setattr(material_access, "with_connection", with_connection)
+        admin = {"is_admin": True, "username": "admin"}
+        first = await review_lifecycle_service.complete_review(conn, slot, actor="original")
+        old_id = uuid.UUID(first.session.review_session_id)
+        assert first.session.review_result["analysis_revision"] == "fact-v1"
+        await review_lifecycle_service.reopen_review(conn, slot, actor="later")
+        current = await reports._load_export_obligation_review(job, payload, admin)
+        assert current["session_status"] == "in_progress"
+
+        async def history(session_id=None):
+            return await reports._load_export_obligation_review(
+                job, payload, admin, historical=True, review_session_id=session_id,
+            )
+
+        assert (await history())["review_session_id"] == str(old_id)
+        second = await review_lifecycle_service.complete_review(conn, slot, actor="later")
+        new_id = uuid.UUID(second.session.review_session_id)
+        assert (await history(new_id))["completed_by"] == "later"
+        assert (await history(uuid.uuid4()))["available"] is False
+        await review_lifecycle_service.invalidate_reviews_for_analysis_restart(job)
+        await conn.execute(
+            "UPDATE analysis_jobs SET current_fact_revision_id='fact-v2', analysis_revision=2 WHERE job_uuid=$1", job,
+        )
+        assert (await history())["completed_by"] == "original"
+        assert (await history(old_id))["review_session_id"] == str(old_id)
+        assert (await history(new_id))["review_session_id"] == str(new_id)

@@ -492,6 +492,7 @@ async def get_job_detail(
     issue_id: Optional[str] = None,
     cursor: Optional[str] = None,
     check_id: Optional[str] = None,
+    review_session_id: Optional[UUID] = None,
 ):
     started = time.perf_counter()
     for_workbench = view in {"summary", "evidence", "diagnostics"}
@@ -507,6 +508,8 @@ async def get_job_detail(
         raise HTTPException(422, "a valid expected analysis revision is required")
     if view == "evidence" and (not issue_id or len(issue_id) > 512):
         raise HTTPException(422, "a valid issue reference is required")
+    if review_session_id is not None and (not analysis_revision or not os.getenv("DATABASE_URL")):
+        raise HTTPException(422, detail="review_session_id requires an analysis_revision and review ledger")
     if analysis_revision:
         if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}',analysis_revision):
             raise HTTPException(422,'invalid analysis revision')
@@ -556,12 +559,16 @@ async def get_job_detail(
                 await run_in_threadpool(build_review_report, report_payload, for_workbench=True)
                 if for_workbench else build_review_report(report_payload)
             )
-        if payload.get("review_source_grouping") and os.getenv("DATABASE_URL"):
+        if os.getenv("DATABASE_URL"):
             from api.routes.reports import _apply_historical_session_decisions, _load_export_obligation_review
 
-            session = await _load_export_obligation_review(job_id, payload, user)
-            if session.get("review_source_grouping") and session.get("session_status") == "completed":
+            session = await _load_export_obligation_review(
+                job_id, payload, user, historical=True, review_session_id=review_session_id,
+            )
+            if session.get("session_status") == "completed":
                 payload = await run_in_threadpool(_apply_historical_session_decisions, job_id, payload, session)
+            elif review_session_id is not None:
+                raise HTTPException(404, detail="completed review session not found for this analysis")
     elif os.getenv('DATABASE_URL'):
         light_payload = await run_in_threadpool(_load_light_job_payload, job_id)
         published = (
@@ -1013,7 +1020,11 @@ async def ignore_job_issue(job_id: str, request: Request):
     issue_id = str((body or {}).get("issue_id") or "").strip()
     if not issue_id:
         raise HTTPException(status_code=400, detail="issue_id is required")
-    payload = runtime.ignore_job_issue(job_id, issue_id, user=user, note=(body or {}).get("note"))
+    expected_revision = (body or {}).get("expected_analysis_revision")
+    if expected_revision is not None and (not isinstance(expected_revision, str) or not expected_revision.strip()):
+        raise HTTPException(400, detail="expected_analysis_revision must be a non-empty string")
+    payload = runtime.ignore_job_issue(job_id, issue_id, user=user, note=(body or {}).get("note"),
+                                       expected_analysis_revision=expected_revision)
     clear_department_stats_cache()
     return payload
 

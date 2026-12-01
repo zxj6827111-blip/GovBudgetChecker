@@ -78,6 +78,9 @@ async def load_report_rows(conn: Any, *, visible_org_ids: Optional[Sequence[str]
             SELECT rs.slot_id, jsonb_agg(jsonb_build_object(
                 'slot_id',rs.slot_id::text,'document_version_id',rs.document_version_id,
                 'analysis_job_uuid',rs.analysis_job_uuid,'analysis_basis_token',rs.analysis_basis_token,
+                'review_session_id',rs.id::text,
+                'analysis_revision',COALESCE(rs.review_result->>'analysis_revision',
+                    rs.review_result->'review_source_grouping'->>'analysis_revision'),
                 'status',rs.status,'started_by',rs.started_by,'started_at',rs.started_at,
                 'completed_by',rs.completed_by,'completed_at',rs.completed_at,
                 'invalidated_reason',rs.invalidated_reason,

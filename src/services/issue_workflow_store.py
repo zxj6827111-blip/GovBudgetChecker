@@ -1723,6 +1723,7 @@ def get_job_ignored_issue_ids(job_id: str, *, payload: Optional[Dict[str, Any]] 
 def set_job_ignored_issue_ids(
     job_id: str, issue_ids: Set[str], *, user: Optional[Dict[str, Any]] = None,
     note: Optional[str] = None, append: bool = False,
+    expected_analysis_revision: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Compatibility mutation with one authority, version binding and completion lock."""
     normalized = str(job_id or "").strip()
@@ -1733,6 +1734,7 @@ def set_job_ignored_issue_ids(
         payload = _load_job_payload_raw(normalized)
         if user is not None and not user_can_access_job(user, payload):
             raise HTTPException(status_code=403, detail="job access denied")
+        _require_same_analysis(payload, expected_analysis_revision)
         _migrate_legacy_ignored_locked(state, normalized)
         if not isinstance(payload.get("review_report"), dict) and (
             str(payload.get("status") or "").strip().lower() in runtime.TERMINAL_ANALYSIS_STATUSES
@@ -1771,11 +1773,15 @@ def set_job_ignored_issue_ids(
 
 def add_ignored_issue_id(
     job_id: str, issue_id: str, *, user: Optional[Dict[str, Any]] = None, note: Optional[str] = None,
+    expected_analysis_revision: Optional[str] = None,
 ) -> Dict[str, Any]:
     normalized_issue = str(issue_id or "").strip()
     if not str(job_id or "").strip() or not normalized_issue:
         raise HTTPException(status_code=400, detail="job_id and issue_id are required")
-    return set_job_ignored_issue_ids(job_id, {normalized_issue}, user=user, note=note, append=True)
+    return set_job_ignored_issue_ids(
+        job_id, {normalized_issue}, user=user, note=note, append=True,
+        expected_analysis_revision=expected_analysis_revision,
+    )
 
 
 def get_review_lock(job_id: str) -> Optional[Dict[str, Any]]:
@@ -1943,7 +1949,16 @@ def _invalidate_job_summary_cache_workflow_only(job_id: str) -> None:
 
 
 def _require_same_analysis(payload: Mapping[str, Any], expected_revision: Optional[str]) -> None:
-    # 相同问题 ID 可以出现在两次分析中，必须比较用户看到的版本。
+    # 决算两侧的原始 ID 可跨分析重用，旧兼容写入也必须比较页面所见代际。
+    from src.services.review_source_grouping import GROUP_DIRECTORY
+
+    result = payload.get("result") or {}
+    job_id = payload.get("job_id")
+    grouped_history = bool(job_id and (runtime.resolve_job_dir(job_id) / GROUP_DIRECTORY).is_dir())
+    dual_final = payload.get("report_kind") == "final" and result.get("ai_findings") and result.get("rule_findings")
+    if expected_revision is None and (grouped_history or dual_final or payload.get("review_source_grouping")):
+        raise HTTPException(409, detail={"error": "analysis_identity_required",
+            "message": "该问题需要随分析版本提交，请刷新材料后重试。"})
     if expected_revision is not None and str(payload.get("analysis_revision") or "") != expected_revision:
         raise HTTPException(
             status_code=409,
@@ -2479,6 +2494,7 @@ def _batch_update_issues_local(
     normalized_status: str,
     note: Optional[str],
     actor: Optional[str],
+    expected_analysis_revision: Optional[str] = None,
 ) -> Dict[str, Any]:
     with _state_lock():
         state = _read_state()
@@ -2487,6 +2503,7 @@ def _batch_update_issues_local(
         seen_canonical = set()
         for issue_id in normalized_ids:
             payload, issue, resolved_from = _job_issue_and_alias(user, normalized_job_id, issue_id)
+            _require_same_analysis(payload, expected_analysis_revision)
             if issue["id"] in seen_canonical:
                 continue
             seen_canonical.add(issue["id"])
@@ -2517,6 +2534,7 @@ async def batch_update_issues(
     issue_ids: Any,
     status: str,
     note: Optional[str] = None,
+    expected_analysis_revision: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Batch update decisions for multiple issues on one job under a single lock."""
     normalized_job_id = str(job_id or "").strip()
@@ -2536,6 +2554,7 @@ async def batch_update_issues(
         normalized_status=normalized_status,
         note=note,
         actor=actor,
+        expected_analysis_revision=expected_analysis_revision,
     )
     await persist_workflow_state(next_state)
     return next_state

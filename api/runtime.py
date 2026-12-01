@@ -1014,11 +1014,11 @@ def apply_job_issue_filters(job_dir: Path, payload: Dict[str, Any]) -> Dict[str,
 
 def ignore_job_issue(
     job_id: str, issue_id: str, *, user: Optional[Dict[str, Any]] = None,
-    note: Optional[str] = None,
+    note: Optional[str] = None, expected_analysis_revision: Optional[str] = None,
 ) -> Dict[str, Any]:
     from src.services.issue_workflow_store import add_ignored_issue_id
 
-    add_ignored_issue_id(job_id, issue_id, user=user, note=note)
+    add_ignored_issue_id(job_id, issue_id, user=user, note=note, expected_analysis_revision=expected_analysis_revision)
     payload = get_job_status_payload(job_id)
     payload["ignored_issue_id"] = str(issue_id).strip()
     return payload

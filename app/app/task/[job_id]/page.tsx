@@ -416,7 +416,7 @@ function LegacyRevisionTaskDetail({
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ issue_id: ignoredProblem.id }),
+          body: JSON.stringify({ issue_id: ignoredProblem.id, expected_analysis_revision: jobDetail?.analysis_revision }),
         }
       );
 

@@ -32,10 +32,12 @@ export function reportDownloadUrl(
   format: ReportDownloadFormat | (string & {}),
   revision?: string,
   versionTag?: string,
+  reviewSessionId?: string,
 ): string {
   const params = new URLSearchParams({ job_id: jobId, format });
   const bound = fileAnalysisRevision(revision);
   if (bound) params.set("analysis_revision", bound);
+  if (bound && reviewSessionId) params.set("review_session_id", reviewSessionId);
   const tag = reportVersionTag(versionTag);
   if (tag) params.set("version_tag", tag);
   return `/api/reports/download?${params.toString()}`;
@@ -45,8 +47,9 @@ export function reviewedBundleDownloadUrl(
   jobId: string,
   revision?: string,
   versionTag?: string,
+  reviewSessionId?: string,
 ): string {
-  return reportDownloadUrl(jobId, "zip", revision, versionTag);
+  return reportDownloadUrl(jobId, "zip", revision, versionTag, reviewSessionId);
 }
 
 export function materialVersionsBundleDownloadUrl(slotId: string): string {
