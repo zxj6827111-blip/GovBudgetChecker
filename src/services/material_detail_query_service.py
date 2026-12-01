@@ -551,6 +551,7 @@ class MaterialDetailQueryService:
                        j.error_message,
                        j.metadata,
                        j.analysis_revision,
+                       j.current_fact_revision_id,
                        r.id AS result_id,
                        r.ai_findings,
                        r.rule_findings,

@@ -881,16 +881,39 @@ export function ReviewWorkbenchPage({
     // 来源桶只决定“谁发现的”；同一条已在主列表（服务端复核报告口径）里时，沿用
     // 主列表那一条，否则按来源筛选时会把服务端判为待核实的 AI 候选重新算成正式问题。
     const problemById = new Map(problems.map((problem) => [problem.id, problem]));
-    const alignWithReport = (problem: Problem) => problemById.get(problem.id) ?? evidenceByIssue[problem.id] ?? problem;
-    const aiProblems = toUiSourceProblems(detail, "ai", { includeEvidencePreview: false }).map(alignWithReport);
-    const ruleProblems = toUiSourceProblems(detail, "rule", { includeEvidencePreview: false }).map(alignWithReport);
+    const canonicalGroups = problems.filter((problem) => problem.commonSourceDetails?.length);
+    const canonicalByMember = new Map(canonicalGroups.flatMap((problem) =>
+      (problem.memberIssueIds ?? []).map((id) => [id, problem] as const)));
+    const alignWithReport = (problem: Problem) =>
+      canonicalByMember.get(problem.id) ?? problemById.get(problem.id) ?? evidenceByIssue[problem.id] ?? problem;
+    const ignoredIds = new Set(detail.ignored_issue_ids ?? []);
+    const hiddenMembers = new Set<string>();
+    const report = detail.review_report;
+    const reportIssues = report && typeof report === "object" && "issues" in report ? report.issues : undefined;
+    if (Array.isArray(reportIssues)) {
+      for (const issue of reportIssues) {
+        if (ignoredIds.has(String(issue.id)) && issue.common_source_details?.length && Array.isArray(issue.member_issue_ids)) {
+          issue.member_issue_ids.forEach((id: unknown) => hiddenMembers.add(String(id)));
+        }
+      }
+    }
+    const sourceProblems = (source: "ai" | "rule") => {
+      const original = toUiSourceProblems(detail, source, { includeEvidencePreview: false })
+        .filter((problem) => !hiddenMembers.has(problem.id)).map(alignWithReport);
+      return Array.from(new Map(original.map((problem) => [problem.id, problem])).values());
+    };
+    const aiProblems = sourceProblems("ai");
+    const ruleProblems = sourceProblems("rule");
     const aiById = new Map(aiProblems.map((problem) => [problem.id, problem]));
     const ruleById = new Map(ruleProblems.map((problem) => [problem.id, problem]));
     const classification = classifyFindingSources(result);
-    const common: Problem[] = [];
-    const pairedIds = new Set<string>();
+    const common: Problem[] = [...canonicalGroups];
+    const pairedIds = new Set<string>([...Array.from(canonicalByMember.keys()), ...canonicalGroups.map((problem) => problem.id)]);
 
+    let earlierCommonCount = 0;
     for (const relation of classification.commonRelations) {
+      if ([...relation.aiIssueIds, ...relation.ruleIssueIds].some((id) => canonicalByMember.has(id))) continue;
+      earlierCommonCount += 1;
       const aiItems = relation.aiIssueIds.flatMap((id) => aiById.has(id) ? [aiById.get(id)!] : []);
       const ruleItems = relation.ruleIssueIds.flatMap((id) => ruleById.has(id) ? [ruleById.get(id)!] : []);
       [...relation.aiIssueIds, ...relation.ruleIssueIds].forEach((id) => pairedIds.add(id));
@@ -952,7 +975,7 @@ export function ReviewWorkbenchPage({
       other,
       aiFindingCount,
       ruleFindingCount,
-      commonRelationCount: classification.commonRelations.length,
+      commonRelationCount: canonicalGroups.length + earlierCommonCount,
       aiState: String(aiExecution.state ?? meta.ai_status ?? "unknown"),
       aiModel: String(aiExecution.model ?? "").trim() || undefined,
       aiCoverage,
@@ -1056,6 +1079,8 @@ export function ReviewWorkbenchPage({
             status,
             ...(typeof displayedRevision === "string" && displayedRevision.trim()
               ? { expected_analysis_revision: displayedRevision } : {}),
+            ...(problem.commonSourceDetails?.length
+              ? { expected_decision_revision: workflowIssues[problem.id]?.decision_revision ?? 0 } : {}),
             note: typeof note === "string" ? note : workflowNotes[problem.id] ?? null,
             ...(reasonCode ? { reason_code: reasonCode } : {}),
           }),
@@ -1122,7 +1147,7 @@ export function ReviewWorkbenchPage({
       void loadReviewContext();
       return false;
     },
-    [workflowReady, jobId, loadReviewContext, loadWorkflow, workflowNotes, reviewContext, reviewBusy, isReanalyzing],
+    [workflowReady, jobId, loadReviewContext, loadWorkflow, workflowIssues, workflowNotes, reviewContext, reviewBusy, isReanalyzing],
   );
 
   const handleIssueAction = useCallback(
@@ -1873,7 +1898,8 @@ export function ReviewWorkbenchPage({
     if (loading || !jobId || problems.length === 0) return;
     if (initialSelectDoneRef.current === jobId) return;
     initialSelectDoneRef.current = jobId;
-    const requested = initialIssueIdParam ? selectableProblems.find((p) => p.id === initialIssueIdParam) : null;
+    const requested = initialIssueIdParam ? selectableProblems.find((p) =>
+      p.id === initialIssueIdParam || (p.commonSourceDetails?.length && p.memberIssueIds?.includes(initialIssueIdParam))) : null;
     const target =
       requested
       ?? pendingNumbered[0]?.problem

@@ -92,6 +92,9 @@ class ReviewProblem:
     is_ai_candidate: bool = False
     #: 原始发现来源（ai / rule / ...），供统计与快照区分。
     finding_source: str = ""
+    grouping_proof: Optional[Dict[str, Any]] = None
+    review_issue_number: Optional[str] = None
+    common_source_details: tuple = ()
 
     @property
     def is_blocking_candidate(self) -> bool:
@@ -333,12 +336,21 @@ def collect_review_problems(
     structured_ingest: Any = None,
     result: Optional[Dict[str, Any]] = None,
     ignored_issue_ids: Iterable[str] = (),
+    source_grouping: Optional[Dict[str, Any]] = None,
 ) -> List[ReviewProblem]:
     """合成当前分析下的复核问题集合（顺序稳定，与前端展示顺序同源）。
 
     参数里的 ``result`` 只在 legacy ``issues`` 分桶路径上用到；双模式路径下
     ``ai_findings`` / ``rule_findings`` / ``merged_result`` 已经足够。
     """
+    if source_grouping:
+        from src.services.review_source_grouping import grouped_result
+
+        result = grouped_result({
+            **(result or {}), "ai_findings": _json_list(ai_findings),
+            "rule_findings": _json_list(rule_findings), "merged": _json_dict(merged_result),
+        }, source_grouping)
+        ai_findings, rule_findings, merged_result = result["ai_findings"], result["rule_findings"], result["merged"]
     display = _display_issues(
         ai_findings=ai_findings,
         rule_findings=rule_findings,
@@ -384,6 +396,9 @@ def collect_review_problems(
                 member_issue_ids=members,
                 is_ai_candidate=bool(item.get("_merge_candidate_review")) and raw_source == "ai",
                 finding_source=raw_source,
+                grouping_proof=item.get("grouping_proof"),
+                review_issue_number=item.get("review_issue_number"),
+                common_source_details=tuple(item.get("common_source_details") or []),
             )
         )
     return problems

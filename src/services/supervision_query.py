@@ -94,6 +94,7 @@ async def load_rows(conn: Any, *, visible_org_ids: list[str] | None, scope_ids: 
           s.status_reason, s.applicability_status, s.due_at, s.current_document_version_id,
           s.mapping_key, s.caliber_conflict_candidate, s.updated_at AS slot_updated_at,
           v.original_filename, v.id AS valid_document_version_id, j.id, j.job_uuid, j.status, j.analysis_revision,
+          j.current_fact_revision_id,
           j.created_at, j.updated_at, j.completed_at, j.started_at, r.id AS result_id
         FROM scoped s
         LEFT JOIN fiscal_document_versions v ON v.id=s.current_document_version_id AND v.slot_id=s.id
@@ -112,7 +113,7 @@ async def _load_run_details(conn: Any, runs: list[dict], decided_job_ids: list[s
     if not runs:
         return {}
     rows = await conn.fetch(f"""
-        SELECT j.id, j.status, j.analysis_revision, {_RUN_SUMMARY_METADATA_PROJECTION},
+        SELECT j.id, j.status, j.analysis_revision, j.current_fact_revision_id, {_RUN_SUMMARY_METADATA_PROJECTION},
                r.id AS result_id, r.ai_findings, r.rule_findings, r.merged_result,
                CASE WHEN j.job_uuid = ANY($2::text[]) THEN {_DECISION_PAYLOAD_PROJECTION} END AS raw_response
         FROM analysis_jobs j LEFT JOIN analysis_results r ON r.job_id = j.id
@@ -171,10 +172,17 @@ async def build_items(conn: Any, rows: list[dict]) -> list[dict]:
                 pending_checks = len(unhandled_coverage_obligations(list(coverage.items), current_decisions))
             payload = json_value(run.get("raw_response"), {})
             payload = payload if isinstance(payload, dict) else {}
+            from api import runtime
+            from src.services.review_source_grouping import MAP_KEY, attach_grouping
+
+            if not completed:
+                payload = attach_grouping(runtime.resolve_job_dir(analysis.job_uuid), {**payload,
+                    "analysis_revision": run.get("current_fact_revision_id") or payload.get("analysis_revision")})
             projected = issue_workflow_store.project_job_issue_decisions(analysis.job_uuid, payload, _state=workflow)
             decisions = {d["issue_id"]: d["status"] for d in projected}
             problems = collect_review_problems(job_uuid=analysis.job_uuid, ai_findings=run.get("ai_findings"),
-                rule_findings=run.get("rule_findings"), merged_result=run.get("merged_result"), structured_ingest=analysis.structured_ingest)
+                rule_findings=run.get("rule_findings"), merged_result=run.get("merged_result"),
+                structured_ingest=analysis.structured_ingest, source_grouping=payload.get(MAP_KEY))
             findings = [
                 normalize_finding(asdict(p))
                 for p in problems

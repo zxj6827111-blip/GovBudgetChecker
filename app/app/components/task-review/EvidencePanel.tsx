@@ -4,6 +4,7 @@ import { cn } from "@/lib/utils";
 import { evidenceExcerptLabel } from "@/lib/evidenceIdentity";
 import { evidenceRoleLabel } from "../review-workbench/reviewReadingAdapters";
 
+import { FindingSourceDetails } from "../FindingSourceDetails";
 import ProblemPreviewFrame from "./ProblemPreviewFrame";
 import { buildProblemPdfPageUrl } from "./problemPreview";
 
@@ -75,7 +76,7 @@ export default function EvidencePanel({
                   : "border-purple-100 bg-purple-50 text-purple-600"
               )}
             >
-              {problem.category === "AI 智能分析" ? "AI 审查" : "本地规则"}
+              {problem.commonSourceDetails?.length ? "规则＋AI" : problem.category === "AI 智能分析" ? "AI 审查" : "本地规则"}
             </span>
             <span
               className={cn(
@@ -131,6 +132,7 @@ export default function EvidencePanel({
           </ul>
         </div>
 
+        <FindingSourceDetails problem={problem} />
         {problem.roundingCases && problem.roundingCases.length > 0 ? (
           <section className="rounded-xl border border-warning-200 bg-warning-50/50 p-6">
             <h4 className="mb-3 text-base font-medium text-slate-800">表内差异位置</h4>

@@ -668,7 +668,16 @@ export function resolveWorkbenchHeaderBadge(job: {
 // 底部状态条：已确认/已忽略/待处理计数（必须来自真实工作流状态）
 // ---------------------------------------------------------------------------
 
+export interface FindingMemberDecision {
+  issue_id: string;
+  status: string;
+  actor?: string | null;
+  updated_at?: string | null;
+  note?: string | null;
+}
+
 export interface WorkflowIssueRecord {
+  member_decisions?: FindingMemberDecision[];
   issue_id: string;
   status: string;
   inherited?: boolean;
@@ -687,6 +696,7 @@ export interface WorkflowStateResponse {
     status: string;
     note?: string | null;
     inherited?: boolean;
+    member_decisions?: FindingMemberDecision[];
     reason_code?: string | null;
     batch_id?: string | null;
     batch_size?: number | null;
@@ -714,6 +724,7 @@ export function workflowViewForJob(payload: WorkflowStateResponse, jobId: string
       issue_id: record.issue_id,
       status: record.status,
       inherited: record.inherited === true,
+      member_decisions: record.member_decisions,
       reason_code: record.reason_code ?? null,
       batch_id: record.batch_id ?? null,
       batch_size: typeof record.batch_size === "number" ? record.batch_size : null,

@@ -2264,6 +2264,15 @@ def _remember_job_summary(job_id: str, entry: Dict[str, Any]) -> None:
             _JOB_SUMMARY_CACHE.pop(next(iter(_JOB_SUMMARY_CACHE)))
 
 
+def _review_group_directory_signature(job_dir: Path) -> int:
+    from src.services.review_source_grouping import GROUP_DIRECTORY
+
+    try:
+        return (job_dir / GROUP_DIRECTORY).stat().st_mtime_ns
+    except FileNotFoundError:
+        return 0
+
+
 def collect_job_summary(job_dir: Path) -> Dict[str, Any]:
     """Build a job summary payload for list APIs."""
     status_file = job_dir / "status.json"
@@ -2375,6 +2384,7 @@ def collect_job_summary(job_dir: Path) -> Dict[str, Any]:
         workflow_signature,
         persistence_mtime_ns,
         persistence_size,
+        _review_group_directory_signature(job_dir),
     )
     hit_summary: Optional[Dict[str, Any]] = None
     with _JOB_CACHE_LOCK:
@@ -2831,7 +2841,9 @@ def collect_job_summary(job_dir: Path) -> Dict[str, Any]:
     # review reason or rounding tip must not inflate the material issue count.
     from src.schemas.review_report import build_review_report, review_queue_counts, review_report_counts
 
-    review_report = build_review_report(status_data, resolve_pdf_bboxes=False)
+    from src.services.review_source_grouping import attach_grouping
+
+    review_report = build_review_report(attach_grouping(job_dir, status_data), resolve_pdf_bboxes=False)
     ignored_issue_ids = status_data.get("ignored_issue_ids") or []
     review_counts = review_report_counts(review_report, ignored_issue_ids)
     # 列表显示审核台两个页签（必须处理 / 参考）的条数，点进去看到的就是这两个数。
@@ -2943,6 +2955,7 @@ def collect_job_summary(job_dir: Path) -> Dict[str, Any]:
         "formal_issue_total": review_counts["formal_issue_total"],
         "review_issue_total": review_counts["review_issue_total"],
         "review_candidate_total": review_counts["review_candidate_total"],
+        "review_common_total": review_report.get("common_issue_total", 0),
         "tip_total": review_counts["tip_total"],
         "review_notice_total": review_counts["review_notice_total"],
         **queue_counts,
@@ -3548,6 +3561,8 @@ def get_job_status_payload(
     for_workbench: bool = False,
 ) -> Dict[str, Any]:
     """Read job status payload by id."""
+    from src.services.review_source_grouping import attach_grouping
+
     job_dir = resolve_job_dir(job_id)
     if not job_dir.exists():
         raise HTTPException(status_code=404, detail="job_id does not exist")
@@ -3574,7 +3589,7 @@ def get_job_status_payload(
                 from src.services.check_progress import read_progress
 
                 cached_payload["check_progress"] = read_progress(job_dir)
-                return _enrich_job_organization_context(job_id, cached_payload)
+                return attach_grouping(job_dir, _enrich_job_organization_context(job_id, cached_payload))
     try:
         payload = json.loads(status_file.read_text(encoding="utf-8"))
         from src.services.check_progress import read_progress
@@ -3599,8 +3614,8 @@ def get_job_status_payload(
                     _WORKFLOW_PAYLOAD_CACHE.move_to_end(job_id)
                     while len(_WORKFLOW_PAYLOAD_CACHE) > _WORKFLOW_PAYLOAD_CACHE_MAX:
                         _WORKFLOW_PAYLOAD_CACHE.popitem(last=False)
-            return _enrich_job_organization_context(job_id, dict(payload))
-        payload = _enrich_job_organization_context(job_id, payload)
+            return attach_grouping(job_dir, _enrich_job_organization_context(job_id, dict(payload)))
+        payload = attach_grouping(job_dir, _enrich_job_organization_context(job_id, payload))
         if apply_issue_filters:
             payload = apply_job_issue_filters(job_dir, payload)
         if enrich_pdf:
@@ -3626,7 +3641,7 @@ def get_job_status_payload(
                 from src.services import issue_workflow_store
 
                 projected = issue_workflow_store.project_job_issue_decisions(job_id, payload)
-                if projected:
+                if projected or payload.get("review_source_grouping"):
                     payload["human_decisions"] = projected
             except Exception:
                 pass

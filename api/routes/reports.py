@@ -2156,7 +2156,9 @@ def _hydrate_version_bound_decisions(job_id: str, payload: Dict[str, Any]) -> Di
     from src.schemas.review_report import build_review_report
     from src.services.issue_workflow_store import project_job_issue_decisions
 
-    hydrated = dict(payload)
+    from src.services.review_source_grouping import attach_grouping
+
+    hydrated = attach_grouping(runtime.resolve_job_dir(job_id), dict(payload))
     hydrated["human_decisions"] = project_job_issue_decisions(job_id, hydrated)
     hydrated["review_report"] = build_review_report(hydrated)
     return hydrated
@@ -2242,7 +2244,15 @@ async def _load_export_obligation_review(
                 }
                 if session and session.get("status") == "completed":
                     saved_session = await review_session_store.get_session_by_id(conn, session["review_session_id"])
-                    source = ((saved_session or {}).get("review_result") or {}).get("material_source")
+                    saved_result = (saved_session or {}).get("review_result") or {}
+                    source = saved_result.get("material_source")
+                    if saved_result.get("review_source_grouping"):
+                        result.update(
+                            completed_at=session.get("completed_at"), completed_by=session.get("completed_by"),
+                            confirmed_findings=saved_result.get("confirmed_findings"),
+                            review_source_grouping=saved_result["review_source_grouping"],
+                            review_grouped_decisions=saved_result.get("review_grouped_decisions") or [],
+                        )
                     if isinstance(source, Mapping):
                         source_fields = publication_source_fields(source)
                         result["material_source"] = (
@@ -2411,6 +2421,8 @@ async def _load_export_obligation_review(
                 "pending_total": 0,
                 "covered_total": None,
                 "confirmed_findings": confirmed_findings_snapshot,
+                **({key: hist_result_dict[key] for key in ("review_source_grouping", "review_grouped_decisions")
+                    if key in hist_result_dict}),
                 **source_fields,
                 "items": list(grouped_entries.values()),
             }
@@ -2542,6 +2554,11 @@ def _apply_historical_session_decisions(
 
     completed_at = ob_review.get("completed_at")
     completed_by = ob_review.get("completed_by")
+    from src.services.review_source_grouping import MAP_KEY, attach_grouping
+
+    payload = attach_grouping(runtime.resolve_job_dir(job_id), payload, as_of=completed_at)
+    if MAP_KEY in ob_review:
+        payload = {**payload, MAP_KEY: ob_review[MAP_KEY]}
     as_of_list = project_job_issue_decisions(
         job_id,
         payload,
@@ -2553,8 +2570,11 @@ def _apply_historical_session_decisions(
         if isinstance(rec, Mapping) and rec.get("issue_id")
     }
 
+    for record in ob_review.get("review_grouped_decisions") or []:
+        as_of_by_id[str(record["issue_id"])] = dict(record)
     hydrated = dict(payload)
     frozen = ob_review.get("confirmed_findings")
+    # 分组是否属于完成时的报告，以该会话冻结的映射为准。
     if isinstance(frozen, list):
         frozen_non_ob_ids = {
             str(entry.get("issue_id") or "").strip()
@@ -2627,7 +2647,7 @@ async def _load_customer_export_payload(
             job_id, status_payload, user,
         )
         ob_review = status_payload["review_report"].get("obligation_review")
-        if isinstance(ob_review, Mapping) and ob_review.get("is_historical"):
+        if isinstance(ob_review, Mapping) and (ob_review.get("is_historical") or ob_review.get("review_source_grouping")):
             status_payload = _apply_historical_session_decisions(job_id, status_payload, ob_review)
     if trust_completed_review:
         ob_review = (status_payload.get("review_report") or {}).get("obligation_review")

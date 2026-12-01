@@ -1334,6 +1334,9 @@ def collect_customer_cards(
 
         if dec_status == "no_issue":
             continue
+        # 共同发现先按同一问题完成确认，再进入客户整改意见；旧建议不得自动采纳。
+        if item.get("grouping_proof") and dec_status not in {"confirmed", "in_package"}:
+            continue
 
         sev = str(item.get("severity") or "").strip().lower()
         rk = str(item.get("review_kind") or "").strip().lower()
@@ -1342,6 +1345,8 @@ def collect_customer_cards(
 
         if has_completed_review or has_any_decision:
             if dec_status in {"confirmed", "in_package"}:
+                if item.get("grouping_proof") and dec.get("adopted_suggestion"):
+                    item = {**item, "suggestion": dec["adopted_suggestion"]}
                 _record_selected("issue", item, reviewer_note)
             elif dec_status == "needs_review":
                 _record_selected("verify", item, reviewer_note)
@@ -1537,6 +1542,8 @@ def collect_customer_cards(
             nav_num = f"确认{verify_idx:02d}"
 
         title = _clean_internal_markers(str(item.get("title") or "待修改事项"))
+        if item.get("review_issue_number"):
+            title = f"【{item['review_issue_number']}】{title}"
         short = _make_short_spine_label(title, str(item.get("rule_id") or ""))
         nav_label = f"{nav_num}  {short}"
         pages = _all_pages_of(item)

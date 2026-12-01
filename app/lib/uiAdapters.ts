@@ -1275,6 +1275,9 @@ function annotateFindingSources(
   }
 
   return problems.map((problem) => {
+    if (problem.commonSourceDetails?.length) {
+      return { ...problem, findingSources: ["rule", "ai"], sourceRelationLabel: "共同发现" };
+    }
     const relationLabel = relationByIssueId.get(problem.id);
     if (relationLabel) {
       return {
@@ -1499,6 +1502,7 @@ export function toUiProblems(detail: JobDetailRecord, options: { includeEvidence
         ...(Array.isArray(rawLocation.related_rule_ids) ? rawLocation.related_rule_ids : []),
       ].map((item) => String(item ?? "").trim()).filter(Boolean)));
       const memberIssueIds = Array.from(new Set([
+        ...(Array.isArray(issue.member_issue_ids) ? issue.member_issue_ids : []),
         ...(Array.isArray(issue.merged_issue_ids) ? issue.merged_issue_ids : []),
         ...(Array.isArray(rawLocation.merged_issue_ids) ? rawLocation.merged_issue_ids : []),
         ...(Array.isArray(rawLocation.member_issue_ids) ? rawLocation.member_issue_ids : []),
@@ -1710,6 +1714,25 @@ export function toUiProblems(detail: JobDetailRecord, options: { includeEvidence
         problemGroupId: String(rawLocation.problem_group_id ?? "").trim() || undefined,
         relatedRuleIds: relatedRuleIds.length ? relatedRuleIds : undefined,
         memberIssueIds: memberIssueIds.length ? memberIssueIds : undefined,
+        reviewIssueNumber: String(issue.review_issue_number ?? "") || undefined,
+        commonSourceDetails: Array.isArray(issue.common_source_details)
+          ? issue.common_source_details.filter(isRecord).flatMap((source) => {
+              if (source.source !== "ai" && source.source !== "rule") return [];
+              return [{
+                id: String(source.id ?? ""),
+                source: source.source,
+                ruleId: String(source.rule_id ?? ""),
+                severity: String(source.severity ?? ""),
+                title: String(source.title ?? ""),
+                message: String(source.message ?? ""),
+                suggestion: String(source.suggestion ?? ""),
+                evidence: Array.isArray(source.evidence) ? source.evidence.filter(isRecord).map((ref) => ({
+                  page: toNumber(ref.physical_page ?? ref.page),
+                  quote: String(ref.quote ?? ref.text ?? ""),
+                })) : [],
+              }];
+            })
+          : undefined,
         title: resolvedTitle,
         severity: mapSeverity(issue.severity),
         severityLabel: String(issue.severity_label ?? getSeverityMeta(issue.severity).label),

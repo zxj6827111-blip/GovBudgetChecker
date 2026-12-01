@@ -66,6 +66,9 @@ async def published_job_view(job_id,payload,user,*,for_workbench=False):
             ('request_id', 'dispatch_status', 'dispatch_error', 'retry_not_before')}
         if view.get('status') not in runtime.ACTIVE_ANALYSIS_STATUSES | {'error', 'cancelled'}:
             view.update(status='queued', stage='口径已确认，等待完整重新分析', progress=0)
+    from src.services.review_source_grouping import attach_grouping
+
+    view = await run_in_threadpool(attach_grouping, runtime.resolve_job_dir(job_id), view)
     # 当前版本结果从数据库读取时，人工确认历史可能只存在于工作流/文件快照；
     # 必须按当前 revision 重新投影，否则页面会把已有确认显示成“暂无记录”。
     try:
@@ -84,6 +87,7 @@ async def published_job_view(job_id,payload,user,*,for_workbench=False):
 
         report_payload = {
             **published,
+            'review_source_grouping': view.get('review_source_grouping'),
             'job_id': job_id,
             'human_decisions': view.get('human_decisions') or [],
         }
@@ -518,6 +522,9 @@ async def get_job_detail(
             payload.get("job_id") != job_id or payload.get("analysis_revision") != analysis_revision
         ):
             raise HTTPException(409, "historical analysis identity mismatch")
+        from src.services.review_source_grouping import attach_grouping
+
+        payload = await run_in_threadpool(attach_grouping, runtime.resolve_job_dir(job_id), payload)
         # 历史 revision 也要带出当时的人工确认，否则页面只能看到数据库里有记录，
         # 用户无法核对旧备注/操作人/时间。只投影与该 revision 或身份匹配的记录。
         try:
@@ -549,6 +556,12 @@ async def get_job_detail(
                 await run_in_threadpool(build_review_report, report_payload, for_workbench=True)
                 if for_workbench else build_review_report(report_payload)
             )
+        if payload.get("review_source_grouping") and os.getenv("DATABASE_URL"):
+            from api.routes.reports import _apply_historical_session_decisions, _load_export_obligation_review
+
+            session = await _load_export_obligation_review(job_id, payload, user)
+            if session.get("review_source_grouping") and session.get("session_status") == "completed":
+                payload = await run_in_threadpool(_apply_historical_session_decisions, job_id, payload, session)
     elif os.getenv('DATABASE_URL'):
         light_payload = await run_in_threadpool(_load_light_job_payload, job_id)
         published = (

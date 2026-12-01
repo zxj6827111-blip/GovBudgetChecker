@@ -10,6 +10,7 @@
 import { useState } from "react";
 import { ChevronDown, ChevronRight, ChevronUp } from "lucide-react";
 
+import { FindingSourceDetails } from "../FindingSourceDetails";
 import { ExpenditureContextTable } from "./ExpenditureContextTable";
 import {
   HorizontalReconciliationTable,
@@ -63,7 +64,7 @@ function sourceBadgeInfo(problem: Problem): { shortLabel: string; fullLabel: str
   );
   if (sources.has("ai") && sources.has("rule")) {
     return {
-      shortLabel: "双源",
+      shortLabel: "规则＋AI",
       fullLabel: problem.sourceRelationLabel ? `大模型 + 本地规则 · ${problem.sourceRelationLabel}` : "大模型 + 本地规则",
       pillClass: "border-primary-200 bg-primary-50 text-primary-700",
     };
@@ -89,6 +90,7 @@ export function WorkflowStatusBadge({ workflowStatus }: { workflowStatus: string
   if (workflowStatus === "verified_issue") return <span className="shrink-0 rounded-full bg-success-100 px-2 py-0.5 text-[11px] font-medium text-success-700">✓ 已确认有问题</span>;
   if (workflowStatus === "verified_ok") return <span className="shrink-0 rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600">✓ 已核对无误</span>;
   if (workflowStatus === "not_applicable") return <span className="shrink-0 rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-500">不适用</span>;
+  if (workflowStatus === "needs_review") return <span className="shrink-0 rounded-full bg-warning-100 px-2 py-0.5 text-[11px] font-medium text-warning-800">需重新确认</span>;
   if (workflowStatus === "confirmed") return <span className="shrink-0 rounded-full bg-success-100 px-2 py-0.5 text-[11px] font-medium text-success-700">✓ 已确认</span>;
   if (workflowStatus === "no_issue") return <span className="shrink-0 rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-500">✗ 误报</span>;
   if (workflowStatus === "in_package") return <span className="shrink-0 rounded-full bg-success-100 px-2 py-0.5 text-[11px] font-medium text-success-700">已进整改包</span>;
@@ -354,7 +356,7 @@ export function IssueCard({
                 title={sourceBadge.fullLabel}
                 className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium ${sourceBadge.pillClass}`}
               >
-                {sourceBadge.shortLabel === "双源" ? "大模型 + 本地规则" : sourceBadge.shortLabel === "AI" ? "大模型" : "本地规则"}
+                {sourceBadge.shortLabel === "规则＋AI" ? "规则＋AI" : sourceBadge.shortLabel === "AI" ? "大模型" : "本地规则"}
                 {problem.sourceRelationLabel ? ` · ${problem.sourceRelationLabel}` : ""}
               </span>
             ) : null}
@@ -399,6 +401,7 @@ export function IssueCard({
           {displayLeadText}
         </p>
       ) : null}
+      <FindingSourceDetails problem={problem} decisions={workflowRecord?.member_decisions} />
       {blankNotes.length > 0 ? (
         <details className="mb-3 rounded-md border border-border bg-surface-50 px-2.5 py-1.5 text-xs text-slate-600">
           <summary className="cursor-pointer font-medium text-slate-700">

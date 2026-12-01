@@ -111,7 +111,7 @@ export default function ProblemSidebar({
                         : "bg-purple-50 text-purple-600"
                     )}
                   >
-                    {problem.category === "AI 智能分析" ? "AI 审查" : "本地规则"}
+                    {problem.commonSourceDetails?.length ? "规则＋AI" : problem.category === "AI 智能分析" ? "AI 审查" : "本地规则"}
                   </span>
                   <span
                     className={cn(
