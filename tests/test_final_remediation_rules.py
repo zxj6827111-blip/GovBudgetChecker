@@ -338,3 +338,42 @@ def test_deadline_during_specialty_retry_keeps_first_attempt_findings(monkeypatc
         (SPECIALTIES[0], 2), (SPECIALTIES[1], 0),
     ]
     assert unstarted and all(unit["outcome"]["attempts"] == 0 for unit in unstarted)
+
+
+def test_resume_keeps_distinct_edits_on_the_same_quote(tmp_path, monkeypatch):
+    import asyncio
+    import hashlib
+
+    from src.engine.ai.audit_prompts import SPECIALTIES
+    from src.engine.ai.extractor_client import AuditOutcome
+    from src.schemas.issues import AnalysisConfig, JobContext
+    from src.services.ai_findings import AIFindingsService
+    from src.services.ai_window_builder import final_audit_plan
+
+    path = tmp_path / "replay.pdf"
+    path.write_bytes(b"same report")
+    quote = "补助补助支出决算情。"
+    full, offsets, [window] = final_audit_plan([quote])
+    service = AIFindingsService(AnalysisConfig())
+    context = JobContext(job_id="same-report", pdf_path=str(path), page_texts=[quote], pages=1)
+    first = {"problem_type": "grammar", "quote": quote, "span": [0, len(quote)], "confidence": .95,
+             "page": 1, "severity": "low", "suggestion": "删除重复的“补助”。"}
+    second = {**first, "suggestion": "在“决算情”后补“况”。"}
+    kept = service._convert_semantic_issues_to_items([first], context, offsets)[0].model_dump(mode="json")
+    previous = {
+        "pdf_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        "ai_issues": [kept],
+        "coverage": {
+            "planned_calls": 2, "succeeded_calls": 1, "windows": [window.to_dict(full)],
+            "failed_units": [{"specialty": SPECIALTIES[1], "window_id": 0, "status": "partial", "attempts": 1}],
+        },
+    }
+
+    async def complete(*args, **kwargs):
+        return AuditOutcome(status="ok", specialty=SPECIALTIES[1], issues=[dict(first), dict(second)])
+
+    monkeypatch.setattr(service.ai_client, "audit_specialty_once", complete)
+    result = asyncio.run(service.resume_failed_units(context, previous))
+    assert result["ai_issues"][0] == kept
+    assert len(result["ai_issues"]) == 2
+    assert "况" in result["ai_issues"][1]["suggestion"]

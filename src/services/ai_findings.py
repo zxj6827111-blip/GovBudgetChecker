@@ -197,7 +197,7 @@ class AIFindingsService:
                         issue["audit_origin"] = dict(result.get("origin") or {})
                 semantic_issues.extend(window_issues)
             before_dedupe = len(semantic_issues)
-            semantic_issues = self._dedupe_semantic_issues(semantic_issues)
+            semantic_issues = self._dedupe_semantic_issues(semantic_issues, require_same_edit=self._final_audit)
             
             # 转换为IssueItem格式，传入页码偏移量
             issues = self._convert_semantic_issues_to_items(semantic_issues, context, page_offsets)
@@ -312,7 +312,7 @@ class AIFindingsService:
 
             page, quote = literal_evidence(item)
             return (saved_problem_kind(item), page, normalized(quote),
-                    *(normalized(item.get(field)) for field in ("expected", "actual", "difference")))
+                    *(normalized(item.get(field)) for field in ("expected", "actual", "difference", "suggestion")))
 
         keys = {item_key(item) for item in retained}
         pending, resumed = [], []
@@ -342,7 +342,7 @@ class AIFindingsService:
                 self._shift_issue_span(issue, window.start, len(all_text))
                 self._map_evidence_pair_pages(issue, window)
             additions = self._convert_semantic_issues_to_items(
-                self._dedupe_semantic_issues(outcome.issues), context, offsets
+                self._dedupe_semantic_issues(outcome.issues, require_same_edit=True), context, offsets
             )
             from src.services.final_ai_noise import FinalNoiseReview
 
@@ -1537,11 +1537,13 @@ class AIFindingsService:
             end = min(end, total_len)
         issue["span"] = [start, end]
 
-    def _dedupe_semantic_issues(self, semantic_issues: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    def _dedupe_semantic_issues(
+        self, semantic_issues: List[Dict[str, Any]], *, require_same_edit: bool = False,
+    ) -> List[Dict[str, Any]]:
         """Merge overlapping-window duplicates while preserving every evidence origin.
 
         合并条件：同一逐字引文、同一问题类型（generic 可与具体类型合并）、且 span
-        重叠或落在同一页。不同位置只在文字相似时不合并，避免吞掉真实问题。
+        重叠或落在同一页。决算还要求整改动作一致，同一引句的不同改动各自留存。
         """
         merged: List[Dict[str, Any]] = []
         for issue in semantic_issues:
@@ -1558,6 +1560,8 @@ class AIFindingsService:
                     existing.get("problem_type") or existing.get("type") or "generic"
                 )
                 if existing_type != issue_type and "generic" not in {existing_type, issue_type}:
+                    continue
+                if require_same_edit and self._norm_text(existing.get("suggestion")) != self._norm_text(issue.get("suggestion")):
                     continue
                 if any(existing.get(field) and issue.get(field)
                        and self._norm_text(existing[field]) != self._norm_text(issue[field])
