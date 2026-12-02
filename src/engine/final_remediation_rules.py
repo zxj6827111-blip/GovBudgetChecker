@@ -449,10 +449,13 @@ class N10_FunctionCodes(Rule):
         for page, title, code, segments, name, ref in rows:
             level_ok = bool(re.fullmatch(rf"2\d{{{2 * len(segments)}}}", code))
             expected = CLASS_NAMES.get(code)
-            if level_ok and (not expected or name == expected):
+            if level_ok and (len(code) != 3 or name == expected):
                 continue
+            missing = level_ok and (expected is None or name not in CLASS_CODES)
             mirrors = [row[5] for row in rows if row[0] != page and row[2] == code and row[4] == expected]
-            if not level_ok:
+            if missing:
+                message = f"《{title}》类级科目“{code} {name}”不在限定映射中，请人工核定原件编码和类名。"
+            elif not level_ok:
                 message = f"《{title}》功能分类编码“{' '.join(segments)} {name}”格式不符，请逐级核对原表。"
             else:
                 message = (f"《{title}》类级科目“{code} {name}”与许可名称“{expected}”不符。"
@@ -462,7 +465,7 @@ class N10_FunctionCodes(Rule):
                 message, {"page": page, "table": title, "subject_code": code, "subject_name": name,
                           "expected_class_name": expected, "table_refs": [ref, *mirrors],
                           "remediation_rule_version": VERSION},
-                evidence_text=ref["span"],
+                severity="manual_review" if missing else None, evidence_text=ref["span"],
             ))
         return issues
 

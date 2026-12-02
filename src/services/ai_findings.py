@@ -315,6 +315,11 @@ class AIFindingsService:
             if key in seen_units or key[0] not in windows or key[1] not in SPECIALTIES:
                 raise ValueError("续跑回执重复或未指向合法专业窗口")
             seen_units.add(key)
+        planned = int(old_coverage.get("planned_calls") or 0)
+        previous_succeeded = int(old_coverage.get("succeeded_calls") or 0)
+        if (planned != len(windows) * len(SPECIALTIES) or not 0 <= previous_succeeded <= planned
+                or len(seen_units) + previous_succeeded != planned):
+            raise ValueError("续跑历史回执与已计划专业数量不一致")
         for unit in old_coverage.get("failed_units") or []:
             window = windows[unit["window_id"]]
             specialty = unit["specialty"]
@@ -353,10 +358,9 @@ class AIFindingsService:
                 pending.append({**unit, "status": outcome.status, "attempts": int(unit.get("attempts") or 1) + 1,
                                 "rejection_reasons": dict(outcome.rejection_reasons)})
         # 旧窗口如有失读范围，补齐一个专业也不能标整份完成。
-        succeeded = int(old_coverage.get("succeeded_calls") or 0) + sum(
+        succeeded = previous_succeeded + sum(
             row["resume"]["status"] in {"ok", "empty"} for row in resumed
         )
-        planned = int(old_coverage.get("planned_calls") or 0)
         complete = bool(planned and succeeded == planned and not pending and not old_coverage.get("uncovered_ranges"))
         return {"pdf_sha256": actual_hash, "original_ai_count": len(previous.get("ai_issues") or []),
                 "ai_issues": retained, "resumed_units": resumed,

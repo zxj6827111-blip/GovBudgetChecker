@@ -98,6 +98,7 @@ def replay(root, frozen, output, rules_only, targets, recorded_ai, compare, stru
     )
 
     code_revision = revision()
+    comparison_rules_only = bool(compare and read_json(compare / "run.json").get("rules_only"))
     counts = Counter()
     failures = []
     results = {}
@@ -185,7 +186,10 @@ def replay(root, frozen, output, rules_only, targets, recorded_ai, compare, stru
                 def key(row):
                     return row["rule_id"], (row.get("location") or {}).get("page")
 
-                old_counts, new_counts = Counter(map(key, before)), Counter(map(key, payload["findings"]))
+                comparable = [row for row in payload["findings"]
+                              if not comparison_rules_only or row["rule_id"].startswith("N-")
+                              or row["rule_id"] in {"CMM-020", "CMM-022", "V33-005"}]
+                old_counts, new_counts = Counter(map(key, before)), Counter(map(key, comparable))
                 additions = [(rid, page, count) for (rid, page), count in (new_counts - old_counts).items()]
                 removed = [(rid, page, count) for (rid, page), count in (old_counts - new_counts).items()]
                 if additions or removed:
@@ -216,6 +220,8 @@ def replay(root, frozen, output, rules_only, targets, recorded_ai, compare, stru
     write_json(output / "run.json", {
         "revision": code_revision, "entry": "src.engine.pipeline.build_issues_payload",
         "rules_only": rules_only, "recorded_ai_only": recorded_ai,
+        "prior_replay_revision": read_json(compare / "run.json").get("revision") if compare else None,
+        "prior_replay_rules_only": comparison_rules_only,
         "structured_fact_contexts": fact_contexts, "artifact_errors": artifact_errors,
         "documents_completed": len(results), "failures": failures,
         "rules": dict(counts), "scan_rows_matched": sum(bool(row["candidate"]) for row in comparisons),
@@ -235,7 +241,8 @@ def write_cohort_replay(frozen, output, by_job):
         quote = normalized(row["quote"])
         if row["rule_id"].startswith("AI-TEXT") and "专业活动及辅助活动之外" in quote:
             pool = definitions
-        elif "跨段" in (row["check_item"] + row["title"]) and "。" not in row["quote"]:
+        elif ("增减原因" not in row["check_item"] and "跨段" in (row["check_item"] + row["title"])
+              and "。" not in row["quote"]):
             pool = fragments
         else:
             continue

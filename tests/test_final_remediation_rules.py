@@ -196,3 +196,22 @@ def test_final_window_plan_covers_long_text_without_truncating_at_legacy_limit()
     assert all(len(window.text) <= 24000 for window in windows)
     assert not uncovered_ranges(windows, len(full))
     assert {page for window in windows for page in window.pages} == set(range(1, len(pages) + 1))
+
+
+def test_final_specialty_retry_preserves_valid_part_of_partial_response():
+    import asyncio
+    from unittest.mock import patch
+
+    from src.engine.ai.extractor_client import AuditOutcome, ExtractorClient, ExtractorConfig
+
+    first = AuditOutcome(status="partial", issues=[{"quote": "有效原文"}],
+                         rejection_reasons={"quote_not_in_window": 1}, attempts_log=[{"attempt": 1}])
+    second = AuditOutcome(status="empty", attempts_log=[{"attempt": 2}], calls=[{"status": "empty"}])
+    client = ExtractorClient(ExtractorConfig(enabled=True, recover_incomplete_audit=True,
+                                            specialty_retries=1, specialty_retry_delay=0))
+    with patch.object(client, "_run_direct_specialty", side_effect=[first, second]) as run:
+        result = asyncio.run(client._run_direct_specialty_with_retry("全文页段", "", "narrative_consistency"))
+    assert result.status == "ok"
+    assert result.issues == first.issues
+    assert result.calls[0]["first_rejection_reasons"] == {"quote_not_in_window": 1}
+    assert [call.args[2] for call in run.call_args_list] == ["narrative_consistency"] * 2

@@ -59,10 +59,10 @@ def _ai_quotes(ai):
             yield ref.get("physical_page") or ref.get("page"), ref.get("quote") or ref.get("text")
 
 
-def _bound_quotes(ai, pages, digest):
+def _bound_quotes(ai, pages, digest, *, min_chars=8):
     # 页内引文必须独立唯一，纯数字或模型自称的坐标不参与找格。
     for page, quote in _ai_quotes(ai):
-        if len(_compact(quote)) < 8:
+        if len(_compact(quote)) < min_chars:
             continue
         span = _native_span(quote, page, pages, digest)
         if span is not None:
@@ -472,9 +472,9 @@ def compile_grouping(payload, source_pdf: Path):
         for aid, ai in ai_items.items():
             if any(ref.get("file_hash") not in (None, "", digest) for ref in ai.get("evidence") or []):
                 continue
-            bounds = list(_bound_quotes(ai, pages, digest))
-            bound_by_ai[aid] = {ref["source_block_id"]: ref for ref in bounds}
             kind = _ai_review_kind(ai)
+            bounds = list(_bound_quotes(ai, pages, digest, min_chars=3 if kind == "proofed_text_edit" else 8))
+            bound_by_ai[aid] = {ref["source_block_id"]: ref for ref in bounds}
             for rule in rules_by_kind.get(kind, []):
                 if kind == "report_year":
                     proof = _report_year(rule, ai, year, bounds, pages, digest)
