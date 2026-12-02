@@ -87,3 +87,56 @@ def test_current_asset_year_ignores_explicit_comparison():
     [issue] = N11_CurrentAssetYear().apply(document(section + comparison + claim))
     assert issue.location["reported_year"] == 2024
     assert comparison not in issue.evidence_text
+
+
+def test_fixed_spelling_requires_context_and_keeps_separate_source_occurrences():
+    from src.engine.final_text_remediation import N08_FixedSpelling, N09_TemplateResidue
+
+    doc = document("公务用车支出增加的主要原因是公用用车加油及维修增加。"
+                   "《公用用车加油》是引用标题。根据实际工作实际情况支出。"
+                   "另一个项目也根据实际工作实际情况支出。设置设备。")
+    [typo] = N08_FixedSpelling().apply(doc)
+    assert typo.location["remediation_edit"]["replacement"] == "公务用车加油"
+    template = N09_TemplateResidue().apply(doc)
+    assert len(template) == 2
+    assert template[0].location["pos"] != template[1].location["pos"]
+
+
+def test_whitelist_uses_original_complete_definition_and_keeps_missing_content():
+    from src.services.final_ai_noise import FinalNoiseReview, STANDARD_DEFINITION
+
+    original = STANDARD_DEFINITION.replace(":", "：")
+    issue = {"id": "ai-one", "rule_id": "AI-TEXT-001", "tags": ["文字规范", "missing_char"],
+             "evidence": [{"page": 2, "quote": "在专业活动及辅助活动之外"}],
+             "suggestion": "建议改为“在专业业务活动及其辅助活动之外”。"}
+    main = ["2025年度单位决算", f"第四部分 名词解释\n九、{original}"]
+    assert FinalNoiseReview(main).action(issue)[0] == "suppress"
+    split = ["第四部分 名词解释\n九、经营支出：指事业单位在专业活动", "及辅助活动之外开展非独立核算经营活动发生的支出。"]
+    full_quote = {**issue, "evidence": [{"page": 2, "quote": original}]}
+    assert FinalNoiseReview(split).action(full_quote)[0] == "suppress"
+
+    incomplete = [main[0], main[1].replace("及辅助活动", "")]
+    real = {**issue, "evidence": [{"page": 2, "quote": "在专业活动之外"}],
+            "suggestion": "补充辅助活动口径。"}
+    assert FinalNoiseReview(incomplete).action(real)[0] == "keep"
+    unrelated = {**issue, "suggestion": "改为“指行政单位在专业业务活动及其辅助活动之外开展”。"}
+    assert FinalNoiseReview(main).action(unrelated)[0] == "keep"
+
+
+def test_two_qualified_endpoints_and_same_quote_duplicate_rules():
+    from src.services.final_ai_noise import FinalNoiseReview
+
+    values = ["2025年公务接待费决算0.30万元。", "2025年公务接待费决算0.31万元。"]
+    review = FinalNoiseReview(values)
+    issue = {"id": "ai-a", "tags": ["cross_section_conflict"], "severity": "high",
+             "suggestion": "核对公务接待费。", "evidence": [{"page": 1, "quote": values[0]}]}
+    assert review.action(issue)[0] == "manual_review"
+    issue["location"] = {"evidence_pairs": [
+        {"page": page, "quote": quote, "table_or_section": "三公经费决算数"}
+        for page, quote in enumerate(values, 1)]}
+    assert review.action(issue)[0] == "keep"
+    same = {**issue, "id": "ai-b"}
+    another = {**issue, "id": "ai-c", "suggestion": "核对分项资金范围。"}
+    kept, ledger = review.apply([issue, same, another])
+    assert [item["id"] for item in kept] == ["ai-a", "ai-c"]
+    assert ledger[0]["representative_id"] == "ai-a"

@@ -79,7 +79,7 @@ def freeze(root, source, output):
     })
 
 
-def replay(root, frozen, output, rules_only, targets):
+def replay(root, frozen, output, rules_only, targets, recorded_ai, compare):
     import pdfplumber
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -87,10 +87,19 @@ def replay(root, frozen, output, rules_only, targets):
     from src.engine.rule_registry import select_rules
     from src.services.pdf_page_extract import extract_tables_from_page, extract_visible_text_from_page
 
+    from src.services.evidence_guard import apply_evidence_completeness
+    from src.services.final_ai_noise import FinalNoiseReview
+    from src.services.review_source_grouping import compile_grouping, grouped_result
+    from src.services.rule_source_binding import (
+        bind_ai_literal_sources, bind_rule_sources, verify_bound_ai_locations, verify_bound_rule_locations,
+    )
+
     code_revision = revision()
     counts = Counter()
     failures = []
     results = {}
+    differences = []
+    recorded_findings = {}
     rules = [rule for rule in select_rules("final")
              if rule.code.startswith("N-") or rule.code in {"CMM-020", "CMM-022", "V33-005"}] if rules_only else None
     for item in read_json(frozen / "identities.json"):
@@ -113,6 +122,52 @@ def replay(root, frozen, output, rules_only, targets):
                 "elapsed_s": round(time.monotonic() - start, 3),
                 "findings": result["issues"]["all"], "outcomes": result["rule_execution_summary"],
             }
+            if recorded_ai:
+                old = read_json(frozen / "old" / f"{job}.json")
+                old_pages, old_tables = pages, tables
+                if item["historical_pdf_sha256"] != item["pdf_sha256"]:
+                    historical_path = root / item["historical_pdf"]
+                    if fingerprint(historical_path) != item["historical_pdf_sha256"]:
+                        raise ValueError("历史运行输入指纹不一致")
+                    with pdfplumber.open(historical_path) as historical:
+                        old_pages = [extract_visible_text_from_page(page) for page in historical.pages]
+                    old_tables = []
+                retained, decisions = FinalNoiseReview(old_pages, old_tables).apply(old["ai_issues"])
+                payload["recorded_ai_changes"] = decisions
+                payload["recorded_ai_retained"] = len(retained)
+                recorded_findings[job] = (old["ai_issues"], decisions)
+                compatible = item["historical_pdf_sha256"] == item["pdf_sha256"]
+                payload["recorded_ai_compatible_with_public_pdf"] = compatible
+                joined = {
+                    "rule_findings": payload["findings"], "ai_findings": retained if compatible else [],
+                    "merged": {"merged_ids": [row["id"] for row in payload["findings"]],
+                               "candidate_issue_ids": [row["id"] for row in retained] if compatible else []},
+                }
+                bind_rule_sources(joined, page_texts=pages, source_file_hash=item["pdf_sha256"])
+                bind_ai_literal_sources(joined, page_texts=pages, source_file_hash=item["pdf_sha256"])
+                verify_bound_rule_locations(joined, source_pdf_path=str(pdf_path))
+                verify_bound_ai_locations(joined, source_pdf_path=str(pdf_path))
+                payload["evidence"] = apply_evidence_completeness(
+                    joined, document_page_count=len(pages), page_texts=pages,
+                    source_file_hash=item["pdf_sha256"], source_pdf_path=str(pdf_path),
+                )
+                grouping = compile_grouping({
+                    "report_kind": "final", "fiscal_year": item["fiscal_year"], "result": joined,
+                    "job_id": job, "analysis_revision": code_revision,
+                }, pdf_path)
+                projected = grouped_result(joined, grouping)
+                payload["grouping"] = grouping
+                payload["review_projection"] = projected if grouping else None
+            if compare:
+                before = read_json(compare / f"{job}.json")["findings"]
+                def key(row):
+                    return row["rule_id"], (row.get("location") or {}).get("page")
+
+                old_counts, new_counts = Counter(map(key, before)), Counter(map(key, payload["findings"]))
+                additions = [(rid, page, count) for (rid, page), count in (new_counts - old_counts).items()]
+                removed = [(rid, page, count) for (rid, page), count in (old_counts - new_counts).items()]
+                if additions or removed:
+                    differences.append({"job": job, "added": additions, "removed": removed})
             write_json(output / f"{job}.json", payload)
             results[job] = payload
             counts.update(row["rule_id"] for row in payload["findings"])
@@ -132,13 +187,45 @@ def replay(root, frozen, output, rules_only, targets):
                    {item.get("page"), (item.get("location") or {}).get("page")}]
         comparisons.append({"baseline_scan": row, "candidate": matches})
     write_json(output / "p0_comparisons.json", comparisons)
+    if compare:
+        write_json(output / "stage_diff.json", differences)
+    if recorded_ai:
+        write_cohort_replay(frozen, output, recorded_findings)
     write_json(output / "run.json", {
         "revision": code_revision, "entry": "src.engine.pipeline.build_issues_payload",
-        "rules_only": rules_only, "documents_completed": len(results), "failures": failures,
+        "rules_only": rules_only, "recorded_ai_only": recorded_ai, "documents_completed": len(results), "failures": failures,
         "rules": dict(counts), "scan_rows_matched": sum(bool(row["candidate"]) for row in comparisons),
         "scan_rows_attempted": len(comparisons),
         "sum_local_extraction_rules_s": round(sum(row["elapsed_s"] for row in results.values()), 3),
     })
+
+
+def write_cohort_replay(frozen, output, by_job):
+    from src.services.final_ai_noise import literal_evidence, normalized
+    from src.services.ai_issue_interpreter import saved_problem_kind
+
+    with (frozen / "ai_only.csv").open(encoding="utf-8-sig", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    definitions, fragments = [], []
+    for line, row in enumerate(rows, 2):
+        quote = normalized(row["quote"])
+        if row["rule_id"].startswith("AI-TEXT") and "专业活动及辅助活动之外" in quote:
+            pool = definitions
+        elif "跨段" in (row["check_item"] + row["title"]) and "。" not in row["quote"]:
+            pool = fragments
+        else:
+            continue
+        if row["job"] not in by_job:
+            continue
+        source, decisions = by_job[row["job"]]
+        indexed = [item for item in source if item["rule_id"] == row["rule_id"]
+                   and str(literal_evidence(item)[0]) == row["page"]
+                   and normalized(literal_evidence(item)[1]) == quote]
+        all_ids = {item["id"] for item in indexed}
+        actions = [decision for decision in decisions if decision["id"] in all_ids]
+        pool.append({"baseline_csv_row": line, **row, "source_ids": sorted(all_ids),
+                     "source_category": [saved_problem_kind(item) for item in indexed], "decisions": actions})
+    write_json(output / "p1_cohorts.json", {"standard_definitions": definitions, "fragment_candidates": fragments})
 
 
 def main():
@@ -149,6 +236,8 @@ def main():
     parser.add_argument("--frozen", type=Path)
     parser.add_argument("--p0-only", action="store_true")
     parser.add_argument("--job", action="append", default=[])
+    parser.add_argument("--recorded-ai", action="store_true")
+    parser.add_argument("--compare", type=Path)
     args = parser.parse_args()
     if (args.source is None) == (args.frozen is None):
         parser.error("须指定 --source 或 --frozen")
@@ -156,7 +245,7 @@ def main():
     if args.source:
         freeze(args.root.resolve(), args.source.resolve(), args.output.resolve())
     else:
-        replay(args.root.resolve(), args.frozen.resolve(), args.output.resolve(), args.p0_only, args.job)
+        replay(args.root.resolve(), args.frozen.resolve(), args.output.resolve(), args.p0_only, args.job, args.recorded_ai, args.compare)
 
 
 if __name__ == "__main__":

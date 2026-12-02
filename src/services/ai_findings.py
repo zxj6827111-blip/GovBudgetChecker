@@ -185,6 +185,15 @@ class AIFindingsService:
             # 转换为IssueItem格式，传入页码偏移量
             issues = self._convert_semantic_issues_to_items(semantic_issues, context, page_offsets)
             issues = self._populate_bbox_hints(issues, context)
+            noise_decisions = []
+            from src.services.document_profile_resolver import resolve_report_kind_from_path
+            if resolve_report_kind_from_path(context.pdf_path, page_texts) == "final":
+                from src.services.final_ai_noise import FinalNoiseReview
+
+                reviewed, noise_decisions = FinalNoiseReview(page_texts, context.page_tables).apply(
+                    [item.model_dump(mode="json") for item in issues]
+                )
+                issues = [IssueItem.model_validate(item) for item in reviewed]
             self.ai_coverage = self._build_coverage(
                 all_text=all_text,
                 page_offsets=page_offsets,
@@ -200,6 +209,9 @@ class AIFindingsService:
                 final_candidates=len(issues),
             )
             
+            if noise_decisions:
+                self.audit_diagnostics["final_noise_review"] = noise_decisions
+
             elapsed = time.time() - start_time
             logger.info(f"AI分析完成: job_id={context.job_id}, issues={len(issues)}, elapsed={elapsed:.2f}s")
             
@@ -1316,6 +1328,10 @@ class AIFindingsService:
                     existing.get("problem_type") or existing.get("type") or "generic"
                 )
                 if existing_type != issue_type and "generic" not in {existing_type, issue_type}:
+                    continue
+                if any(existing.get(field) and issue.get(field)
+                       and self._norm_text(existing[field]) != self._norm_text(issue[field])
+                       for field in ("actual", "expected", "difference", "relation_id")):
                     continue
                 target = existing
                 break

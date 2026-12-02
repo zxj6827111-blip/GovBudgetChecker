@@ -58,7 +58,8 @@ def text_issue(rule, text, begin, end, message, *, evidence=(), missing=(), **de
     if not refs:
         return None
     return rule._issue(
-        message, {"page": refs[0]["page"], "table_refs": [*refs, *evidence],
+        message, {"page": refs[0]["page"], "pos": text.positions[begin] - text.pages[refs[0]["page"] - 1][0],
+                  "table_refs": [*refs, *evidence],
                   "remediation_rule_version": VERSION, "missing": list(missing), **details},
         severity="manual_review" if missing else None,
         evidence_text=refs[0]["span"],

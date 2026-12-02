@@ -16,7 +16,7 @@ from src.services.rule_source_binding import _indexed_text, _native_span
 from src.services.text_source_relations import _verified_spans
 
 POLICY = "final-review-sources-v1"
-MATCHER_VERSION = 3
+MATCHER_VERSION = 4
 MAP_KEY = "review_source_grouping"
 _BASIC = "一般公共预算财政拨款基本支出决算表"
 _THREE = "财政拨款“三公”经费支出决算表"
@@ -25,6 +25,9 @@ _KIND_BY_RULE = {
     "CMM-012": "report_year",
     "V33-CROSS-SAN-GONG-ECON": "cross_table",
     "CMM-007": "year_on_year",
+    "N-07": "proofed_text_edit",
+    "N-08": "proofed_text_edit",
+    "N-09": "proofed_text_edit",
 }
 _KIND_BY_AI = {
     "document_kind_mismatch": "report_year",
@@ -77,6 +80,8 @@ def _year_claim(value):
 
 def _ai_review_kind(ai):
     kind = saved_problem_kind(ai)
+    if kind in {"text_error", "placeholder_residue", "duplicate_text", "code_subject_mismatch"}:
+        return "proofed_text_edit"
     if kind and kind != "generic":
         return _KIND_BY_AI.get(kind)
     # 早期发现未必携带类型；保留原有入口，所有入口仍须通过同一组原件核验。
@@ -380,6 +385,33 @@ def _verified_rule(item):
             and verification.get("source_identity_complete") is True)
 
 
+def _verified_text_edit(rule, ai, bounds, pages, digest):
+    edit = (rule.get("location") or {}).get("remediation_edit") or {}
+    original, replacement = (_compact(edit.get(field)) for field in ("original", "replacement"))
+    if len(original) < 3 or not replacement:
+        return None
+    proposed = _compact(_claim(ai, "expected"))
+    advice = _compact(ai.get("suggestion"))
+    if not proposed and not re.search(rf"(?:改为|应为|更正为|修正为){re.escape(replacement)}", advice):
+        return None
+    if proposed and proposed != replacement:
+        return None
+
+    # 两来源必须共同覆盖原页同一次出现的错词，规则的其他表页是佐证。
+    for page, offset, quote, offsets in _verified_spans(rule, pages, digest):
+        if page != (rule.get("page_number") or (rule.get("location") or {}).get("page")):
+            continue
+        positions = list(re.finditer(re.escape(original), quote))
+        if len(positions) != 1:
+            continue
+        match = positions[0]
+        begin, end = offset + offsets[match.start()], offset + offsets[match.end() - 1] + 1
+        if any(_within(bound, page, begin, end) for bound in bounds):
+            return {"page": page, "original": original, "replacement": replacement,
+                    "message": rule.get("message"), "suggestion": f"将“{original}”改为“{replacement}”。"}
+    return None
+
+
 def compile_grouping(payload, source_pdf: Path):
     """读取同一份 PDF 和已保存的结果。返回提案，不修改原件或分析结果。"""
     import pdfplumber
@@ -418,6 +450,8 @@ def compile_grouping(payload, source_pdf: Path):
                     proof = _cross_table(rule, ai, year, bounds, pages, digest, pdf)
                 elif kind == "year_on_year":
                     proof = _year_on_year(rule, ai, year, bounds, pages, digest)
+                elif kind == "proofed_text_edit":
+                    proof = _verified_text_edit(rule, ai, bounds, pages, digest)
                 else:
                     continue
                 if proof:
