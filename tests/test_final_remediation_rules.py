@@ -215,3 +215,15 @@ def test_final_specialty_retry_preserves_valid_part_of_partial_response():
     assert result.issues == first.issues
     assert result.calls[0]["first_rejection_reasons"] == {"quote_not_in_window": 1}
     assert [call.args[2] for call in run.call_args_list] == ["narrative_consistency"] * 2
+
+
+def test_main_heading_wrap_does_not_hide_child_chapters():
+    from src.engine.final_sections import final_headings
+
+    for title in ("2025 年度部门决算情\n况说明", "2025 年度决\n算情况说明",
+                  "2025 年\n度决算情况说明", "2025 年度\n单位决算情况说明"):
+        headings = final_headings([
+            "2025年度决算",
+            f"第三部分 甲单位 {title}\n七、财政拨款“三公”经费支出决算情况说明\n本年无三公支出。",
+        ])
+        assert [heading.kind for heading in headings] == ["part_three", "three_public"]

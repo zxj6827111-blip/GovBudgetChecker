@@ -103,8 +103,8 @@ def section_sample(root, identities):
         "capital": r"国有资本经营预算财政拨款(?:收入)?支出决算情况说明",
     }
     order = {MISPLACED: 0, NORMAL: 1}
-    ordered = sorted(identities, key=lambda row: (order.get(row["job_id"], 2), row["job_id"]))[:30]
-    results = []
+    ordered = sorted(identities, key=lambda row: (order.get(row["job_id"], 2), row["job_id"]))
+    results, excluded = [], []
     for row in ordered:
         pdf = root / row["pdf"]
         mirror = {}
@@ -116,6 +116,10 @@ def section_sample(root, identities):
                 for kind, label in reference_labels.items():
                     if re.search(label, compact):
                         mirror.setdefault(kind, []).append(idx)
+        if len(mirror) != len(reference_labels):
+            excluded.append({"job": row["job_id"], "organization": row["organization"],
+                             "reference_extractor_pages": mirror})
+            continue
         candidate = {heading.kind: heading for heading in final_headings(texts(pdf))}
         for kind, next_kind in [("three_public", "gov_fund"), ("gov_fund", "capital"),
                                 ("capital", "performance")]:
@@ -129,9 +133,12 @@ def section_sample(root, identities):
                 "candidate_end_at_next_heading": next_source.page if next_source else None,
                 "candidate_range": [source.start, source.end] if source else None, "comparison": status,
             })
+        if len(results) >= 30 * len(reference_labels):
+            break
     return {"metric": "双 PDF 提取器标题页一致性，不代替人工标题与节末标注",
-            "sample_documents": len(ordered), "counts": dict(Counter(row["comparison"] for row in results)),
-            "rows": results}
+            "sample_documents": len({row["job"] for row in results}),
+            "counts": dict(Counter(row["comparison"] for row in results)),
+            "excluded_no_three_sections": excluded, "rows": results}
 
 
 def run(root, frozen, output):

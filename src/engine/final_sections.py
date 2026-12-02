@@ -46,23 +46,32 @@ def final_headings(pages):
         for entry in sorted([*_PART.finditer(content), *_MAIN.finditer(content)], key=lambda m: m.start()):
             if entry.re is _PART:
                 part = entry[1]
-                tail = re.match(r"\r?\n[ \t]*([^\r\n]{0,40})", content[entry.end():])
-                continuation = tail[1] if tail else ""
-                heading = entry[0] + (" " + continuation if re.search(
-                    r"^(?:20\d{2}\s*年|决算(?:情况)?说明|明\s*$)", continuation.strip()) else "")
-                raw = re.sub(r"\s+", "", heading)
+                original = entry[0].strip()
+                suffixes = {"二": r"决算表", "三": r"决算(?:情况)?说明", "四": r"名词解释"}
+                marker = suffixes.get(part)
+                tail = re.match(r"\r?\n[ \t]*([^\r\n]{1,40})", content[entry.end():])
+                raw = re.sub(r"\s+", "", original)
+                body = cursor + entry.end()
+                heading = original
+                if marker and tail and not re.search(marker + r"$", raw):
+                    continuation = re.sub(r"\s+", "", tail[1])
+                    if re.search(marker + r"$", raw + continuation) and not re.match(
+                        r"[一二三四五六七八九十]+、|第[一二三四]部分", continuation
+                    ):
+                        heading += " " + tail[1].strip()
+                        body += tail.end()
+                        raw += continuation
                 if part == "三" and re.search(r"决算(?:情况)?说明", raw):
                     # 目录续页允许带“第三部分”，正文应在实际决算表后。
                     if not found_body:
                         records = [row for row in records if row[0] == "part_two"]
                     in_body = found_body = True
-                    records.append(("part_three", heading.strip(), page, cursor + entry.start(),
-                                    cursor + entry.end() + (tail.end() if tail and heading != entry[0] else 0)))
+                    records.append(("part_three", heading, page, cursor + entry.start(), body))
                 elif part == "四" and "名词解释" in raw and in_body:
                     in_body = False
-                    records.append(("glossary", entry[0].strip(), page, cursor + entry.start(), cursor + entry.end()))
+                    records.append(("glossary", heading, page, cursor + entry.start(), body))
                 elif part == "二" and "决算表" in raw and not in_body:
-                    records.append(("part_two", entry[0].strip(), page, cursor + entry.start(), cursor + entry.end()))
+                    records.append(("part_two", heading, page, cursor + entry.start(), body))
                 continue
             if not in_body or entry[1] not in _BODY_HEADS:
                 continue
