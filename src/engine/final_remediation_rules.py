@@ -26,7 +26,7 @@ CLASS_NAMES = {
     "215": "资源勘探工业信息等支出", "216": "商业服务业等支出", "217": "金融支出",
     "219": "援助其他地区支出", "220": "自然资源海洋气象等支出", "221": "住房保障支出",
     "222": "粮油物资储备支出", "224": "灾害防治及应急管理支出",
-    "231": "债务付息支出", "232": "债务发行费用支出",
+    "231": "债务还本支出", "232": "债务付息支出", "233": "债务发行费用支出",
 }
 CLASS_CODES = {name: code for code, name in CLASS_NAMES.items()}
 
@@ -170,6 +170,35 @@ _RESERVE = re.compile(
 )
 _PROC_TOTAL = re.compile(rf"(?<!预留)政府采购(?:项目)?预算总(?:金额|额)(?:为|:)?{AMOUNT}")
 _PROC_CLAUSE = re.compile(r"政府采购(?:支出)?情况|政府采购(?:支出)?金额")
+_PROC_SCOPE = re.compile(
+    r"(?P<limited>不同口径|非财政拨款|非预算资金)|"
+    r"(?P<subunits>所属(?:各)?(?:预算)?单位|下属(?:预算)?单位)|(?P<own>本级|本单位|本部门)|"
+    r"(?P<fund>一般公共预算|政府性基金预算|国有资本经营预算|财政拨款|自有资金|专项资金)"
+)
+_PROC_ORG = re.compile(r"[\u4e00-\u9fff]{1,40}(?:单位|部门|人民政府|委员会|办公室|办事处|管理中心|学校|医院|局|馆)")
+
+
+def _procurement_scope(clause, report_year, cover, inherited=None):
+    years = {int(year) for year in re.findall(r"(20\d{2})年", clause)}
+    if ("上年度" in clause or "上年" in clause) and report_year is not None:
+        years.add(report_year - 1)
+    qualifiers = list(_PROC_SCOPE.finditer(clause))
+    subjects = {("本级" if m[0] == "本级" else "所属单位" if m["subunits"] else "报告主体")
+                for m in qualifiers if m["subunits"] or m["own"]}
+    if not subjects:
+        named_scope = re.sub(r"20\d{2}年度?|上年度?|本年度?|其中|上述|本年", "", clause)
+        org = _PROC_ORG.search(named_scope)
+        if org:
+            subjects.add("报告主体" if org[0] in cover else org[0])
+    funds = {m["fund"] for m in qualifiers if m["fund"]}
+    if report_year is None or any(m["limited"] for m in qualifiers):
+        return None
+    if funds - {"财政拨款"}:
+        funds.discard("财政拨款")
+    if len(years) > 1 or len(subjects) > 1 or len(funds) > 1:
+        return None
+    base = inherited or (report_year, "报告主体", "全部采购")
+    return (next(iter(years), base[0]), next(iter(subjects), base[1]), next(iter(funds), base[2]))
 
 
 class N01_ProcurementReserves(Rule):
@@ -178,34 +207,52 @@ class N01_ProcurementReserves(Rule):
 
     def apply(self, doc: Document) -> list[Issue]:
         text = final_text(doc)
+        year = cover_year(doc)
+        cover = compact(doc.page_texts[0]) if doc.page_texts else ""
         findings = []
         for reserve in re.finditer(r"[^。；]{0,75}面向(?:中小|小微)企业预留(?:的)?政府采购(?:项目)?预算[^。]{0,420}", text.compact):
             matches = list(_RESERVE.finditer(reserve[0]))
             # 段中不同期间或资金/主体范围可能各有一组预留，不互相填补。
             if not matches or len({m["group"] for m in matches}) != len(matches):
                 continue
-            year = cover_year(doc)
-            prefix = text.compact[max(0, reserve.start() - 10):reserve.end()]
-            years = set(re.findall(r"(20\d{2})年", prefix))
-            if len(years) > 1 or (years and year is not None and years != {str(year)}):
-                continue
+            prefix = text.compact[reserve.start():reserve.start() + matches[0].start()]
             context_start = max((m.start() for m in _PROC_CLAUSE.finditer(
                 text.compact, max(0, reserve.start() - 520), reserve.start())), default=reserve.start())
             if context_start == reserve.start() and not _PROC_CLAUSE.search(prefix):
                 continue
-            fields = {m["group"]: amount(m["value"], m["unit"]) for m in matches}
-            area = text.compact[context_start:reserve.start()]
+            area = text.compact[context_start:reserve.start() + matches[0].start()]
             budget_entries = list(_PROC_TOTAL.finditer(area))
+            fields, scopes = {}, {}
+            for index, match in enumerate(matches):
+                lead = reserve[0][matches[index - 1].end() if index else 0:match.start()]
+                inherited = scopes.get(matches[index - 1]["group"]) if index else None
+                if not index:
+                    prior_amount = list(_PROC_TOTAL.finditer(lead))
+                    if prior_amount:
+                        lead = lead[prior_amount[-1].end():]
+                # 并列预留可以省略同一句的主体、年度和资金范围。
+                scopes[match["group"]] = (
+                    _procurement_scope(lead, year, cover, inherited) if not index or inherited is not None else None
+                )
+                fields[match["group"]] = amount(match["value"], match["unit"])
             # 签约额、成交额、授予额均不进入总预算。
-            if len(budget_entries) == 1 and not re.search(r"不同口径|上年度|(?:所属|下属)单位", area):
+            if len(budget_entries) == 1:
                 m = budget_entries[0]
+                clause = re.split(r"[。；;]", area[:m.start()])[-1]
+                scopes["总预算"] = _procurement_scope(clause, year, cover)
                 fields["总预算"] = amount(m["value"], m["unit"])
             comparisons = []
+            missing_comparisons = []
             for child, limit in (("小微", "中小"), ("小微", "总预算"), ("中小", "总预算")):
                 a, b = fields.get(child), fields.get(limit)
-                if a is not None and b is not None and a - b > CENT:
+                scope = scopes.get(child)
+                if scope is None or scope[0] != year or scope != scopes.get(limit) or a is None or b is None:
+                    missing_comparisons.append(f"{child}与{limit}")
+                elif a - b > CENT:
                     comparisons.append({"value": child, "limit": limit, "difference_wan": display(a - b)})
             missing = [f"{name}同口径金额" for name in ("中小", "小微", "总预算") if fields.get(name) is None]
+            if missing_comparisons and not missing:
+                missing = [f"{name}的同年度、同主体、同资金范围" for name in missing_comparisons]
             if not comparisons and not missing:
                 continue
             msg = "政府采购预留超限：" + "；".join(
@@ -214,14 +261,16 @@ class N01_ProcurementReserves(Rule):
             first, last = matches[0], matches[-1]
             refs = []
             if budget_entries:
-                refs = text.refs(context_start + budget_entries[0].start(),
+                budget_start = area.rfind("。", 0, budget_entries[0].start()) + 1
+                refs = text.refs(context_start + budget_start,
                                  context_start + budget_entries[0].end(), "政府采购预算总额")
             finding = text_issue(
                 self, text, reserve.start() + first.start(), reserve.start() + last.end(),
-                msg + ("。缺少" + "、".join(missing) + "，请核采购预算台账。" if missing else "。"),
+                msg + ("。请补核" + "、".join(missing) + "及采购预算台账。" if missing else "。"),
                 evidence=refs, missing=missing if not comparisons else (),
-                missing_operands=missing, comparisons=comparisons,
+                missing_operands=missing, comparisons=comparisons, missing_comparisons=missing_comparisons,
                 amounts_wan={key: str(val) for key, val in fields.items() if val is not None},
+                operand_scopes=scopes,
                 tolerance_wan=str(CENT), fiscal_year=year,
             )
             if finding:
@@ -234,17 +283,30 @@ _TP_TOTAL = re.compile(
     r"[“\"]?三公[”\"]?经费(?:财政拨款)?支出决算(?:数)?(?:比|较|与)"
     r"(?P<prior>20\d{2}年度?|上年(?:度)?)(?:相比)?(?P<change>[^。；:;]{1,50})"
 )
-_TP_PART = re.compile(rf"(?P<name>{_TP_NAMES})(?:支出)?(?:决算(?:数)?)?(?P<change>[^。；;]{{1,78}})")
+_TP_PART = re.compile(
+    rf"(?P<name>{_TP_NAMES})(?:支出)?(?:决算(?:数)?)?"
+    rf"(?P<change>(?:(?!(?:{_TP_NAMES}))[^。；;]){{1,78}})"
+)
 _DELTA = re.compile(rf"(?P<direction>增加|增长|减少|下降)(?P<value>{NUMBER})万元")
+_DELTA_PERCENT = re.compile(rf"(?P<direction>增加|增长|减少|下降){NUMBER}%")
+_DELTA_POSITIVE = {"增加", "增长"}
 
 
 def signed_delta(text):
-    match = _DELTA.search(text)
+    matches = list(_DELTA.finditer(text))
+    match = matches[0] if len(matches) == 1 else None
     if match:
+        prefix = text[:match.start()]
+        if re.search(r"(?:增|减|升|降)(?:[(/、,和或)]*)$", prefix):
+            return None
+        positive = match["direction"] in _DELTA_POSITIVE
+        if any((percent["direction"] in _DELTA_POSITIVE) != positive
+               for percent in _DELTA_PERCENT.finditer(text, match.end())):
+            return None
         value = amount(match["value"])
         if value is not None and value >= 0:
-            return -value if match["direction"] in {"减少", "下降"} else value
-    if not match and re.search(r"(?:与(?:20\d{2}年度?|上年(?:度)?)|同比)?持平", text):
+            return value if positive else -value
+    if not matches and re.search(r"(?:与(?:20\d{2}年度?|上年(?:度)?)|同比)?持平", text):
         return Decimal(0)
     return None
 
@@ -286,16 +348,22 @@ class N02_ThreePublicChange(Rule):
             missing = [f"{key}同比变动或上年同口径底数" for key in
                        ("因公出国(境)费", "公务用车购置及运行维护费", "公务接待费") if key not in values]
             if total is None:
-                missing.append("总变动额")
+                missing.append("总变动额及增减方向（须核两年同口径底数）")
             subtotal = sum(values.values(), Decimal(0))
             tolerance = Decimal(".02")
             if not missing and abs(subtotal - total) <= tolerance:
                 continue
             message = f"已列三公经费分项同比变动合计{display(subtotal)}万元"
             if total is not None:
-                message += f"，披露总变动{display(total)}万元，差{display(abs(subtotal - total))}万元"
+                message += f"，披露总变动{display(total)}万元"
+                if not missing:
+                    message += f"，差{display(abs(subtotal - total))}万元"
+                else:
+                    message += f"，与已披露分项暂差{display(abs(subtotal - total))}万元"
             if missing:
-                message += "。待核实：" + "、".join(missing) + "；当年零支出不足以推定同比持平。"
+                message += "。待核实：" + "、".join(missing) + "。"
+                if len(values) < 3:
+                    message += "当年零支出不足以推定同比持平。"
             else:
                 message += "。请核对同比总额与分项。"
             finding = text_issue(
@@ -471,8 +539,10 @@ class N10_FunctionCodes(Rule):
 
 
 _ASSET_SCOPE = re.compile(
-    r"[七八九十]+、(?:财政拨款[“\"]?三公[”\"]?经费支出决算情况说明|国有资产占有使用情况)"
+    r"^(?:(?P<major>[一二三四五六七八九十]+)、|\([一二三四五六七八九十]+\))"
+    r"(?:财政拨款[“\"]?三公[”\"]?经费支出决算情况说明|国有资产占有使用情况(?:说明)?)"
 )
+_ASSET_BOUNDARY = re.compile(r"^(第[一二三四五六七八九十]+部分|[一二三四五六七八九十]+、|\([一二三四五六七八九十]+\))")
 _ASSET_CURRENT = re.compile(
     r"(?:截至)?(?P<year>20\d{2})年度?(?:12月31日|末|年底)?[,、]?"
     r"[^。；;]{0,70}?(?:保有量(?:为)?|共有(?:公务)?车辆|设备(?:共|为))\d+(?:辆|台|套)"
@@ -492,13 +562,23 @@ class N11_CurrentAssetYear(Rule):
         cover = re.search(rf"{year}年度?(?:部门|单位)?决算", text.compact)
         evidence = text.refs(cover.start(), cover.end(), "封面报告年度") if cover else []
         findings = []
-        for heading in _ASSET_SCOPE.finditer(text.compact):
-            next_heading = re.search(r"[一二三四五六七八九十]+、", text.compact[heading.end():])
-            stop = heading.end() + next_heading.start() if next_heading else len(text.compact)
-            for claim in _ASSET_CURRENT.finditer(text.compact, heading.end(), stop):
-                sentence_start = text.compact.rfind("。", heading.end(), claim.start()) + 1
+        # 只接受物理行起点的标题，三公节包含各三级小节，资产子节止于同级标题。
+        headings = []
+        for line in re.finditer(r"[^\n\r]+", text.raw):
+            start, stop = text.compact_range(*line.span())
+            marker = _ASSET_BOUNDARY.match(text.compact[start:stop])
+            if marker:
+                headings.append((start, stop, marker[0].startswith("(")))
+        for index, (start, line_end, is_subsection) in enumerate(headings):
+            heading = _ASSET_SCOPE.match(text.compact[start:line_end])
+            if not heading:
+                continue
+            stop = next((pos for pos, _, sub in headings[index + 1:] if is_subsection or not sub), len(text.compact))
+            body_start = start + heading.end()
+            for claim in _ASSET_CURRENT.finditer(text.compact, body_start, stop):
+                sentence_start = text.compact.rfind("。", body_start, claim.start()) + 1
                 sentence_end = text.compact.find("。", claim.end(), stop)
-                whole = text.compact[max(heading.end(), sentence_start):sentence_end if sentence_end >= 0 else stop]
+                whole = text.compact[max(body_start, sentence_start):sentence_end if sentence_end >= 0 else stop]
                 if int(claim["year"]) == year or _ASSET_HISTORY.search(whole):
                     continue
                 out = text_issue(

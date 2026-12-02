@@ -276,7 +276,9 @@ class AIFindingsService:
                 pages.append(int(page))
         return pages
 
-    async def resume_failed_units(self, context: JobContext, previous: Mapping[str, Any]) -> Dict[str, Any]:
+    async def resume_failed_units(
+        self, context: JobContext, previous: Mapping[str, Any], *, operator_retry: bool = False,
+    ) -> Dict[str, Any]:
         """从同一材料版本补跑断点，只发出待补的专业请求。原回执不在此写回。"""
         from copy import deepcopy
         from src.services.ai_window_builder import TextWindow, pages_for_range
@@ -331,7 +333,7 @@ class AIFindingsService:
             window = windows[unit["window_id"]]
             specialty = unit["specialty"]
             first_attempts = _attempt_count(unit)
-            if first_attempts >= 2:
+            if first_attempts >= 2 and not operator_retry:
                 pending.append(deepcopy(unit))
                 continue
             outcome = await self.ai_client.audit_specialty_once(
@@ -384,6 +386,8 @@ class AIFindingsService:
         retry_calls = sum(_attempt_count(row["first_attempt"]) > 0 for row in resumed)
         total_attempts = int(coverage.get("attempts_total", planned)) + len(resumed)
         statuses = [unit["status"] for unit in pending]
+        budget = coverage.get("call_budget") or {}
+        explicit_attempts = int(budget.get("operator_resume_attempts") or 0) + (len(resumed) if operator_retry else 0)
         coverage.update(
             status="complete" if complete else "partial",
             reason="all_planned_calls_valid" if complete else "window_or_call_incomplete",
@@ -404,7 +408,7 @@ class AIFindingsService:
                 {**gap, "pages": pages_for_range(offsets, gap["start"], gap["end"]), "reason": "window_limit"}
                 for gap in gaps
             ],
-            call_budget={**(coverage.get("call_budget") or {}), "attempts_total": total_attempts},
+            call_budget={**budget, "attempts_total": total_attempts, "operator_resume_attempts": explicit_attempts},
             specialty_coverage=self._specialty_page_coverage(all_text, offsets, len(windows), effective_windows),
         )
         return {"pdf_sha256": actual_hash, "original_ai_count": len(previous.get("ai_issues") or []),

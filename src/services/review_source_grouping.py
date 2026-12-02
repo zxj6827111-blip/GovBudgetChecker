@@ -16,7 +16,7 @@ from src.services.rule_source_binding import _indexed_text, _native_span
 from src.services.text_source_relations import _verified_spans
 
 POLICY = "final-review-sources-v1"
-MATCHER_VERSION = 5
+MATCHER_VERSION = 6
 MAP_KEY = "review_source_grouping"
 _BASIC = "一般公共预算财政拨款基本支出决算表"
 _THREE = "财政拨款“三公”经费支出决算表"
@@ -28,6 +28,7 @@ _KIND_BY_RULE = {
     "N-07": "proofed_text_edit",
     "N-08": "proofed_text_edit",
     "N-09": "proofed_text_edit",
+    "N-03": "class_share_amount",
 }
 _KIND_BY_AI = {
     "document_kind_mismatch": "report_year",
@@ -385,6 +386,77 @@ def _verified_rule(item):
             and verification.get("source_identity_complete") is True)
 
 
+def _class_share_amount(rule, ai, year, bounds, pages, digest, pdf):
+    from src.engine.final_remediation_rules import CLASS_CODES, GENERAL_TABLE, general_table_amounts
+    from src.engine.rules_v33 import build_document
+    from src.services.pdf_page_extract import extract_tables_from_page
+
+    location = rule.get("location") or {}
+    components = location.get("components") or []
+    if (len(components) != 1 or location.get("fund_scope") != "general_public"
+            or location.get("fiscal_year") != year):
+        return None
+    component = components[0]
+    if component.get("action") != "correct_amount_keep_percent":
+        return None
+    name = component["name"]
+    code = CLASS_CODES.get(name)
+    actual = _number(component["text_amount_wan"])
+    expected = _number(component["table_amount_wan"])
+    percent = _number(component["text_percent"])
+    if code is None or actual is None or expected is None or percent is None or expected == actual:
+        return None
+
+    def wan_claim(key):
+        match = re.fullmatch(rf"({_NUMBER})万元(?:\(模型判断\))?", _compact(_claim(ai, key)))
+        return _number(match[1]) if match else None
+
+    if (wan_claim("actual"), wan_claim("expected"), wan_claim("difference")) != (actual, expected, abs(actual - expected)):
+        return None
+    suggestion = _compact(ai.get("suggestion"))
+    # 只吸收明确的同值金额修改。“核对占比”可保留为来源说明，改占比是另一动作。
+    if (not re.fullmatch(
+            rf"该金额与{GENERAL_TABLE}中{re.escape(name)}{_NUMBER}万元不一致[,，]"
+            rf"(?:疑应为|应为|应改为){_NUMBER}万元[,，]请核对金额(?:及占比)?[。.]?", suggestion)
+            or any(_number(value) != expected for value in re.findall(rf"({_NUMBER})万元", suggestion))):
+        return None
+    claim_pattern = re.compile(rf"{re.escape(name)}\(类\)({_NUMBER})万元,占({_NUMBER})%")
+    original_candidates = []
+    for page, start, quote, offsets in _verified_spans(rule, pages, digest):
+        for match in claim_pattern.finditer(quote):
+            if (_number(match[1]), _number(match[2])) != (actual, percent):
+                continue
+            end = match.start(2) - len(",占")
+            begin, stop = start + offsets[match.start()], start + offsets[end - 1] + 1
+            if any(_within(bound, page, begin, stop) for bound in bounds):
+                original_candidates.append((page, begin, stop))
+    if len(set(original_candidates)) != 1:
+        return None
+    page, begin, stop = original_candidates[0]
+    row_pattern = re.compile(rf"{code}\s+{re.escape(name)}\s+({_NUMBER})(?:\s+{_NUMBER})*")
+    row_matches = (row_pattern.fullmatch(re.sub(r"[ \t]+", " ", ref["quote"]).strip()) for ref in bounds)
+    if not any(match and _number(match[1]) == expected for match in row_matches):
+        return None
+    # AI 引用可能抄错表名。最终金额依据重新取一般公共预算支出决算表，
+    # AI 的原页仍保留在来源证据中，收入表镜像不能代替支出表取数。
+    verified_table_pages = {p for p, _, quote, _ in _verified_spans(rule, pages, digest)
+                            if quote.startswith(code + name) or quote.startswith("合计")}
+    page_tables = [extract_tables_from_page(pdf.pages[i - 1]) if i in verified_table_pages else []
+                   for i in range(1, len(pages) + 1)]
+    tables = general_table_amounts(build_document("", pages, page_tables, 0))
+    table_value, table_ref = tables.get(code, (None, None))
+    total, total_ref = tables.get("total", (None, None))
+    if (table_value != expected or total is None or total <= 0 or
+            total != _number(location.get("table_total_wan")) or total != _number(location.get("text_total_wan"))
+            or not table_ref or not total_ref
+            or abs(table_value * 100 / total - percent) > Decimal(".1")):
+        return None
+    return {"page": page, "source_span": [begin, stop], "subject_code": code, "subject_name": name,
+            "fund_scope": "general_public", "table_ref": table_ref, "total_ref": total_ref,
+            "actual_wan": str(actual), "expected_wan": str(expected), "percent": str(percent),
+            "suggestion": f"将第{page}页{name}金额{actual}万元改为{expected}万元，保留{percent}%。"}
+
+
 def _verified_text_edit(rule, ai, bounds, pages, digest):
     edit = (rule.get("location") or {}).get("remediation_edit") or {}
     original, replacement = (_compact(edit.get(field)) for field in ("original", "replacement"))
@@ -444,7 +516,7 @@ def _make_group(payload, digest, rid, ai_ids, kind, proof, bound_by_ai):
     return group
 
 
-def compile_grouping(payload, source_pdf: Path):
+def compile_grouping(payload, source_pdf: Path, *, class_share_only=False):
     """读取同一份 PDF 和已保存的结果。返回提案，不修改原件或分析结果。"""
     import pdfplumber
 
@@ -458,6 +530,8 @@ def compile_grouping(payload, source_pdf: Path):
     rule_ids = set(merged.get("merged_ids") or [])
     ai_items = {item["id"]: item for item in result.get("ai_findings") or [] if item.get("id")}
     rules = {item["id"]: item for item in result.get("rule_findings") or [] if item.get("id") in rule_ids and _verified_rule(item)}
+    if class_share_only:
+        rules = {uid: rule for uid, rule in rules.items() if rule.get("rule_id") == "N-03"}
     if not ai_items or not rules:
         return None
     rules_by_kind = {kind: [] for kind in _KIND_BY_RULE.values()}
@@ -488,7 +562,14 @@ def compile_grouping(payload, source_pdf: Path):
                     continue
                 if proof:
                     proposals[(rule["id"], aid)] = (kind, proof)
+            if kind == "cross_table":
+                for rule in rules_by_kind["class_share_amount"]:
+                    proof = _class_share_amount(rule, ai, year, bounds, pages, digest, pdf)
+                    if proof:
+                        proposals[(rule["id"], aid)] = ("class_share_amount", proof)
         for relation in merged.get("relations") or []:
+            if class_share_only:
+                break
             rule_refs, ai_refs = relation.get("rule_issue_ids") or [], relation.get("ai_issue_ids") or []
             if relation.get("status") not in {"agreement", "conflict"} or len(rule_refs) != 1 or len(ai_refs) != 1:
                 continue
@@ -557,6 +638,9 @@ def attach_grouping(job_dir, payload, *, as_of=None):
             or (re.fullmatch(r"[0-9a-f]{64}", str(checksum or "")) and checksum != grouping.get("file_hash"))):
         raise ValueError("invalid review source grouping identity")
     if as_of and datetime.fromisoformat(grouping["created_at"]) > datetime.fromisoformat(str(as_of).replace("Z", "+00:00")):
+        embedded = payload.get(MAP_KEY)
+        if embedded and embedded.get("class_share_only"):
+            return payload
         return {key: value for key, value in payload.items() if key != MAP_KEY}
     return {**payload, MAP_KEY: grouping}
 
@@ -649,7 +733,7 @@ async def prepare_current_grouping(job_id, *, publish=False):
         generation = _decision_generation(workflow_state, job_id)
         initial = load()
     existing = initial.get(MAP_KEY)
-    if existing and existing.get("matcher_version") == MATCHER_VERSION:
+    if existing and existing.get("matcher_version") == MATCHER_VERSION and not existing.get("class_share_only"):
         return {"status": "already_published", "grouping": existing}
     if initial.get("status") not in runtime.TERMINAL_ANALYSIS_STATUSES:
         return {"status": "analysis_not_ready"}
@@ -671,7 +755,7 @@ async def prepare_current_grouping(job_id, *, publish=False):
         members = {uid for item in existing["groups"] for uid in [item["rule_id"], *_group_ai_ids(item)]}
         added = [item for item in grouping["groups"]
                  if not members.intersection([item["rule_id"], *_group_ai_ids(item)])]
-        grouping = {**existing, "groups": [*existing["groups"], *added],
+        grouping = {**existing, "groups": [*existing["groups"], *added], "class_share_only": False,
                     "unresolved": {key: value for key, value in grouping["unresolved"].items() if key not in members},
                     "matcher_version": MATCHER_VERSION}
     if not grouping or not publish:

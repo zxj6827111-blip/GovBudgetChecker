@@ -104,7 +104,7 @@ _FIXED = (
 )
 _TEMPLATES = (
     (re.compile(r"设置设(?!备|施|计|立|有|为)"), "设置"),
-    (re.compile(r"费经费"), "经费"),
+    (re.compile(r"经费经费"), "经费"),
     (re.compile(r"实际工作实际情况"), "实际工作情况"),
 )
 

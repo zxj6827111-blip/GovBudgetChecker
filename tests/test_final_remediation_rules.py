@@ -42,6 +42,21 @@ def test_procurement_accepts_exact_boundary_and_compares_scoped_total():
     assert issue.location["comparisons"] == [{"value": "小微", "limit": "总预算", "difference_wan": "0.02"}]
 
 
+def test_procurement_requires_same_year_subject_and_fund_for_each_comparison():
+    heading = "十一、政府采购支出情况。"
+    reserves = ("2025年度本部门面向中小企业预留政府采购项目预算金额20万元，"
+                "面向小微企业预留政府采购项目预算金额18万元。")
+    for total in ("2024年度", "上年度", "2025年度本级", "2025年度所属各预算单位",
+                  "2025年度乙单位", "2025年度政府性基金预算", "2025年度非财政拨款"):
+        [issue] = N01_ProcurementReserves().apply(document(heading + total + "政府采购预算总额为15万元。" + reserves))
+        assert issue.severity == "manual_review", total
+        assert issue.location["comparisons"] == []
+        assert sorted(issue.location["missing_comparisons"]) == ["中小与总预算", "小微与总预算"]
+    [issue] = N01_ProcurementReserves().apply(document(heading + "2025年度政府采购预算总额为15万元。" + reserves))
+    assert issue.severity == "high"
+    assert [result["difference_wan"] for result in issue.location["comparisons"]] == ["3.00", "5.00"]
+
+
 def test_yoy_exact_tolerance_and_missing_prior_amount():
     prefix = "三公经费财政拨款支出决算数比2024年度减少3.59万元，下降15.31%，其中："
     tail = "公务用车购置及运行维护费支出决算减少3.59万元；公务接待费支出决算增加{}万元。"
@@ -52,6 +67,18 @@ def test_yoy_exact_tolerance_and_missing_prior_amount():
     [issue] = N02_ThreePublicChange().apply(document(prefix + tail.format("0.30")))
     assert issue.severity == "manual_review"
     assert issue.location["known_sum_wan"] == "-3.29"
+
+
+def test_yoy_cross_page_direction_residue_keeps_both_evidence_pages_and_no_definite_delta():
+    intro = "三公经费财政拨款支出决算数比2024年度"
+    detail = ("19.51万元，减少97.94%，其中：因公出国（境）费支出决算减少0万元，"
+              "公务用车购置及运行维护费支出决算减少19.51万元，公务接待费支出决算减少0万元。")
+    [ambiguous] = N02_ThreePublicChange().apply(document(intro + "减", "增加" + detail))
+    assert ambiguous.severity == "manual_review"
+    assert ambiguous.location["total_change_wan"] is None
+    assert "39.02" not in ambiguous.message
+    assert {ref["page"] for ref in ambiguous.location["table_refs"]} == {2, 3}
+    assert not N02_ThreePublicChange().apply(document(intro + "减少" + detail))
 
 
 def test_class_share_uses_table_amount_and_keeps_correct_percentage():
@@ -80,6 +107,23 @@ def test_functional_code_check_excludes_same_row_in_economic_table():
     assert issue.location["expected_class_name"] == "社会保障和就业支出"
 
 
+def test_functional_debt_classes_use_2025_mapping_and_unknown_stays_manual():
+    checked = {"231": "债务还本支出", "232": "债务付息支出", "233": "债务发行费用支出"}
+
+    def check(code, name):
+        table = [["功能分类科目编码", "科目名称", "合计"], [code, name, "17.00"]]
+        return N10_FunctionCodes().apply(document(f"支出决算表\n{code} {name} 17.00", tables=([table],)))
+
+    for code, name in checked.items():
+        assert not check(code, name)
+        for other in set(checked.values()) - {name}:
+            [issue] = check(code, other)
+            assert issue.location["expected_class_name"] == name
+            assert issue.severity == "warn"
+    [unknown] = check("229", "其他支出")
+    assert unknown.severity == "manual_review"
+
+
 def test_current_asset_year_ignores_explicit_comparison():
     section = "七、财政拨款“三公”经费支出决算情况说明\n"
     comparison = "与2024年度相比，公务用车保有量为0辆。"
@@ -87,6 +131,26 @@ def test_current_asset_year_ignores_explicit_comparison():
     [issue] = N11_CurrentAssetYear().apply(document(section + comparison + claim))
     assert issue.location["reported_year"] == 2024
     assert comparison not in issue.evidence_text
+
+
+def test_asset_subsection_marks_current_snapshot_year_and_ends_at_next_subsection():
+    body = ("十一、其他重要事项的情况说明\n（三）国有资产占有使用情况说明\n"
+            "截至{}年12月31日，本单位共有车辆0辆。2024年购入1辆，已处置。\n"
+            "（四）其他事项\n截至2024年12月31日本单位共有车辆0辆。")
+    assert not N11_CurrentAssetYear().apply(document(body.format(2025)))
+    [issue] = N11_CurrentAssetYear().apply(document(body.format(2024)))
+    assert "截至2024年12月31日" in issue.evidence_text
+    assert issue.location["reported_year"] == 2024
+
+
+def test_template_only_removes_complete_repeated_word():
+    from src.engine.final_text_remediation import N09_TemplateResidue
+
+    correct = "财政部门安排的行政单位基本医疗保险缴费经费。事业单位缴费经费。"
+    assert not N09_TemplateResidue().apply(document(correct))
+    [issue] = N09_TemplateResidue().apply(document("按规定安排医疗保险缴费经费经费。"))
+    edit = issue.location["remediation_edit"]
+    assert "医疗保险缴费经费经费".replace(edit["original"], edit["replacement"]) == "医疗保险缴费经费"
 
 
 def test_fixed_spelling_requires_context_and_keeps_separate_source_occurrences():

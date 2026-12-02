@@ -123,6 +123,8 @@ class DualModeAnalyzer:
     
     def __init__(self):
         self.ai_service = None  # 延迟初始化
+        self._ai_resume: dict[str, Any] | None = None
+        self._resume_receipt: dict[str, Any] | None = None
         self.engine_runner = EngineRuleRunner()
         self.ai_locator = None
         self.ai_sequential_enabled = (
@@ -130,10 +132,15 @@ class DualModeAnalyzer:
             not in {"0", "false", "no", "off"}
         )
     
-    async def analyze(self, job_context: JobContext, config: Optional[AnalysisConfig] = None) -> DualModeResponse:
+    async def analyze(
+        self, job_context: JobContext, config: Optional[AnalysisConfig] = None,
+        *, ai_resume: dict[str, Any] | None = None,
+    ) -> DualModeResponse:
         # 配置、调用留痕、规则回执均按任务隔离，切换模型只影响后续任务。
         config = (config or AnalysisConfig()).model_copy(deep=True)
         scoped = copy.copy(self)
+        scoped._ai_resume = ai_resume
+        scoped._resume_receipt = None
         scoped.engine_runner = copy.copy(self.engine_runner)
         scoped._runtime_ai_config = None
         scoped._runtime_ai_error = None
@@ -369,6 +376,16 @@ class DualModeAnalyzer:
                             'calls': len(ai_call_ledger),
                         })
             
+            if self._ai_resume and self._resume_receipt is None:
+                # 续跑超时或未能进入专业窗口时，仍交付原有意见和覆盖回执，
+                # 并把失败归到本次续跑。不能用空结果覆盖上一轮已完成部分。
+                ai_findings = [IssueItem.model_validate(item) for item in self._ai_resume["ai_issues"]]
+                completed_ai_findings = list(ai_findings)
+                ai_error = ai_error or "未能完成失败专业续跑"
+                self._resume_receipt = {"source_revision": self._ai_resume["source_revision"],
+                                        "units": self._ai_resume["resumed_units"],
+                                        "prior_execution": self._ai_resume["prior_execution"],
+                                        "error": ai_error}
             metrics.ai_findings_count = len(ai_findings)
             if ai_enabled:
                 window_errors = list(getattr(self.ai_service, "ai_errors", []) or []) if self.ai_service else []
@@ -420,6 +437,8 @@ class DualModeAnalyzer:
             
             # 保存最终快照
             ai_coverage = getattr(self.ai_service, "ai_coverage", None) if self.ai_service is not None else None
+            if self._ai_resume and not ai_coverage:
+                ai_coverage = self._ai_resume["coverage"]
             ai_diagnostics = getattr(self.ai_service, "audit_diagnostics", None) if self.ai_service is not None else None
             save_snapshot(job_context.job_id, {
                 "ai_findings": ai_findings,
@@ -477,6 +496,7 @@ class DualModeAnalyzer:
                     # 覆盖缺口（如审计窗口上限触发）：degraded 判定依据
                     "ai_window_errors": list(getattr(self.ai_service, "ai_errors", []) or []) if self.ai_service is not None else [],
                     "ai_coverage": ai_coverage,
+                    **({"ai_resume": self._resume_receipt} if self._resume_receipt else {}),
                     "ai_audit_diagnostics": ai_diagnostics,
                     "ai_locator_outcomes": metrics.ai_locator_outcomes,
                     "rule_execution_summary": rule_execution_summary,
@@ -767,11 +787,25 @@ class DualModeAnalyzer:
             update_progress(job_context.job_id, "ai", state="running", queue_position=0, current_step="正在准备大模型检查")
             
             # 使用AI服务进行分析（串行模式下保证同一时刻仅1个AI任务）
+            async def execute() -> List[IssueItem]:
+                if self._ai_resume is None:
+                    return await self.ai_service.analyze(job_context)
+                service = self.ai_service
+                service.ai_client.pop_call_ledger()
+                resumed = await service.resume_failed_units(job_context, self._ai_resume, operator_retry=True)
+                items = [IssueItem.model_validate(item) for item in resumed["ai_issues"]]
+                service.ai_coverage = resumed["coverage"]
+                self._resume_receipt = {"source_revision": self._ai_resume["source_revision"],
+                                        "units": resumed["resumed_units"],
+                                        "prior_execution": self._ai_resume["prior_execution"],
+                                        "original_ai_count": resumed["original_ai_count"]}
+                return items
+
             async def run_analysis() -> List[IssueItem]:
                 if self.ai_sequential_enabled:
                     async with self._ai_runner_lock:
-                        return await self.ai_service.analyze(job_context)
-                return await self.ai_service.analyze(job_context)
+                        return await execute()
+                return await execute()
 
             if timeout_seconds is None:
                 return await run_analysis()

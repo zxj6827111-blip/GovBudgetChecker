@@ -1358,7 +1358,7 @@ export function ReviewWorkbenchPage({
     [mutateWorkflow, noteDialogProblem, workflowIssues, workflowNotes],
   );
 
-  const handleReanalyze = useCallback(async (method: ReanalyzeMethodValue) => {
+  const handleReanalyze = useCallback(async (method: ReanalyzeMethodValue, resumeFailedAI = false) => {
     // R6：历史版本只读——必须先显式切回当前版本，才允许触发重分析。
     if (!jobId || isReanalyzing || analysisRevision) {
       return;
@@ -1368,7 +1368,9 @@ export function ReviewWorkbenchPage({
       const response = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/reanalyze`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(buildReanalyzeRequestBody(method)),
+        body: JSON.stringify(resumeFailedAI
+          ? { check_method: "inherit", resume_failed_ai: true }
+          : buildReanalyzeRequestBody(method)),
       });
       if (response.ok) {
         const payload = (await response.json().catch(() => ({}))) as { inheritance_warnings?: string[] };
@@ -2464,6 +2466,21 @@ export function ReviewWorkbenchPage({
                     >
                       {isReanalyzing ? "重新分析中…" : analysisRevision ? "重新分析（历史版本只读）" : "重新分析"}
                     </button>
+                    {sourceFindings?.aiCoverage?.can_resume_failed_ai === true && !analysisRevision ? (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          void handleReanalyze({ checkMethod: "inherit", aiProfileId: "" }, true);
+                        }}
+                        disabled={isReanalyzing || submittingIssueId !== null}
+                        data-testid="gbc-review-resume-failed-ai"
+                        className="block w-full px-3 py-2 text-left text-xs text-slate-700 hover:bg-surface-100 disabled:opacity-50"
+                      >
+                        仅续跑未完成的 AI 专业
+                      </button>
+                    ) : null}
                     <button
                       type="button"
                       role="menuitem"

@@ -3781,7 +3781,7 @@ def delete_job(job_id: str) -> Dict[str, Any]:
 
 
 async def start_analysis(
-    job_id: str, body: Optional[Dict[str, Any]] = None
+    job_id: str, body: Optional[Dict[str, Any]] = None, *, ai_resume_archive: str | None = None
 ) -> Dict[str, Any]:
     """Queue a job for async processing and return started status."""
     job_dir = UPLOAD_ROOT / job_id
@@ -3930,6 +3930,7 @@ async def start_analysis(
     payload = {
         **preserved_context,
         "job_id": job_id,
+        **({"ai_resume_archive": ai_resume_archive} if ai_resume_archive else {}),
         "status": "queued",
         "document_scope_request_id": body.get("document_scope_request_id"),
         "writing_scope_request_id": body.get("writing_scope_request_id"),
@@ -4010,6 +4011,9 @@ async def reanalyze_job(
         raise HTTPException(status_code=409, detail="job is already being analyzed")
 
     body = dict(body or {})
+    resume = normalize_request_flag(body.pop("resume_failed_ai", None), "resume_failed_ai")
+    if resume and (set(body) - {"check_method"} or body.get("check_method") not in (None, "inherit")):
+        raise HTTPException(422, "续跑仅补查原任务的失败专业，请沿用原检查方式")
     # 检查方式继承契约（2026-11-08）：默认严格按上轮已记录的启动配置继承，
     # 不读系统当前 AI 默认开关；历史缺失标未知并拒绝猜测；显式键兼容旧调用方。
     from src.services.reanalyze_inheritance import InheritanceError, resolve_check_method
@@ -4053,6 +4057,23 @@ async def reanalyze_job(
     if local_flag is False and (selected_mode == "legacy" or not ai_flag):
         raise HTTPException(422, "请至少启用本地检查或大模型检查")
     from src.services.legacy_history_guard import archive_before_reanalysis
+    if resume:
+        from src.services.ai_resume import saved_partial
+        # 读取未投影的结果，避免漏掉已被工作台归并或筛选的 AI 原始意见。
+        stored = read_json_file(source_job_dir / "status.json", default={})
+        partial = saved_partial(stored)
+        if not partial or not ai_flag:
+            raise HTTPException(409, "旧结果缺少可续跑的失败专业、窗口或原件指纹")
+        if calculate_file_checksum(protected_source_pdf) != partial["pdf_sha256"]:
+            raise HTTPException(409, "当前原件与旧窗口的 PDF 指纹不一致")
+        if resolved.get("warnings"):
+            raise HTTPException(409, "原模型配置已变更，请完整重新分析")
+        archive = archive_before_reanalysis(source_job_dir, REANALYZE_EPHEMERAL_FILES)
+        if not archive:
+            raise HTTPException(409, "当前结果无法冻结用于续跑")
+        started = await start_analysis(source_job_id, body, ai_resume_archive=archive["archive_sha256"])
+        return {**started, "source_job_id": source_job_id, "check_method": "inherit",
+                "resume_failed_ai": True, "source_revision": partial["source_revision"]}
     archive_before_reanalysis(source_job_dir,REANALYZE_EPHEMERAL_FILES)
     for filename in REANALYZE_EPHEMERAL_FILES:
         target_path = source_job_dir / filename
