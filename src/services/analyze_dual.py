@@ -182,6 +182,21 @@ class DualModeAnalyzer:
         # 按模型单次超时、文本分段和重试计算预算。
         from src.services.ai_model_settings import audit_time_budget
         TIMEOUT_SECONDS = audit_time_budget(config.ai_timeout)
+        if config.enable_ai_analysis and config.ai_enabled:
+            from src.services.document_profile_resolver import resolve_report_kind_from_path
+            if resolve_report_kind_from_path(job_context.pdf_path, job_context.page_texts) == "final":
+                from src.engine.ai.audit_prompts import SPECIALTIES
+                from src.services.ai_window_builder import final_audit_plan
+
+                _, _, planned = final_audit_plan(
+                    job_context.page_texts,
+                    window_chars=AIFindingsService._read_int_env("AI_AUDIT_WINDOW_CHARS", 24000, 2000),
+                    overlap_chars=AIFindingsService._read_int_env("AI_AUDIT_WINDOW_OVERLAP", 400, 200),
+                )
+                TIMEOUT_SECONDS = audit_time_budget(
+                    config.ai_timeout, planned_windows=len(planned), specialty_count=len(SPECIALTIES),
+                    default_concurrency=1,
+                )
         try:
             RULE_TIMEOUT_SECONDS = max(1, int(os.getenv("RULES_TIMEOUT_SEC", "300")))
         except ValueError:

@@ -22,6 +22,7 @@ from src.services.ai_input_builder import build_structured_context
 from src.services.ai_candidate_contract import validate_ai_candidate_batch
 from src.services.ai_window_builder import (
     build_text_windows,
+    final_audit_plan,
     map_offset_to_page,
     uncovered_ranges,
     window_page_map,
@@ -124,17 +125,26 @@ class AIFindingsService:
                 self.ai_coverage = self._empty_coverage("not_run", "blank_text")
                 return []
             
+            from src.services.document_profile_resolver import resolve_report_kind_from_path
+
+            self._final_audit = resolve_report_kind_from_path(context.pdf_path, page_texts) == "final"
+            if self._final_audit:
+                self.ai_client.config.recover_incomplete_audit = True
+                self.audit_max_concurrency = self._read_int_env("AI_AUDIT_MAX_CONCURRENCY", 1, 1)
             # 生成文档哈希（全量文本，窗口哈希再叠加窗口身份）
             doc_hash = hashlib.sha1(all_text.encode('utf-8')).hexdigest()[:16]
 
             # 按句子/段落边界切窗；重叠窗口只用于避免边界漏检，不改变全局偏移。
-            windows = build_text_windows(
-                all_text,
-                page_offsets,
-                window_chars=self.audit_window_chars,
-                overlap_chars=self.audit_overlap_chars,
-                max_windows=self.audit_max_windows,
-            )
+            if self._final_audit:
+                self.audit_window_chars = self._read_int_env("AI_AUDIT_WINDOW_CHARS", 24000, 2000)
+                self.audit_overlap_chars = self._read_int_env("AI_AUDIT_WINDOW_OVERLAP", 400, 200)
+                _, _, windows = final_audit_plan(page_texts, window_chars=self.audit_window_chars,
+                                                 overlap_chars=self.audit_overlap_chars)
+            else:
+                windows = build_text_windows(
+                    all_text, page_offsets, window_chars=self.audit_window_chars,
+                    overlap_chars=self.audit_overlap_chars, max_windows=self.audit_max_windows,
+                )
             self._windows_meta = [window.to_dict(all_text) for window in windows]
             gaps = uncovered_ranges(windows, len(all_text))
             for gap in gaps:
@@ -186,8 +196,7 @@ class AIFindingsService:
             issues = self._convert_semantic_issues_to_items(semantic_issues, context, page_offsets)
             issues = self._populate_bbox_hints(issues, context)
             noise_decisions = []
-            from src.services.document_profile_resolver import resolve_report_kind_from_path
-            if resolve_report_kind_from_path(context.pdf_path, page_texts) == "final":
+            if self._final_audit:
                 from src.services.final_ai_noise import FinalNoiseReview
 
                 reviewed, noise_decisions = FinalNoiseReview(page_texts, context.page_tables).apply(
@@ -259,6 +268,101 @@ class AIFindingsService:
             if page_start < end and page_end > start:
                 pages.append(int(page))
         return pages
+
+    async def resume_failed_units(self, context: JobContext, previous: Mapping[str, Any]) -> Dict[str, Any]:
+        """从同一材料版本补跑断点，只发出待补的专业请求。原回执不在此写回。"""
+        from copy import deepcopy
+        from src.services.ai_window_builder import TextWindow, pages_for_range
+
+        path = Path(context.pdf_path)
+        with path.open("rb") as handle:
+            actual_hash = hashlib.file_digest(handle, "sha256").hexdigest()
+        if actual_hash != previous.get("pdf_sha256"):
+            raise ValueError("续跑材料指纹不同")
+        old_coverage = previous["coverage"]
+        retained = deepcopy(list(previous.get("ai_issues") or []))
+        all_text, offsets, _ = final_audit_plan(context.page_texts)
+        self.page_offsets = offsets
+        self.structured_context = build_structured_context(
+            context.page_texts, context.page_tables, fact_context=context.fact_context,
+            check_receipts=(context.meta or {}).get("check_receipts"),
+        )
+
+        windows = {}
+        for entry in old_coverage.get("windows") or []:
+            begin, end = entry["start"], entry["end"]
+            if not 0 <= begin < end <= len(all_text) or entry["window_id"] in windows:
+                raise ValueError("续跑窗口偏移越界或重复")
+            window = TextWindow(entry["window_id"], begin, end, all_text[begin:end],
+                                pages_for_range(offsets, begin, end), entry.get("boundary") or "sentence")
+            if window.to_dict(all_text)["text_sha1"] != entry.get("text_sha1") or window.pages != entry.get("pages"):
+                raise ValueError("续跑窗口与先前原文和物理页不匹配")
+            windows[window.window_id] = window
+
+        def item_key(item):
+            from src.services.final_ai_noise import literal_evidence, normalized
+            from src.services.ai_issue_interpreter import saved_problem_kind
+
+            page, quote = literal_evidence(item)
+            return (saved_problem_kind(item), page, normalized(quote),
+                    *(normalized(item.get(field)) for field in ("expected", "actual", "difference")))
+
+        keys = {item_key(item) for item in retained}
+        pending, resumed = [], []
+        seen_units = set()
+        for unit in old_coverage.get("failed_units") or []:
+            key = (unit.get("window_id"), unit.get("specialty"))
+            if key in seen_units or key[0] not in windows or key[1] not in SPECIALTIES:
+                raise ValueError("续跑回执重复或未指向合法专业窗口")
+            seen_units.add(key)
+        for unit in old_coverage.get("failed_units") or []:
+            window = windows[unit["window_id"]]
+            specialty = unit["specialty"]
+            if int(unit.get("attempts") or 1) >= 2:
+                pending.append(deepcopy(unit))
+                continue
+            outcome = await self.ai_client.audit_specialty_once(
+                window.text, self._window_audit_context(window), specialty,
+                attempt=int(unit.get("attempts") or 1) + 1,
+            )
+            for issue in outcome.issues:
+                self._shift_issue_span(issue, window.start, len(all_text))
+                self._map_evidence_pair_pages(issue, window)
+            additions = self._convert_semantic_issues_to_items(
+                self._dedupe_semantic_issues(outcome.issues), context, offsets
+            )
+            from src.services.final_ai_noise import FinalNoiseReview
+
+            reviewed, decisions = FinalNoiseReview(context.page_texts, context.page_tables).apply(
+                [item.model_dump(mode="json") for item in additions]
+            )
+            added_ids = []
+            for item in reviewed:
+                key = item_key(item)
+                if key in keys:
+                    continue
+                keys.add(key)
+                item["id"] = "resumed-ai-" + hashlib.sha256(repr((actual_hash, key)).encode()).hexdigest()[:28]
+                added_ids.append(item["id"])
+                retained.append(item)
+            receipt = {"window_id": window.window_id, "specialty": specialty, "pages": window.pages,
+                       "first_attempt": deepcopy(unit), "resume": outcome.to_dict(),
+                       "added_ids": added_ids, "noise_decisions": decisions}
+            resumed.append(receipt)
+            if outcome.status not in {"ok", "empty"}:
+                pending.append({**unit, "status": outcome.status, "attempts": int(unit.get("attempts") or 1) + 1,
+                                "rejection_reasons": dict(outcome.rejection_reasons)})
+        # 旧窗口如有失读范围，补齐一个专业也不能标整份完成。
+        succeeded = int(old_coverage.get("succeeded_calls") or 0) + sum(
+            row["resume"]["status"] in {"ok", "empty"} for row in resumed
+        )
+        planned = int(old_coverage.get("planned_calls") or 0)
+        complete = bool(planned and succeeded == planned and not pending and not old_coverage.get("uncovered_ranges"))
+        return {"pdf_sha256": actual_hash, "original_ai_count": len(previous.get("ai_issues") or []),
+                "ai_issues": retained, "resumed_units": resumed,
+                "coverage": {**deepcopy(old_coverage), "succeeded_calls": succeeded,
+                             "effective_completed_calls": succeeded, "failed_units": pending,
+                             "status": "complete" if complete else "partial"}}
 
     def _empty_coverage(self, status: str, reason: str) -> Dict[str, Any]:
         return {
@@ -380,6 +484,20 @@ class AIFindingsService:
             {page for window in windows for page in window.pages}
         )
         total_pages = len(page_offsets)
+        specialty_coverage = {}
+        for specialty in SPECIALTIES:
+            effective = [result["window"] for result in window_results
+                         if any(call.get("specialty") == specialty and call.get("status") in succeeded_statuses
+                                for call in (result.get("outcome") or {}).get("calls") or [])]
+            missing = uncovered_ranges(effective, len(all_text))
+            full_pages = [page for begin, end, page in page_offsets if end > begin and
+                          not any(begin < gap["end"] and end > gap["start"] for gap in missing)]
+            specialty_coverage[specialty] = {
+                "effective_windows": len(effective), "planned_windows": len(windows),
+                "required_physical_pages": total_pages, "fully_covered_physical_pages": full_pages,
+                "unreadable_or_blank_pages": [page for begin, end, page in page_offsets if begin == end],
+                "uncovered_ranges": missing,
+            }
         if not windows:
             status = "not_run"
             reason = "no_windows"
@@ -433,6 +551,7 @@ class AIFindingsService:
                 "attempts_total": attempts_total,
             },
             "failed_units": failed_units,
+            "specialty_coverage": specialty_coverage,
             "accepted_candidates": accepted_candidates,
             "rejected_candidates": rejected_candidates,
             "windows": list(self._windows_meta),
@@ -1216,8 +1335,31 @@ class AIFindingsService:
                 "outcome": outcome_dict,
             }
 
+        if not getattr(self, "_final_audit", False):
+            return list(await asyncio.gather(*(audit_one(window) for window in windows)))
+
+        from src.services.ai_model_settings import audit_time_budget
+
+        # 保留截止前已完成的专业窗口。欠缺回执仍进待补跑清单。
+        deadline = audit_time_budget(self.ai_client.config.timeout, planned_windows=len(windows),
+                                     specialty_count=len(SPECIALTIES), default_concurrency=1) - 10
         tasks = [asyncio.create_task(audit_one(window)) for window in windows]
-        return list(await asyncio.gather(*tasks))
+        try:
+            _, pending = await asyncio.wait(tasks, timeout=deadline)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+        except asyncio.CancelledError:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        return [task.result() if not task.cancelled() else {
+            "window": window, "issues": [], "outcome": {"status": "partial", "calls": [
+                {"specialty": specialty, "status": "partial", "error_type": "audit_deadline"}
+                for specialty in SPECIALTIES]},
+        } for window, task in zip(windows, tasks, strict=True)]
 
     def _window_page_context(self, start: int, length: int) -> str:
         """兼容旧调用：页码映射文本。"""
@@ -1246,6 +1388,9 @@ class AIFindingsService:
             f"窗口号 {window.window_id}；全局字符偏移 [{window.start},{window.end})；"
             f"页码 {window.pages or '未映射'}；边界类型 {window.boundary}。",
         ]
+        if getattr(window, "section_titles", None):
+            lines.append("【章节目次】" + "；".join(window.section_titles)
+                         + "。标题仅用于保持章节归属，正文分母不得跨章套用。")
         if window.hard_split:
             lines.append(
                 "本窗口在句子中间硬切；边界处被截断的半句话不得判为残句，"

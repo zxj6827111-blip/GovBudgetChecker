@@ -140,3 +140,59 @@ def test_two_qualified_endpoints_and_same_quote_duplicate_rules():
     kept, ledger = review.apply([issue, same, another])
     assert [item["id"] for item in kept] == ["ai-a", "ai-c"]
     assert ledger[0]["representative_id"] == "ai-a"
+
+
+def test_section_scope_preserves_next_page_note_and_flags_foreign_subheading():
+    from src.engine.final_semantic_rules import N04_SectionMismatch
+
+    overview = "第三部分 甲单位2025年度决算情况说明"
+    seven = "七、财政拨款“三公”经费支出决算情况说明"
+    eight = "八、政府性基金预算财政拨款收入支出决算情况说明"
+    nine = "九、国有资本经营预算财政拨款收入支出决算情况说明"
+    wrong = "（一）“三公”经费财政拨款支出决算总体情况说明。因公出国和公务用车支出均为0万元。"
+    note = "甲单位2025年度无政府性基金预算财政拨款收入和支出。"
+    [issue] = N04_SectionMismatch().apply(document(f"{overview}\n{seven}\n无三公支出。\n{eight}\n{wrong}",
+                                                  f"{note}\n{nine}\n无国资支出。"))
+    assert issue.severity == "manual_review"
+    assert any(ref["page"] == 3 and ref["span"] == note for ref in issue.location["table_refs"])
+    assert not N04_SectionMismatch().apply(document(f"{overview}\n{seven}\n{wrong}\n{eight}", f"{note}\n{nine}"))
+
+
+def test_reason_rules_use_same_item_and_do_not_assert_why_payments_decreased():
+    from src.engine.final_semantic_rules import N05_DirectionReason, N06_GenericReason
+
+    prefix = ("第三部分 甲单位2025年度决算情况说明\n五、一般公共预算财政拨款支出决算情况说明\n"
+              "1、城乡社区支出（类）管理事务（款）示范工程（项）。年初预算为92.35万元，支出决算为90.35万元。"
+              "决算数小于预算数的主要原因：")
+    [direction] = N05_DirectionReason().apply(document(prefix + "年中新增示范工程项目。"))
+    assert direction.severity == "manual_review"
+    assert not N05_DirectionReason().apply(document(prefix + "年中新增项目，但原工程款延期支付。"))
+    [generic] = N06_GenericReason().apply(document(prefix + "按项目实际支出。"))
+    assert generic.severity == "manual_review"
+    assert not N06_GenericReason().apply(document(prefix + "按项目实际支出。", "具体原因是原施工款延期。"))
+
+
+def test_audit_quote_cannot_cut_decimal_digits_or_the_unit():
+    from src.engine.ai.audit_contract import validate_audit_items
+
+    text = "住房保障支出194.50万元，占3.74%。"
+    for quote in ("94.50万元", "住房保障支出194.5", "住房保障支出194.50"):
+        parsed = validate_audit_items([{"quote": quote, "problem_type": "ratio_recalc",
+                                       "confidence": .95, "severity": "medium", "suggestion": "核对分母"}],
+                                      window_text=text)
+        assert parsed.reasons == {"partial_numeric_quote": 1}
+    full = validate_audit_items([{"quote": text, "problem_type": "ratio_recalc",
+                                 "confidence": .95, "severity": "medium", "suggestion": "核对分母"}],
+                                window_text=text)
+    assert full.status == "ok"
+
+
+def test_final_window_plan_covers_long_text_without_truncating_at_legacy_limit():
+    from src.services.ai_window_builder import final_audit_plan, uncovered_ranges
+
+    pages = ["2025年度单位决算"] + ["跨页续行内容。" * 2000] * 28
+    full, _, windows = final_audit_plan(pages)
+    assert len(windows) > 12
+    assert all(len(window.text) <= 24000 for window in windows)
+    assert not uncovered_ranges(windows, len(full))
+    assert {page for window in windows for page in window.pages} == set(range(1, len(pages) + 1))

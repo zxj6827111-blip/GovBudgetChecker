@@ -269,6 +269,7 @@ class ExtractorConfig:
     specialty_retries: int = field(
         default_factory=lambda: _read_int_env("AI_AUDIT_UNIT_RETRIES", 1, 0, 2)
     )
+    recover_incomplete_audit: bool = False
     specialty_retry_delay: float = field(
         default_factory=lambda: _read_float_env("AI_AUDIT_UNIT_RETRY_DELAY", 1.5)
     )
@@ -830,9 +831,11 @@ class ExtractorClient:
             section_text, structured_context, specialty, attempt=1
         )
         retries = max(0, int(self.config.specialty_retries or 0))
+        if self.config.recover_incomplete_audit:
+            retries = min(1, retries)
         while (
-            outcome.status == "error"
-            and outcome.retryable
+            ((outcome.status == "error" and outcome.retryable)
+             or (self.config.recover_incomplete_audit and outcome.status in {"partial", "invalid", "truncated"}))
             and int(outcome.retry_count or 0) < retries
         ):
             delay = max(0.0, float(self.config.specialty_retry_delay or 0))
@@ -844,6 +847,13 @@ class ExtractorClient:
                 specialty,
                 attempt=int(outcome.attempts or 1) + 1,
             )
+            if self.config.recover_incomplete_audit and outcome.issues:
+                # 定向续跑仍保留首轮已获证据，窗口合并负责按原文事实去重。
+                retried.issues = [*outcome.issues, *retried.issues]
+                if retried.status == "empty":
+                    retried.status = "ok"
+                elif retried.status not in {"ok", "empty"}:
+                    retried.status = "partial"
             retried.attempts_log = [*outcome.attempts_log, *retried.attempts_log]
             retried.raw_exchanges = [*outcome.raw_exchanges, *retried.raw_exchanges]
             retried.attempts = len(retried.attempts_log)
@@ -868,7 +878,12 @@ class ExtractorClient:
                 retried.error_type = None
                 retried.http_status = None
             if retried.calls:
+                retried.calls[-1]["status"] = retried.status
                 retried.calls[-1]["attempts"] = retried.attempts
+                if self.config.recover_incomplete_audit:
+                    retried.calls[-1]["first_status"] = outcome.status
+                    retried.calls[-1]["first_rejection_reasons"] = dict(outcome.rejection_reasons)
+                    retried.calls[-1]["retained_from_first_attempt"] = len(outcome.issues)
                 retried.calls[-1]["retry_count"] = retried.retry_count
                 retried.calls[-1]["retried"] = True
             outcome = retried
@@ -900,6 +915,14 @@ class ExtractorClient:
             "error_type": outcome.error_type,
             "http_status": outcome.http_status,
         }
+
+    async def audit_specialty_once(
+        self, section_text: str, structured_context: Optional[str], specialty: str, *, attempt: int,
+    ) -> AuditOutcome:
+        """带原窗口专业和尝试序号执行一次，供定向续跑复用同一校验契约。"""
+        if not self.config.enabled or not section_text.strip() or specialty not in SPECIALTIES:
+            raise ValueError("续跑专业或原文窗口不可用")
+        return await self._run_direct_specialty(section_text, structured_context, specialty, attempt=attempt)
 
     async def _direct_semantic_audit(
         self,

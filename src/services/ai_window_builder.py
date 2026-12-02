@@ -25,6 +25,7 @@ class TextWindow:
     hard_split: bool = False
     prefix_context: str = ""
     suffix_context: str = ""
+    section_titles: List[str] = field(default_factory=list)
 
     def to_dict(self, full_text: str) -> dict:
         return {
@@ -40,6 +41,7 @@ class TextWindow:
             "suffix_chars": len(self.suffix_context),
             "prefix_sha1": _sha1(self.prefix_context) if self.prefix_context else None,
             "suffix_sha1": _sha1(self.suffix_context) if self.suffix_context else None,
+            "section_titles": list(self.section_titles),
         }
 
 
@@ -49,20 +51,28 @@ def build_text_windows(
     *,
     window_chars: int,
     overlap_chars: int,
-    max_windows: int,
+    max_windows: Optional[int],
+    section_headings: Sequence = (),
+    strict_cap: bool = False,
 ) -> List[TextWindow]:
     text = full_text or ""
     if not text:
         return []
     window_chars = max(200, int(window_chars))
     overlap_chars = max(0, min(int(overlap_chars), window_chars // 2))
-    max_windows = max(1, int(max_windows))
+    max_windows = max(1, int(max_windows)) if max_windows is not None else None
     text_len = len(text)
     windows: List[TextWindow] = []
     start = 0
-    while start < text_len and len(windows) < max_windows:
+    while start < text_len and (max_windows is None or len(windows) < max_windows):
         target_end = min(start + window_chars, text_len)
-        end, boundary, hard_split = _window_end(text, start, target_end)
+        min_section_end = start + int((target_end - start) * _MIN_WINDOW_RATIO)
+        headings_near_end = [heading.start for heading in section_headings
+                             if min_section_end <= heading.start <= target_end]
+        if headings_near_end and target_end < text_len:
+            end, boundary, hard_split = headings_near_end[-1], "chapter", False
+        else:
+            end, boundary, hard_split = _window_end(text, start, target_end, strict_cap=strict_cap)
         page_list = pages_for_range(page_offsets, start, end)
         prefix = text[max(0, start - _CONTEXT_CHARS):start]
         suffix = text[end:min(text_len, end + _CONTEXT_CHARS)]
@@ -77,6 +87,8 @@ def build_text_windows(
                 hard_split=hard_split,
                 prefix_context=prefix,
                 suffix_context=suffix,
+                section_titles=[heading.title for heading in section_headings
+                                if heading.start < end and heading.end > start],
             )
         )
         if end >= text_len:
@@ -94,7 +106,7 @@ def build_text_windows(
     return windows
 
 
-def _window_end(text: str, start: int, target_end: int) -> Tuple[int, str, bool]:
+def _window_end(text: str, start: int, target_end: int, *, strict_cap: bool = False) -> Tuple[int, str, bool]:
     text_len = len(text)
     if target_end >= text_len:
         return text_len, "end_of_text", False
@@ -104,11 +116,27 @@ def _window_end(text: str, start: int, target_end: int) -> Tuple[int, str, bool]
         if text[index] in _SENTENCE_END:
             return index + 1, "sentence", False
     # 当前句比窗口长：向后找一个近的句末，避免把一句话切成两半。
-    forward_limit = min(text_len, target_end + max(400, (target_end - start) // 2))
+    forward_limit = target_end if strict_cap else min(text_len, target_end + max(400, (target_end - start) // 2))
     for index in range(target_end, forward_limit):
         if text[index] in _SENTENCE_END:
             return index + 1, "sentence_extended", False
     return target_end, "hard_split", True
+
+
+def final_audit_plan(page_texts, *, window_chars=24000, overlap_chars=400):
+    from src.engine.final_sections import final_headings
+
+    offsets = []
+    cursor = 0
+    for page, content in enumerate(page_texts, 1):
+        offsets.append((cursor, cursor + len(content), page))
+        cursor += len(content) + 1
+    full_text = "\n".join(page_texts)
+    windows = build_text_windows(
+        full_text, offsets, window_chars=min(24000, window_chars), overlap_chars=overlap_chars,
+        max_windows=None, section_headings=final_headings(page_texts), strict_cap=True,
+    )
+    return full_text, offsets, windows
 
 
 def _next_sentence_start(text: str, index: int) -> int:

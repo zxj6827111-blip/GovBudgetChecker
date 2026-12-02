@@ -16,7 +16,7 @@ from src.services.rule_source_binding import _indexed_text, _native_span
 from src.services.text_source_relations import _verified_spans
 
 POLICY = "final-review-sources-v1"
-MATCHER_VERSION = 4
+MATCHER_VERSION = 5
 MAP_KEY = "review_source_grouping"
 _BASIC = "一般公共预算财政拨款基本支出决算表"
 _THREE = "财政拨款“三公”经费支出决算表"
@@ -390,26 +390,58 @@ def _verified_text_edit(rule, ai, bounds, pages, digest):
     original, replacement = (_compact(edit.get(field)) for field in ("original", "replacement"))
     if len(original) < 3 or not replacement:
         return None
-    proposed = _compact(_claim(ai, "expected"))
-    advice = _compact(ai.get("suggestion"))
-    if not proposed and not re.search(rf"(?:改为|应为|更正为|修正为){re.escape(replacement)}", advice):
-        return None
-    if proposed and proposed != replacement:
+    expected = _compact(_claim(ai, "expected"))
+    advice = str(ai.get("suggestion") or "")
+    proposed = {expected} if expected else set(
+        _compact(value) for value in re.findall(
+            r"""(?:改为|应为|更正为|修正为)[“"‘']([^”"’']+)""", advice
+        )
+    )
+    if not proposed:
         return None
 
-    # 两来源必须共同覆盖原页同一次出现的错词，规则的其他表页是佐证。
+    # 模型可能只引用需改的词头，规则则包含核词语境。核对同一原页字符上的
+    # 最小变化和替换结果，不能按包含关系把该句的其他意见并进来。
+    prefix = 0
+    while prefix < min(len(original), len(replacement)) and original[prefix] == replacement[prefix]:
+        prefix += 1
+    suffix = 0
+    while (suffix < min(len(original), len(replacement)) - prefix
+           and original[-1 - suffix] == replacement[-1 - suffix]):
+        suffix += 1
+    original_change_end = len(original) - suffix
+    replacement_change_end = len(replacement) - suffix
     for page, offset, quote, offsets in _verified_spans(rule, pages, digest):
         if page != (rule.get("page_number") or (rule.get("location") or {}).get("page")):
             continue
         positions = list(re.finditer(re.escape(original), quote))
         if len(positions) != 1:
             continue
-        match = positions[0]
-        begin, end = offset + offsets[match.start()], offset + offsets[match.end() - 1] + 1
-        if any(_within(bound, page, begin, end) for bound in bounds):
-            return {"page": page, "original": original, "replacement": replacement,
-                    "message": rule.get("message"), "suggestion": f"将“{original}”改为“{replacement}”。"}
+        base = positions[0].start()
+        for left in range(prefix + 1):
+            for right in range(original_change_end, len(original) + 1):
+                if right - left < 3 or replacement[left:replacement_change_end + right - original_change_end] not in proposed:
+                    continue
+                begin, end = offset + offsets[base + left], offset + offsets[base + right - 1] + 1
+                if any(_within(bound, page, begin, end) for bound in bounds):
+                    return {"page": page, "original": original, "replacement": replacement,
+                            "message": rule.get("message"), "suggestion": f"将“{original}”改为“{replacement}”。"}
     return None
+
+
+def _group_ai_ids(group):
+    return group.get("ai_ids") or [group["ai_id"]]
+
+
+def _make_group(payload, digest, rid, ai_ids, kind, proof, bound_by_ai):
+    identity = [POLICY, payload.get("job_id"), payload["analysis_revision"], digest, rid, ai_ids[0]]
+    issue_id = "review-group-" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:32]
+    group = {"id": issue_id, "rule_id": rid, "ai_id": ai_ids[0], "kind": kind, "proof": proof,
+             "ai_quotes": list(bound_by_ai.get(ai_ids[0], {}).values())}
+    if len(ai_ids) > 1:
+        group["ai_ids"] = ai_ids
+        group["ai_quotes_by_id"] = {aid: list(bound_by_ai.get(aid, {}).values()) for aid in ai_ids}
+    return group
 
 
 def compile_grouping(payload, source_pdf: Path):
@@ -467,14 +499,20 @@ def compile_grouping(payload, source_pdf: Path):
 
     counts = Counter(item_id for pair in proposals for item_id in pair)
     groups = []
+    proved_edits = {}
     for (rid, aid), (kind, proof) in sorted(proposals.items()):
-        if counts[rid] != 1 or counts[aid] != 1:
+        if counts[aid] != 1:
             continue
-        key = [POLICY, payload.get("job_id"), payload["analysis_revision"], digest, rid, aid]
-        issue_id = "review-group-" + hashlib.sha256(json.dumps(key).encode()).hexdigest()[:32]
-        groups.append({"id": issue_id, "rule_id": rid, "ai_id": aid, "kind": kind, "proof": proof,
-                       "ai_quotes": list(bound_by_ai.get(aid, {}).values())})
-    used = {group["ai_id"] for group in groups}
+        if kind == "proofed_text_edit":
+            if rid not in proved_edits:
+                proved_edits[rid] = (proof, [])
+            proved_edits[rid][1].append(aid)
+            continue
+        if counts[rid] == 1:
+            groups.append(_make_group(payload, digest, rid, [aid], kind, proof, bound_by_ai))
+    for rid, (proof, candidate_ids) in sorted(proved_edits.items()):
+        groups.append(_make_group(payload, digest, rid, candidate_ids, "proofed_text_edit", proof, bound_by_ai))
+    used = {aid for group in groups for aid in _group_ai_ids(group)}
     unresolved = {}
     for aid, refs in bound_by_ai.items():
         if aid in used:
@@ -531,18 +569,20 @@ def group_findings(result, grouping):
     ai = {item.get("id"): item for item in result.get("ai_findings") or []}
     findings = {}
     for group in grouping.get("groups") or []:
-        rule, candidate = rules.get(group["rule_id"]), ai.get(group["ai_id"])
-        if rule is None or candidate is None:
+        rule = rules.get(group["rule_id"])
+        candidates = [ai.get(aid) for aid in _group_ai_ids(group)]
+        if rule is None or any(item is None for item in candidates):
             raise ValueError("review source grouping no longer matches analysis findings")
         proof = group["proof"]
-        members = list(dict.fromkeys([rule["id"], candidate["id"],
+        members = list(dict.fromkeys([rule["id"], *(item["id"] for item in candidates),
                                       *((rule.get("location") or {}).get("merged_issue_ids") or [])]))
         source_details = [
             {"id": item["id"], "source": item.get("source"), "rule_id": item.get("rule_id"),
              "severity": item.get("severity"), "title": item.get("title"), "message": item.get("message"),
              "suggestion": item.get("suggestion"),
-             "evidence": group.get("ai_quotes") if item is candidate else item.get("evidence")}
-            for item in (rule, candidate)
+             "evidence": ((group.get("ai_quotes_by_id") or {}).get(item["id"]) or group.get("ai_quotes"))
+             if item is not rule else item.get("evidence")}
+            for item in (rule, *candidates)
         ]
         message = proof.get("message") or rule.get("message")
         location = rule.get("location") or {}
@@ -569,7 +609,7 @@ def grouped_result(result, grouping):
     if not findings:
         return result
     replaced = {group["rule_id"]: findings[group["id"]] for group in grouping["groups"]}
-    consumed = {group["ai_id"] for group in grouping["groups"]}
+    consumed = {aid for group in grouping["groups"] for aid in _group_ai_ids(group)}
     merged = dict(result.get("merged") or {})
     for key in ("merged_ids", "candidate_issue_ids", "manual_review_issue_ids"):
         if key in merged:
@@ -628,8 +668,9 @@ async def prepare_current_grouping(job_id, *, publish=False):
         if grouping is None or existing.get("file_hash") != grouping["file_hash"]:
             return {"status": "already_published", "grouping": existing}
         # 升级未结任务时仅补充不冲突的新组，已生效的 ID 和归类证据保留。
-        members = {item[key] for item in existing["groups"] for key in ("rule_id", "ai_id")}
-        added = [item for item in grouping["groups"] if item["rule_id"] not in members and item["ai_id"] not in members]
+        members = {uid for item in existing["groups"] for uid in [item["rule_id"], *_group_ai_ids(item)]}
+        added = [item for item in grouping["groups"]
+                 if not members.intersection([item["rule_id"], *_group_ai_ids(item)])]
         grouping = {**existing, "groups": [*existing["groups"], *added],
                     "unresolved": {key: value for key, value in grouping["unresolved"].items() if key not in members},
                     "matcher_version": MATCHER_VERSION}

@@ -265,7 +265,8 @@ def resolve_job_runtime(job_id: str, profile_id: str | None = None) -> dict[str,
         raise ValueError("任务模型配置无法读取，请重新保存密钥后重分析") from exc
 
 
-def audit_time_budget(timeout_s: int) -> int:
+def audit_time_budget(timeout_s: float, *, planned_windows: int | None = None,
+                      specialty_count: int = 1, default_concurrency: int = 2) -> int:
     """Allow each audit batch its request timeout and one retry."""
     import math
     def number(name: str, default: int) -> int:
@@ -273,5 +274,6 @@ def audit_time_budget(timeout_s: int) -> int:
             return max(1, min(100, int(os.getenv(name, str(default)))))
         except ValueError:
             return default
-    batches = math.ceil(number("AI_AUDIT_MAX_WINDOWS", 12) / number("AI_AUDIT_MAX_CONCURRENCY", 2))
-    return min(6600, max(120, batches * (timeout_s * 2 + 5) + 30))
+    windows = planned_windows if planned_windows is not None else number("AI_AUDIT_MAX_WINDOWS", 12)
+    batches = math.ceil(windows / number("AI_AUDIT_MAX_CONCURRENCY", default_concurrency))
+    return int(min(6600, max(120, batches * specialty_count * (timeout_s * 2 + 5) + 30)))

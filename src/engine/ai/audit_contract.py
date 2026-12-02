@@ -141,6 +141,28 @@ def locate_quote(window_text: str, quote: str) -> Optional[Tuple[int, int]]:
     return start, end
 
 
+_MONEY_TOKEN = re.compile(
+    r"[+\-−＋－]?\d+(?:[ \t]*[,.，．][ \t]*\d+)*"
+    r"(?:[ \t]*(?:万元|亿元|元|[%％]))?"
+)
+_NUMERIC_PROBLEMS = {
+    "ratio_recalc", "sum_mismatch", "unit_scope_conflict", "direction_conflict", "cross_section_conflict",
+}
+
+
+def complete_numeric_span(text: str, span: Tuple[int, int]) -> bool:
+    """命中不得从原金额、百分比、正负号或单位内起止。"""
+    start, end = span
+    if not (0 <= start < end <= len(text)):
+        return False
+    # 引文首尾才能切断数字，不必为同一长文反复全量扫描数字。
+    left = max(0, start - 80)
+    right = min(len(text), end + 80)
+    return not any(begin < start < finish or begin < end < finish
+                   for token in _MONEY_TOKEN.finditer(text[left:right])
+                   for begin, finish in [(left + token.start(), left + token.end())])
+
+
 def validate_audit_items(
     items: Any,
     *,
@@ -222,6 +244,9 @@ def _validate_one(
         return None, "unknown_problem_type", _text(
             raw.get("problem_type") or raw.get("type") or raw.get("category")
         )[:40]
+
+    if problem_type in _NUMERIC_PROBLEMS and not complete_numeric_span(window_text, located):
+        return None, "partial_numeric_quote", None
 
     severity = _SEVERITIES.get(_text(raw.get("severity")).lower())
     if not severity:
@@ -378,7 +403,8 @@ def _evidence_pairs(
             continue
         quote = _text(item.get("quote"))
         page = _page(item.get("page"))
-        if not quote or locate_quote(window_text, quote) is None:
+        located = locate_quote(window_text, quote) if quote else None
+        if located is None:
             reasons["evidence_pair_quote_not_in_window"] = (
                 reasons.get("evidence_pair_quote_not_in_window", 0) + 1
             )
@@ -392,6 +418,10 @@ def _evidence_pairs(
                     "reason": "quote_not_contiguous_in_window",
                 }
             )
+            continue
+        if not complete_numeric_span(window_text, located):
+            reasons["evidence_pair_partial_numeric_quote"] = reasons.get("evidence_pair_partial_numeric_quote", 0) + 1
+            rejected.append({"quote": quote, "page": page, "reason": "partial_numeric_quote"})
             continue
         pairs.append(
             {

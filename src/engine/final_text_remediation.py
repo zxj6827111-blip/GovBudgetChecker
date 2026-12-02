@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 
-from .checklist_support import compact, subject_scope
+from .checklist_support import compact, is_toc_page, page_has_table, subject_scope
 from .rules_v33 import ALL_RULES, Document, Issue, Rule
 
 # 仅列主方案已经给出纠字依据的词形。候选词频不参与判定。
@@ -178,7 +178,7 @@ class N09_TemplateResidue(Rule):
                 if issue:
                     issues.append(issue)
         for page, original in enumerate(doc.page_texts, 1):
-            if not original or page > len(text.pages):
+            if not original or is_toc_page(original) or page_has_table(doc, page - 1):
                 continue
             for match in re.finditer(r"其中[ \t]*:|[%％][ \t]*(?:[,，][ \t]*)?;|(?<=\d)，(?=\d{3}(?:\.\d+)?[ \t]*(?:万|亿)?元)", original):
                 if re.search(r"https?://|[A-Za-z]{3,}", original[max(0, match.start() - 50):match.end() + 50]):
