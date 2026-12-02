@@ -14,7 +14,9 @@ import traceback
 import re
 
 from src.schemas.issues import IssueItem, JobContext, AnalysisConfig
-from src.engine.ai.extractor_client import ExtractorClient, ExtractorConfig
+from src.engine.ai.extractor_client import (
+    AuditIssueList, AuditOutcome, ExtractorClient, ExtractorConfig, _combine_outcomes,
+)
 from src.engine.ai.audit_prompts import SPECIALTIES
 from src.services.check_progress import update_progress
 from src.services.ai_issue_interpreter import interpret_ai_issue, normalize_ai_severity
@@ -31,6 +33,11 @@ from src.utils.logging_config import describe_exception, safe_log_extra
 from src.utils.provenance import ENGINE_VERSION, read_finding_provenance
 
 logger = logging.getLogger(__name__)
+
+
+def _attempt_count(receipt: Mapping[str, Any]) -> int:
+    attempts = receipt.get("attempts")
+    return 1 if attempts is None else max(0, int(attempts))
 
 
 class AIFindingsService:
@@ -323,12 +330,13 @@ class AIFindingsService:
         for unit in old_coverage.get("failed_units") or []:
             window = windows[unit["window_id"]]
             specialty = unit["specialty"]
-            if int(unit.get("attempts") or 1) >= 2:
+            first_attempts = _attempt_count(unit)
+            if first_attempts >= 2:
                 pending.append(deepcopy(unit))
                 continue
             outcome = await self.ai_client.audit_specialty_once(
                 window.text, self._window_audit_context(window), specialty,
-                attempt=int(unit.get("attempts") or 1) + 1,
+                attempt=first_attempts + 1,
             )
             for issue in outcome.issues:
                 self._shift_issue_span(issue, window.start, len(all_text))
@@ -355,18 +363,68 @@ class AIFindingsService:
                        "added_ids": added_ids, "noise_decisions": decisions}
             resumed.append(receipt)
             if outcome.status not in {"ok", "empty"}:
-                pending.append({**unit, "status": outcome.status, "attempts": int(unit.get("attempts") or 1) + 1,
-                                "rejection_reasons": dict(outcome.rejection_reasons)})
-        # 旧窗口如有失读范围，补齐一个专业也不能标整份完成。
-        succeeded = previous_succeeded + sum(
-            row["resume"]["status"] in {"ok", "empty"} for row in resumed
+                pending.append({
+                    **unit, "status": outcome.status, "attempts": first_attempts + 1,
+                    "retry_count": first_attempts, "error_type": outcome.error_type,
+                    "http_status": outcome.http_status, "retryable": outcome.retryable,
+                    "rejection_reasons": dict(outcome.rejection_reasons),
+                })
+        # 成功的专业由原成功回执和此次补跑共同决定。旧失败明细仅保留在尝试历史里。
+        coverage = deepcopy(old_coverage)
+        pending_keys = {(unit["window_id"], unit["specialty"]) for unit in pending}
+        effective_windows = {
+            specialty: [window for wid, window in windows.items() if (wid, specialty) not in pending_keys]
+            for specialty in SPECIALTIES
+        }
+        valid_empty = sum(row["resume"]["status"] == "empty" for row in resumed)
+        valid_findings = sum(row["resume"]["status"] == "ok" for row in resumed)
+        succeeded = previous_succeeded + valid_empty + valid_findings
+        gaps = uncovered_ranges(list(windows.values()), len(all_text))
+        complete = bool(planned and succeeded == planned and not pending and not gaps)
+        retry_calls = sum(_attempt_count(row["first_attempt"]) > 0 for row in resumed)
+        total_attempts = int(coverage.get("attempts_total", planned)) + len(resumed)
+        statuses = [unit["status"] for unit in pending]
+        coverage.update(
+            status="complete" if complete else "partial",
+            reason="all_planned_calls_valid" if complete else "window_or_call_incomplete",
+            succeeded_calls=succeeded,
+            effective_completed_calls=succeeded,
+            failed_units=pending,
+            failed_calls=sum(status in {"error", "invalid", "truncated"} for status in statuses),
+            partial_calls=statuses.count("partial"),
+            invalid_calls=statuses.count("invalid"),
+            truncated_calls=statuses.count("truncated"),
+            unknown_calls=sum(status not in {"error", "invalid", "truncated", "partial"} for status in statuses),
+            valid_empty_calls=int(coverage.get("valid_empty_calls") or 0) + valid_empty,
+            valid_finding_calls=int(coverage.get("valid_finding_calls") or 0) + valid_findings,
+            retried_calls=int(coverage.get("retried_calls") or 0) + retry_calls,
+            retry_attempts=int(coverage.get("retry_attempts") or 0) + retry_calls,
+            attempts_total=total_attempts,
+            uncovered_ranges=[
+                {**gap, "pages": pages_for_range(offsets, gap["start"], gap["end"]), "reason": "window_limit"}
+                for gap in gaps
+            ],
+            call_budget={**(coverage.get("call_budget") or {}), "attempts_total": total_attempts},
+            specialty_coverage=self._specialty_page_coverage(all_text, offsets, len(windows), effective_windows),
         )
-        complete = bool(planned and succeeded == planned and not pending and not old_coverage.get("uncovered_ranges"))
         return {"pdf_sha256": actual_hash, "original_ai_count": len(previous.get("ai_issues") or []),
-                "ai_issues": retained, "resumed_units": resumed,
-                "coverage": {**deepcopy(old_coverage), "succeeded_calls": succeeded,
-                             "effective_completed_calls": succeeded, "failed_units": pending,
-                             "status": "complete" if complete else "partial"}}
+                "ai_issues": retained, "resumed_units": [*(previous.get("resumed_units") or []), *resumed],
+                "coverage": coverage}
+
+    @staticmethod
+    def _specialty_page_coverage(all_text, page_offsets, planned_windows, effective_windows):
+        coverage = {}
+        for specialty, windows in effective_windows.items():
+            missing = uncovered_ranges(windows, len(all_text))
+            full_pages = [page for begin, end, page in page_offsets if end > begin and
+                          not any(begin < gap["end"] and end > gap["start"] for gap in missing)]
+            coverage[specialty] = {
+                "effective_windows": len(windows), "planned_windows": planned_windows,
+                "required_physical_pages": len(page_offsets), "fully_covered_physical_pages": full_pages,
+                "unreadable_or_blank_pages": [page for begin, end, page in page_offsets if begin == end],
+                "uncovered_ranges": missing,
+            }
+        return coverage
 
     def _empty_coverage(self, status: str, reason: str) -> Dict[str, Any]:
         return {
@@ -449,13 +507,13 @@ class AIFindingsService:
         if legacy_windows:
             planned = legacy_windows
         finished = len(calls)
-        attempts_total = sum(max(1, int(call.get("attempts") or 1)) for call in calls)
+        attempts_total = sum(_attempt_count(call) for call in calls)
         retried_calls = sum(
             1 for call in calls
             if int(call.get("retry_count") or 0) > 0
-            or int(call.get("attempts") or 1) > 1
+            or _attempt_count(call) > 1
         )
-        retry_attempts = sum(max(0, int(call.get("attempts") or 1) - 1) for call in calls)
+        retry_attempts = sum(max(0, _attempt_count(call) - 1) for call in calls)
         failed_units: List[Dict[str, Any]] = []
         for result in window_results:
             window = result.get("window")
@@ -477,7 +535,7 @@ class AIFindingsService:
                         "error_type": call.get("error_type"),
                         "http_status": call.get("http_status"),
                         "retryable": call.get("retryable"),
-                        "attempts": int(call.get("attempts") or 1),
+                        "attempts": _attempt_count(call),
                         "retry_count": int(call.get("retry_count") or 0),
                         "accepted_count": call.get("accepted_count"),
                         "rejected_count": call.get("rejected_count"),
@@ -488,20 +546,13 @@ class AIFindingsService:
             {page for window in windows for page in window.pages}
         )
         total_pages = len(page_offsets)
-        specialty_coverage = {}
-        for specialty in SPECIALTIES:
-            effective = [result["window"] for result in window_results
-                         if any(call.get("specialty") == specialty and call.get("status") in succeeded_statuses
-                                for call in (result.get("outcome") or {}).get("calls") or [])]
-            missing = uncovered_ranges(effective, len(all_text))
-            full_pages = [page for begin, end, page in page_offsets if end > begin and
-                          not any(begin < gap["end"] and end > gap["start"] for gap in missing)]
-            specialty_coverage[specialty] = {
-                "effective_windows": len(effective), "planned_windows": len(windows),
-                "required_physical_pages": total_pages, "fully_covered_physical_pages": full_pages,
-                "unreadable_or_blank_pages": [page for begin, end, page in page_offsets if begin == end],
-                "uncovered_ranges": missing,
-            }
+        effective_windows = {
+            specialty: [result["window"] for result in window_results
+                        if any(call.get("specialty") == specialty and call.get("status") in succeeded_statuses
+                               for call in (result.get("outcome") or {}).get("calls") or [])]
+            for specialty in SPECIALTIES
+        }
+        specialty_coverage = self._specialty_page_coverage(all_text, page_offsets, len(windows), effective_windows)
         if not windows:
             status = "not_run"
             reason = "no_windows"
@@ -599,7 +650,7 @@ class AIFindingsService:
                 continue
             for call in outcome.get("calls") or []:
                 calls.append(dict(call))
-                call_attempts = max(1, int(call.get("attempts") or 1))
+                call_attempts = _attempt_count(call)
                 attempts_total += call_attempts
                 if call_attempts > 1:
                     retried_units += 1
@@ -1120,6 +1171,26 @@ class AIFindingsService:
                 unit="段文本",
             )
 
+        final_audit = getattr(self, "_final_audit", False)
+        reached_deadline = False
+
+        def deadline_outcome(outcomes, attempts):
+            combined = _combine_outcomes(list(outcomes.values()))
+            combined.status = "partial"
+            calls = {call["specialty"]: call for call in combined.calls if call.get("specialty")}
+            for specialty in SPECIALTIES:
+                current = calls.get(specialty) or {}
+                observed = int(current.get("attempts") or 0)
+                count = attempts.get(specialty, 0)
+                if not current or observed < count:
+                    calls[specialty] = {
+                        **current, "specialty": specialty, "status": "partial", "error_type": "audit_deadline",
+                        "attempts": count, "retry_count": max(0, count - 1),
+                    }
+            combined.calls = [calls[specialty] for specialty in SPECIALTIES]
+            combined.attempts = sum(int(call.get("attempts") or 0) for call in combined.calls)
+            return combined
+
         async def audit_one(window: Any) -> Dict[str, Any]:
             nonlocal completed, failed
             window_hash = hashlib.sha1(
@@ -1133,12 +1204,20 @@ class AIFindingsService:
                 "boundary": window.boundary,
                 "hard_split": bool(window.hard_split),
             }
+            specialty_outcomes: Dict[str, AuditOutcome] = {}
+            attempts: Dict[str, int] = {}
+
+            def remember(outcome: AuditOutcome) -> None:
+                if outcome.specialty:
+                    specialty_outcomes[outcome.specialty] = outcome
+
+            observers = {"on_outcome": remember, "on_attempt": attempts.__setitem__} if final_audit else {}
             async with semaphore:
                 try:
                     window_issues = await self.ai_client.ai_full_report_audit(
                         window.text,
                         window_hash,
-                        structured_context=self._window_audit_context(window),
+                        structured_context=self._window_audit_context(window), **observers,
                     )
                 except asyncio.CancelledError:
                     failed += 1
@@ -1150,7 +1229,10 @@ class AIFindingsService:
                             "timestamp": time.time(),
                         }
                     )
-                    raise
+                    if not reached_deadline:
+                        raise
+                    raw = deadline_outcome(specialty_outcomes, attempts)
+                    window_issues = AuditIssueList(raw.issues, raw)
                 except Exception as exc:
                     failed += 1
                     error_text = self.ai_client._safe_error_text(exc)
@@ -1339,7 +1421,7 @@ class AIFindingsService:
                 "outcome": outcome_dict,
             }
 
-        if not getattr(self, "_final_audit", False):
+        if not final_audit:
             return list(await asyncio.gather(*(audit_one(window) for window in windows)))
 
         from src.services.ai_model_settings import audit_time_budget
@@ -1350,6 +1432,7 @@ class AIFindingsService:
         tasks = [asyncio.create_task(audit_one(window)) for window in windows]
         try:
             _, pending = await asyncio.wait(tasks, timeout=deadline)
+            reached_deadline = bool(pending)
             for task in pending:
                 task.cancel()
             if pending:
@@ -1360,9 +1443,7 @@ class AIFindingsService:
             await asyncio.gather(*tasks, return_exceptions=True)
             raise
         return [task.result() if not task.cancelled() else {
-            "window": window, "issues": [], "outcome": {"status": "partial", "calls": [
-                {"specialty": specialty, "status": "partial", "error_type": "audit_deadline"}
-                for specialty in SPECIALTIES]},
+            "window": window, "issues": [], "outcome": deadline_outcome({}, {}).to_dict(),
         } for window, task in zip(windows, tasks, strict=True)]
 
     def _window_page_context(self, start: int, length: int) -> str:

@@ -227,3 +227,114 @@ def test_main_heading_wrap_does_not_hide_child_chapters():
             f"第三部分 甲单位 {title}\n七、财政拨款“三公”经费支出决算情况说明\n本年无三公支出。",
         ])
         assert [heading.kind for heading in headings] == ["part_three", "three_public"]
+
+
+def test_deadline_keeps_completed_specialty_in_the_same_window(monkeypatch):
+    import asyncio
+
+    from src.engine.ai.audit_prompts import SPECIALTIES
+    from src.engine.ai.extractor_client import AuditOutcome
+    from src.schemas.issues import AnalysisConfig
+    from src.services.ai_findings import AIFindingsService
+    from src.services.ai_window_builder import final_audit_plan
+
+    service = AIFindingsService(AnalysisConfig())
+    service._final_audit = True
+    service.ai_client.config.enabled = True
+    service.ai_client.config.specialty_retries = 0
+    full_text, offsets, windows = final_audit_plan(["一段已经处理的决算说明。"])
+    service.page_offsets = offsets
+    monkeypatch.setattr("src.services.ai_model_settings.audit_time_budget", lambda *args, **kw: 10.02)
+
+    async def direct(text, structured_context, specialty, *, attempt):
+        if specialty == SPECIALTIES[1]:
+            await asyncio.Event().wait()
+        issue = {"problem_type": "grammar", "quote": text, "span": [0, len(text)]}
+        return AuditOutcome(status="ok", specialty=specialty, issues=[issue], accepted_count=1,
+                            calls=[{"specialty": specialty, "status": "ok", "attempts": attempt}])
+
+    monkeypatch.setattr(service.ai_client, "_run_direct_specialty", direct)
+    [result] = asyncio.run(service._run_window_audits(windows, "recheck", len(full_text)))
+    assert [item["quote"] for item in result["issues"]] == [full_text]
+    assert [(call["specialty"], call["status"]) for call in result["outcome"]["calls"]] == [
+        (SPECIALTIES[0], "ok"), (SPECIALTIES[1], "partial"),
+    ]
+
+
+def test_resumed_specialty_reconciles_receipt_counters(tmp_path, monkeypatch):
+    import asyncio
+    import hashlib
+
+    from src.engine.ai.audit_prompts import SPECIALTIES
+    from src.engine.ai.extractor_client import AuditOutcome
+    from src.schemas.issues import AnalysisConfig, JobContext
+    from src.services.ai_findings import AIFindingsService
+    from src.services.ai_window_builder import final_audit_plan
+
+    file = tmp_path / "replay.pdf"
+    file.write_bytes(b"checkpoint identity")
+    pages = ["一段决算说明。"]
+    full_text, _, [window] = final_audit_plan(pages)
+    service = AIFindingsService(AnalysisConfig())
+    context = JobContext(job_id="replay", pdf_path=str(file), page_texts=pages, pages=1)
+    previous = {
+        "pdf_sha256": hashlib.sha256(file.read_bytes()).hexdigest(),
+        "ai_issues": [],
+        "coverage": {
+            "status": "partial", "reason": "window_or_call_incomplete", "planned_calls": 2,
+            "succeeded_calls": 1, "valid_finding_calls": 1, "valid_empty_calls": 0,
+            "failed_calls": 0, "partial_calls": 1, "attempts_total": 2, "retry_attempts": 0,
+            "failed_units": [{"specialty": SPECIALTIES[1], "window_id": 0, "status": "partial", "attempts": 1}],
+            "windows": [window.to_dict(full_text)], "uncovered_ranges": [],
+        },
+    }
+
+    async def complete(*args, **kwargs):
+        return AuditOutcome(status="empty", specialty=SPECIALTIES[1])
+
+    monkeypatch.setattr(service.ai_client, "audit_specialty_once", complete)
+    result = asyncio.run(service.resume_failed_units(context, previous))
+    coverage = result["coverage"]
+    assert coverage["status"] == "complete"
+    assert coverage["reason"] == "all_planned_calls_valid"
+    assert coverage["succeeded_calls"] == 2
+    assert coverage["valid_empty_calls"] == 1 and coverage["valid_finding_calls"] == 1
+    assert coverage["partial_calls"] == 0 and coverage["failed_units"] == []
+    assert coverage["attempts_total"] == 3 and coverage["retry_attempts"] == 1
+    assert all(row["fully_covered_physical_pages"] == [1] for row in coverage["specialty_coverage"].values())
+
+
+def test_deadline_during_specialty_retry_keeps_first_attempt_findings(monkeypatch):
+    import asyncio
+
+    from src.engine.ai.audit_prompts import SPECIALTIES
+    from src.engine.ai.extractor_client import AuditOutcome
+    from src.schemas.issues import AnalysisConfig
+    from src.services.ai_findings import AIFindingsService
+    from src.services.ai_window_builder import final_audit_plan
+
+    service = AIFindingsService(AnalysisConfig())
+    service._final_audit = True
+    service.audit_max_concurrency = 1
+    service.ai_client.config.enabled = True
+    service.ai_client.config.recover_incomplete_audit = True
+    service.ai_client.config.specialty_retries = 1
+    service.ai_client.config.specialty_retry_delay = 0
+    full_text, offsets, windows = final_audit_plan(["一段仍需复核的决算说明。" * 30], window_chars=200)
+    service.page_offsets = offsets
+    monkeypatch.setattr("src.services.ai_model_settings.audit_time_budget", lambda *args, **kw: 10.02)
+
+    async def direct(text, structured_context, specialty, *, attempt):
+        if attempt == 2:
+            await asyncio.Event().wait()
+        issue = {"problem_type": "grammar", "quote": text, "span": [0, len(text)]}
+        return AuditOutcome(status="partial", specialty=specialty, issues=[issue], accepted_count=1,
+                            calls=[{"specialty": specialty, "status": "partial", "attempts": attempt}])
+
+    monkeypatch.setattr(service.ai_client, "_run_direct_specialty", direct)
+    first, *unstarted = asyncio.run(service._run_window_audits(windows, "recheck", len(full_text)))
+    assert [item["quote"] for item in first["issues"]] == [windows[0].text]
+    assert [(call["specialty"], call["attempts"]) for call in first["outcome"]["calls"]] == [
+        (SPECIALTIES[0], 2), (SPECIALTIES[1], 0),
+    ]
+    assert unstarted and all(unit["outcome"]["attempts"] == 0 for unit in unstarted)
