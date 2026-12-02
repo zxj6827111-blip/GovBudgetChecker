@@ -1,3 +1,4 @@
+import { jsonDataResponse } from "@/lib/largeJsonResponse";
 import { NextResponse } from "next/server";
 
 import { apiBase } from "@/lib/apiBase";
@@ -16,7 +17,7 @@ function parsePayload(text: string): Record<string, unknown> {
 }
 
 export async function GET(
-  _request: Request,
+  request: Request,
   { params }: { params: Promise<{ jobUuid: string }> },
 ) {
   const jobUuid = encodeURIComponent((await params).jobUuid);
@@ -33,9 +34,9 @@ export async function GET(
         getLocalJobDetail(rawJobUuid),
         getLocalStructuredIngest(rawJobUuid).catch(() => ({})),
       ]);
-      return NextResponse.json({ ...detail, structured_ingest, source: "local-fallback" }, { status: 200 });
+      return jsonDataResponse(request, { ...detail, structured_ingest, source: "local-fallback" }, { status: 200 });
     }
-    return NextResponse.json(payload, { status: response.status });
+    return jsonDataResponse(request, payload, { status: response.status });
   } catch (error) {
     if (error instanceof LocalDataError) {
       return NextResponse.json({ detail: error.message }, { status: error.status });

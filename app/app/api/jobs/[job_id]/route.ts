@@ -1,3 +1,4 @@
+import { jsonBodyResponse } from "@/lib/largeJsonResponse";
 import { NextRequest, NextResponse } from "next/server";
 import { apiBase } from "@/lib/apiBase";
 import { fetchWithTimeout } from "@/lib/fetchWithTimeout";
@@ -34,7 +35,7 @@ export async function GET(
       headers: auth.headers,
     });
     const body = await res.arrayBuffer();
-    return new NextResponse(body, {
+    return jsonBodyResponse(request, body, {
       status: res.status,
       headers: {
         "Content-Type": res.headers.get("content-type") ?? "application/json",
