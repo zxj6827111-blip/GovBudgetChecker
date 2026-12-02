@@ -26,7 +26,7 @@ export async function GET(
   const jobId = encodeURIComponent((await params).job_id);
   try {
     const url = new URL(`${apiBase}/api/jobs/${jobId}`);
-    for (const name of ["analysis_revision", "view", "expected_revision", "issue_id", "cursor", "check_id"]) {
+    for (const name of ["analysis_revision", "review_session_id", "view", "expected_revision", "issue_id", "cursor", "check_id"]) {
       const value = request.nextUrl.searchParams.get(name);
       if (value) url.searchParams.set(name, value);
     }

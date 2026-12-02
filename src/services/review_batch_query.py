@@ -148,6 +148,17 @@ def _build_material_pending_findings(
     rule_findings = effective_row.get("rule_findings") if effective_row else payload_result.get("rule_findings")
     merged_result = effective_row.get("merged_result") if effective_row else payload_result.get("merged_result")
 
+    grouping = snapshot.get("source_grouping")
+    if grouping:
+        # 按规则过滤的 SQL 可能已裁掉 AI 成员，归类任务须用当前分析的完整来源。
+        grouped_payload = _load_job_payload_best_effort(job_id) or {}
+        if grouped_payload.get("analysis_revision") == grouping.get("analysis_revision"):
+            payload_result = grouped_payload.get("result") or {}
+            ai_findings = payload_result.get("ai_findings")
+            rule_findings = payload_result.get("rule_findings")
+            merged_result = payload_result.get("merged")
+        else:
+            grouping = None
     ignored = list(snapshot.get("ignored_issue_ids") or [])
     decisions = dict(snapshot.get("decisions") or {})
     problems = collect_review_problems(
@@ -157,6 +168,7 @@ def _build_material_pending_findings(
         merged_result=merged_result,
         result=payload_result or None,
         ignored_issue_ids=ignored,
+        source_grouping=grouping,
     )
     raw_by_id = _raw_findings_by_id(
         ai_findings=ai_findings,
@@ -164,6 +176,10 @@ def _build_material_pending_findings(
         merged_result=merged_result,
         result=payload_result or None,
     )
+    if grouping:
+        from src.services.review_source_grouping import group_findings
+
+        raw_by_id.update(group_findings(payload_result, grouping))
     items: List[Dict[str, Any]] = []
     for problem in problems:
         if not problem.is_blocking_candidate:
@@ -1184,6 +1200,11 @@ async def query_slot_preview(
         merged_result = result_row.get("merged_result") if result_row else payload_result.get("merged_result")
 
         snapshot = issue_workflow_store.get_job_problem_snapshot(job_uuid)
+        grouping = snapshot.get("source_grouping")
+        if grouping and grouping.get("analysis_revision") != (
+            result_row.get("current_fact_revision_id") or payload.get("analysis_revision")
+        ):
+            grouping = None
         ignored = list(snapshot.get("ignored_issue_ids") or [])
         decisions = dict(snapshot.get("decisions") or {})
         problems = collect_review_problems(
@@ -1193,6 +1214,7 @@ async def query_slot_preview(
             merged_result=merged_result,
             result=payload_result or None,
             ignored_issue_ids=ignored,
+            source_grouping=grouping,
         )
         raw_by_id = _raw_findings_by_id(
             ai_findings=ai_findings,
@@ -1201,6 +1223,12 @@ async def query_slot_preview(
             result=payload_result or None,
         )
 
+        if grouping:
+            from src.services.review_problem_set import _json_list
+            from src.services.review_source_grouping import group_findings
+
+            raw_by_id.update(group_findings({"ai_findings": _json_list(ai_findings),
+                                             "rule_findings": _json_list(rule_findings)}, grouping))
         blocking_items: List[Dict[str, Any]] = []
         reference_count = 0
         decided_count = 0

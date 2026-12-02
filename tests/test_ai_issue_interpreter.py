@@ -1,6 +1,14 @@
 from src.schemas.issues import AnalysisConfig, JobContext
 from src.services.ai_findings import AIFindingsService
-from src.services.ai_issue_interpreter import interpret_ai_issue, normalize_ai_severity
+from src.services.ai_issue_interpreter import interpret_ai_issue, normalize_ai_severity, saved_problem_kind
+
+
+def test_saved_problem_kind_respects_new_field_and_legacy_tags_with_custom_rule_ids():
+    assert saved_problem_kind({"metrics": {"problem_kind": "ratio_recalc"}, "rule_id": "CUSTOM"}) == "ratio_recalc"
+    assert saved_problem_kind({"tags": ["跨段一致性"], "rule_id": "CUSTOM"}) == "cross_section_conflict"
+    assert saved_problem_kind({"tags": ["document_kind_mismatch"], "rule_id": "CUSTOM"}) == "document_kind_mismatch"
+    assert saved_problem_kind({"rule_id": "AI-DOC-000"}) == "document_kind_mismatch"
+    assert saved_problem_kind({"rule_id": "CUSTOM"}) is None
 
 
 def test_interpret_ai_issue_builds_readable_ratio_message() -> None:
@@ -26,6 +34,7 @@ def test_interpret_ai_issue_builds_readable_ratio_message() -> None:
     assert interpreted["suggestion"] == "请按表内金额重新复算同比、占比或完成率，并同步修正文中百分比表述。"
     assert interpreted["location"]["section"] == "一般公共预算支出情况说明"
     assert interpreted["metrics"]["expected"] == "8.3%"
+    assert interpreted["metrics"]["problem_kind"] == "ratio_recalc"
     assert interpreted["metrics"]["actual"] == "12.5%"
     assert interpreted["metrics"]["diff"] == "4.2个百分点"
 

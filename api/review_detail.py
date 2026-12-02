@@ -135,6 +135,18 @@ def _issue_summary(issue):
     item["evidence_verification"] = _pick(issue.get("evidence_verification"), "status source_identity_complete")
     if "manual_fill_fact_ids" in issue:
         item["manual_fill_fact_ids"] = list(issue.get("manual_fill_fact_ids") or [])[:1]
+    if issue.get("common_source_details"):
+        item["member_issue_ids"] = list(issue.get("member_issue_ids") or [])
+        item["review_issue_number"] = issue.get("review_issue_number")
+        item["common_source_details"] = []
+        for source in _records(issue["common_source_details"]):
+            summary = _limit_fields(_pick(source, "id source rule_id severity title message suggestion"),
+                                    "message suggestion", 360)
+            summary["evidence"] = [
+                _limit_fields(_pick(ref, "page physical_page quote text"), "quote text", 280)
+                for ref in _records(source.get("evidence"))[:4]
+            ]
+            item["common_source_details"].append(summary)
     return item
 
 
@@ -207,7 +219,7 @@ def _unfinished_check_summary(item, *, include_boxes=False):
 
 
 def _decision_summary(item):
-    return _pick(item, "issue_id status note actor updated_at decided_at analysis_revision decision_revision inherited reason_code")
+    return _pick(item, "issue_id status note actor updated_at decided_at analysis_revision decision_revision inherited reason_code member_decisions")
 
 
 def _result(payload):
@@ -256,6 +268,12 @@ def issue_evidence(payload, issue_id):
     ignored = {str(value) for value in payload.get("ignored_issue_ids") or []}
     if issue_id in ignored:
         return None
+    grouped = next((item for item in _records(_report(payload).get("issues"))
+                    if issue_id in (item.get("member_issue_ids") or []) and item.get("common_source_details")), None)
+    if grouped:
+        if grouped["id"] in ignored:
+            return None
+        return {"container": "review_report", "bucket": "issues", "item": grouped}
     for container, key, item in _issue_buckets(payload):
         if str(item.get("id")) == issue_id:
             # 仍由原适配器映射人工候选和证据，不另造一套展示规则。
@@ -331,7 +349,7 @@ def review_summary(payload, structured):
             else:
                 result_summary[field] = [_issue_summary(issue) for issue in _records(records)]
 
-    report_summary = _pick(report, "schema_version analysis_revision processing_summary review_summary")
+    report_summary = _pick(report, "schema_version analysis_revision processing_summary review_summary common_issue_total")
     for field in ("issues", "tips", "manual_review"):
         if field in report:
             project = _manual_summary if field == "manual_review" else _issue_summary

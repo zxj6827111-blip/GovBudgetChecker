@@ -13,6 +13,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Literal, Mapping, Optional, Sequence, Tuple
 from urllib.parse import quote
+from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -1449,10 +1450,19 @@ def _resolve_source_pdf(job_id: str, status_payload: Dict[str, Any]) -> Path:
     except (FileNotFoundError, ValueError):
         pass
 
+    ob_review = (status_payload.get("review_report") or {}).get("obligation_review") or {}
+    expected_hash = ob_review.get("source_file_hash") if ob_review.get("is_historical") else None
+    mismatched = False
     for candidate in candidates:
         if candidate.exists() and candidate.is_file() and candidate.suffix.lower() == ".pdf":
+            if expected_hash:
+                with candidate.open("rb") as original:
+                    if hashlib.file_digest(original, "sha256").hexdigest() != expected_hash:
+                        mismatched = True
+                        continue
             return candidate
-
+    if mismatched:
+        raise HTTPException(409, detail="historical original PDF checksum mismatch")
     raise HTTPException(status_code=404, detail="source pdf not found")
 
 
@@ -2156,7 +2166,9 @@ def _hydrate_version_bound_decisions(job_id: str, payload: Dict[str, Any]) -> Di
     from src.schemas.review_report import build_review_report
     from src.services.issue_workflow_store import project_job_issue_decisions
 
-    hydrated = dict(payload)
+    from src.services.review_source_grouping import attach_grouping
+
+    hydrated = attach_grouping(runtime.resolve_job_dir(job_id), dict(payload))
     hydrated["human_decisions"] = project_job_issue_decisions(job_id, hydrated)
     hydrated["review_report"] = build_review_report(hydrated)
     return hydrated
@@ -2164,6 +2176,7 @@ def _hydrate_version_bound_decisions(job_id: str, payload: Dict[str, Any]) -> Di
 
 async def _load_export_obligation_review(
     job_id: str, payload: Dict[str, Any], user: Dict[str, Any],
+    *, historical: bool = False, review_session_id: Optional[UUID] = None,
 ) -> Dict[str, Any]:
     """补核决定属于复核会话；支持当前分析及历史已完成复核的整改版本快照。"""
     from api import material_access
@@ -2179,23 +2192,30 @@ async def _load_export_obligation_review(
                 job_id,
             )
             revision = str(payload.get("analysis_revision") or "")
-            if not row or not revision or str(row["current_fact_revision_id"] or "") != revision:
-                return {"available": False, "reason": "historical_or_unbound_analysis"}
-            context = await review_lifecycle_service.load_review_by_job(conn, job_id)
-            if not context.review_context.available or context.review is None:
-                return {"available": False, "reason": "review_context_unavailable"}
-            review = context.review.model_dump(mode="json")
-            slot = await MaterialDetailQueryService(conn).load_slot_row(review["slot_id"])
-            material_access.require_slot_access(
-                material_access.build_access_scope(user), slot, review["slot_id"]
-            )
-            analysis = review["current_analysis"]
+            if not row or not revision:
+                return {"available": False, "reason": "analysis_identity_mismatch"}
             document_version = (payload.get("structured_ingest") or {}).get("document_version_id")
-            is_current_analysis = (
-                analysis.get("job_uuid") == job_id
-                and analysis.get("analysis_revision") == row["analysis_revision"]
-                and analysis.get("document_version_id") == document_version
+            current_basis = (
+                review_session_store.build_analysis_basis_token(job_id, row.get("analysis_revision"))
+                if str(row["current_fact_revision_id"] or "") == revision else None
             )
+            if current_basis and not historical and review_session_id is None:
+                context = await review_lifecycle_service.load_review_by_job(conn, job_id)
+                if not context.review_context.available or context.review is None:
+                    return {"available": False, "reason": "review_context_unavailable"}
+                review = context.review.model_dump(mode="json")
+                slot = await MaterialDetailQueryService(conn).load_slot_row(review["slot_id"])
+                material_access.require_slot_access(
+                    material_access.build_access_scope(user), slot, review["slot_id"]
+                )
+                analysis = review["current_analysis"]
+                is_current_analysis = (
+                    analysis.get("job_uuid") == job_id
+                    and analysis.get("analysis_revision") == row["analysis_revision"]
+                    and analysis.get("document_version_id") == document_version
+                )
+            else:
+                is_current_analysis = False
             if is_current_analysis:
                 basis = analysis.get("analysis_basis_token")
                 session = review.get("current_session")
@@ -2242,7 +2262,15 @@ async def _load_export_obligation_review(
                 }
                 if session and session.get("status") == "completed":
                     saved_session = await review_session_store.get_session_by_id(conn, session["review_session_id"])
-                    source = ((saved_session or {}).get("review_result") or {}).get("material_source")
+                    saved_result = (saved_session or {}).get("review_result") or {}
+                    source = saved_result.get("material_source")
+                    if saved_result.get("review_source_grouping"):
+                        result.update(
+                            completed_at=session.get("completed_at"), completed_by=session.get("completed_by"),
+                            confirmed_findings=saved_result.get("confirmed_findings"),
+                            review_source_grouping=saved_result["review_source_grouping"],
+                            review_grouped_decisions=saved_result.get("review_grouped_decisions") or [],
+                        )
                     if isinstance(source, Mapping):
                         source_fields = publication_source_fields(source)
                         result["material_source"] = (
@@ -2261,54 +2289,46 @@ async def _load_export_obligation_review(
 
             ver_row = await conn.fetchrow(
                 """
-                SELECT v.id,
-                       (
-                           SELECT COUNT(*)::int
-                           FROM fiscal_document_versions v2
-                           WHERE v2.slot_id = v.slot_id
-                             AND (v2.created_at, v2.id) <= (v.created_at, v.id)
-                       ) AS version_number
+                SELECT v.id, v.slot_id::text AS slot_id, v.file_hash,
+                       (SELECT COUNT(*)::int
+                        FROM fiscal_document_versions v2
+                        WHERE v2.slot_id = v.slot_id
+                          AND (v2.created_at, v2.id) <= (v.created_at, v.id)) AS version_number
                 FROM fiscal_document_versions v
-                WHERE v.id = $1 AND v.slot_id = $2::uuid
+                WHERE v.id = $1 AND v.slot_id IS NOT NULL
                 """,
                 doc_ver_int,
-                review["slot_id"],
             )
             if not ver_row:
                 return {"available": False, "reason": "analysis_identity_mismatch"}
+            slot_id = str(ver_row["slot_id"])
+            slot = await MaterialDetailQueryService(conn).load_slot_row(slot_id)
+            material_access.require_slot_access(material_access.build_access_scope(user), slot, slot_id)
 
-            expected_basis = review_session_store.build_analysis_basis_token(
-                job_id, row.get("analysis_revision")
-            )
+            # 旧完成快照可能只在归类记录内保存 revision。再早的数据只有分析代际，
+            # 仅当当前指针仍能证明对应关系时使用它，不从新代际猜历史 revision。
+            # 无会话参数的历史链接固定到该分析首次办结；台账链接可精确选任意旧会话。
             hist_row = await conn.fetchrow(
                 """
-                SELECT id::text AS review_session_id,
-                       slot_id::text AS slot_id,
-                       document_version_id,
-                       analysis_job_uuid,
-                       analysis_basis_token,
-                       status,
-                       completed_by,
-                       completed_at,
-                       review_result
+                SELECT id::text AS review_session_id, analysis_basis_token, completed_by,
+                       completed_at, review_result
                 FROM review_sessions
-                WHERE slot_id = $1::uuid
-                  AND analysis_job_uuid = $2
-                  AND document_version_id = $3
-                  AND analysis_basis_token = $4
-                  AND completed_at IS NOT NULL
-                  AND completed_by IS NOT NULL
-                ORDER BY
-                  CASE WHEN status = 'completed' THEN 0 ELSE 1 END,
-                  completed_at DESC NULLS LAST,
-                  created_at DESC,
-                  id DESC
+                WHERE slot_id = $1::uuid AND analysis_job_uuid = $2 AND document_version_id = $3
+                  AND completed_at IS NOT NULL AND completed_by IS NOT NULL
+                  AND ($6::uuid IS NULL OR id = $6::uuid)
+                  AND (
+                      COALESCE(review_result->>'analysis_revision',
+                               review_result#>>'{review_source_grouping,analysis_revision}') = $4
+                      OR (
+                          COALESCE(review_result->>'analysis_revision',
+                                   review_result#>>'{review_source_grouping,analysis_revision}') IS NULL
+                          AND analysis_basis_token = $5
+                      )
+                  )
+                ORDER BY completed_at, created_at, id
                 LIMIT 1
                 """,
-                review["slot_id"],
-                job_id,
-                doc_ver_int,
-                expected_basis,
+                slot_id, job_id, doc_ver_int, revision, current_basis, review_session_id,
             )
             if not hist_row:
                 return {"available": False, "reason": "analysis_identity_mismatch"}
@@ -2390,8 +2410,6 @@ async def _load_export_obligation_review(
             legacy_source = hist_result_dict.get("source")
             if isinstance(frozen_source, Mapping):
                 source_fields = publication_source_fields(frozen_source)
-                if not any(source_fields.values()):
-                    source_fields = _extract_frozen_payload_source(payload)
             else:
                 source_fields = publication_source_fields(hist_result_dict)
                 if not any(source_fields.values()) and isinstance(legacy_source, Mapping):
@@ -2400,6 +2418,7 @@ async def _load_export_obligation_review(
                 "available": True,
                 "reason": None,
                 "is_historical": True,
+                "source_file_hash": ver_row.get("file_hash"),
                 "version_number": int(ver_row["version_number"]) if ver_row.get("version_number") else None,
                 "completed_by": hist_session.get("completed_by"),
                 "completed_at": completed_at_iso,
@@ -2411,6 +2430,8 @@ async def _load_export_obligation_review(
                 "pending_total": 0,
                 "covered_total": None,
                 "confirmed_findings": confirmed_findings_snapshot,
+                **({key: hist_result_dict[key] for key in ("review_source_grouping", "review_grouped_decisions")
+                    if key in hist_result_dict}),
                 **source_fields,
                 "items": list(grouped_entries.values()),
             }
@@ -2542,6 +2563,10 @@ def _apply_historical_session_decisions(
 
     completed_at = ob_review.get("completed_at")
     completed_by = ob_review.get("completed_by")
+    from src.services.review_source_grouping import MAP_KEY
+
+    # 有归类的已办结会话一直将映射写入完成快照。缺少该字段的旧快照按原始问题重放。
+    payload = {**payload, MAP_KEY: ob_review.get(MAP_KEY)}
     as_of_list = project_job_issue_decisions(
         job_id,
         payload,
@@ -2553,8 +2578,11 @@ def _apply_historical_session_decisions(
         if isinstance(rec, Mapping) and rec.get("issue_id")
     }
 
+    for record in ob_review.get("review_grouped_decisions") or []:
+        as_of_by_id[str(record["issue_id"])] = dict(record)
     hydrated = dict(payload)
     frozen = ob_review.get("confirmed_findings")
+    # 分组是否属于完成时的报告，以该会话冻结的映射为准。
     if isinstance(frozen, list):
         frozen_non_ob_ids = {
             str(entry.get("issue_id") or "").strip()
@@ -2573,6 +2601,7 @@ def _apply_historical_session_decisions(
         for iid in sorted(all_ids):
             rec = dict(as_of_by_id.get(iid) or {})
             rec["issue_id"] = iid
+            rec["analysis_revision"] = payload.get("analysis_revision")
             if iid in frozen_non_ob_ids:
                 cur_st = str(rec.get("status") or "").strip().lower()
                 if cur_st not in {"confirmed", "in_package"}:
@@ -2592,6 +2621,11 @@ def _apply_historical_session_decisions(
     else:
         hydrated["human_decisions"] = as_of_list
 
+    hydrated["ignored_issue_ids"] = [
+        record["issue_id"] for record in hydrated["human_decisions"]
+        if record.get("status") == "no_issue" and record.get("hide_from_results")
+    ]
+    hydrated.update(review_status="completed", reviewed_by=completed_by, reviewed_at=completed_at)
     hydrated["review_report"] = build_review_report(hydrated)
     hydrated["review_report"]["obligation_review"] = dict(ob_review)
     return hydrated
@@ -2603,6 +2637,8 @@ async def _load_customer_export_payload(
     *,
     analysis_revision: Optional[str] = None,
     trust_completed_review: bool = False,
+    historical: bool = False,
+    review_session_id: Optional[UUID] = None,
 ) -> Dict[str, Any]:
     analysis_revision = _validate_analysis_revision(analysis_revision)
     if os.getenv("DATABASE_URL"):
@@ -2621,14 +2657,25 @@ async def _load_customer_export_payload(
         )
     else:
         status_payload = _load_revision_payload(job_id, analysis_revision)
-    status_payload = _hydrate_version_bound_decisions(job_id, status_payload)
+    if isinstance(user, dict) and not user_can_access_job(user, status_payload):
+        raise HTTPException(403, detail="job access denied")
+    ob_review = None
     if os.getenv("DATABASE_URL"):
-        status_payload["review_report"]["obligation_review"] = await _load_export_obligation_review(
-            job_id, status_payload, user,
-        )
-        ob_review = status_payload["review_report"].get("obligation_review")
-        if isinstance(ob_review, Mapping) and ob_review.get("is_historical"):
-            status_payload = _apply_historical_session_decisions(job_id, status_payload, ob_review)
+        if historical or review_session_id is not None:
+            ob_review = await _load_export_obligation_review(
+                job_id, status_payload, user, historical=True, review_session_id=review_session_id,
+            )
+        else:
+            ob_review = await _load_export_obligation_review(job_id, status_payload, user)
+    if review_session_id is not None and (not ob_review or ob_review.get("session_status") != "completed"):
+        raise HTTPException(404, detail="completed review session not found for this analysis")
+    if isinstance(ob_review, Mapping) and ob_review.get("session_status") == "completed" and (
+        ob_review.get("is_historical") or ob_review.get("review_source_grouping")
+    ):
+        return _apply_historical_session_decisions(job_id, status_payload, ob_review)
+    status_payload = _hydrate_version_bound_decisions(job_id, status_payload)
+    if ob_review is not None:
+        status_payload["review_report"]["obligation_review"] = ob_review
     if trust_completed_review:
         ob_review = (status_payload.get("review_report") or {}).get("obligation_review")
         ob_status = (
@@ -2767,15 +2814,20 @@ async def download_report(
     job_id: str,
     format: str = Query(default="pdf", pattern="^(pdf|json|csv|docx|xlsx|clean_pdf|zip|bundle)$"),
     analysis_revision: Optional[str] = Query(default=None),
+    review_session_id: Optional[UUID] = Query(default=None),
     version_tag: Optional[str] = Query(default=None, pattern=r"^[A-Za-z0-9_-]{1,32}$"),
 ):
     job_id = runtime.validate_job_id(job_id)
     _, _, user, status_payload = require_job_access(request, job_id)
-    status_payload = await _load_customer_export_payload(
-        job_id,
-        user,
-        analysis_revision=analysis_revision,
-    )
+    if review_session_id is not None and (not analysis_revision or not os.getenv("DATABASE_URL")):
+        raise HTTPException(422, detail="review_session_id requires an analysis_revision and review ledger")
+    if (analysis_revision or review_session_id is not None) and os.getenv("DATABASE_URL"):
+        status_payload = await _load_customer_export_payload(
+            job_id, user, analysis_revision=analysis_revision,
+            historical=True, review_session_id=review_session_id,
+        )
+    else:
+        status_payload = await _load_customer_export_payload(job_id, user, analysis_revision=analysis_revision)
     if format in {"xlsx", "clean_pdf", "zip", "bundle"}:
         status_payload = _require_completed_review_for_customer_export(
             job_id,
@@ -2804,8 +2856,8 @@ async def download_report(
         source_pdf: Optional[Path] = None
         try:
             source_pdf = _resolve_source_pdf(job_id, status_payload)
-        except HTTPException:
-            if format in {"clean_pdf", "zip", "bundle"}:
+        except HTTPException as exc:
+            if exc.status_code != 404 or format in {"clean_pdf", "zip", "bundle"}:
                 raise
         source_meta = {"source_url": None, "published_at": None}
         if os.getenv("DATABASE_URL"):
@@ -3426,6 +3478,7 @@ async def _load_verified_export_entry_materials(
     use_database: bool,
     allow_historical: bool = False,
     expected_basis: Optional[str] = None,
+    review_session_id: Optional[UUID] = None,
     include_source_metadata: bool = True,
 ) -> Optional[Tuple[str, Dict[str, Any], Path, Dict[str, Optional[str]]]]:
     """加载并复核单个已完成复核版本的快照、原件 PDF 与来源元数据；不可导出返回 None。"""
@@ -3482,6 +3535,7 @@ async def _load_verified_export_entry_materials(
             user,
             analysis_revision=load_rev,
             trust_completed_review=not use_database,
+            **({"historical": True, "review_session_id": review_session_id} if review_session_id is not None else {}),
         )
         if not bool(user.get("is_admin")) and not user_can_access_job(user, status_payload):
             logger.warning("Skipping unauthorized job_id=%s in export", job_id)
@@ -3763,71 +3817,55 @@ async def download_material_versions(
         runs = [r for r in (ver.get("runs") or []) if isinstance(r, Mapping)]
         reviews = [rv for rv in (ver.get("reviews") or []) if isinstance(rv, Mapping)]
 
-        chosen_run: Optional[Mapping[str, Any]] = None
-        reviewed_at: Optional[str] = None
-        expected_basis: Optional[str] = None
-
-        if (
-            str(ver_review.get("status") or "").strip() == "completed"
-            and isinstance(current_run, Mapping)
-            and str(current_run.get("job_id") or "").strip()
-        ):
-            chosen_run = current_run
-            reviewed_at = ver_review.get("reviewed_at")
-        else:
-            run_by_job = {
-                str(r.get("job_id") or "").strip(): r
-                for r in ([current_run] + runs)
-                if isinstance(r, Mapping) and str(r.get("job_id") or "").strip()
-            }
-            for rv in reviews:
-                if not rv.get("completed_at"):
-                    continue
-                r_job = str(rv.get("analysis_job_uuid") or "").strip()
-                if not r_job or r_job not in run_by_job:
-                    continue
-                cand_run = run_by_job[r_job]
-                rv_basis = str(rv.get("analysis_basis_token") or "").strip()
-                run_rev = cand_run.get("analysis_revision")
-                if rv_basis and run_rev is not None and not isinstance(run_rev, bool):
-                    if str(run_rev).isdigit() and rv_basis != f"{r_job}:{run_rev}":
-                        continue
-                chosen_run = cand_run
-                reviewed_at = str(rv.get("completed_at") or "").strip() or None
-                expected_basis = rv_basis or None
-                break
-
-        if chosen_run is None:
-            continue
-
-        version_number = int(ver_num) if str(ver_num).isdigit() else index
-        version_tag = format_version_tag(version_number, reviewed_at) or f"V{index}"
-        try:
-            loaded = await _load_verified_export_entry_materials(
-                chosen_run,
-                user=user,
-                use_database=use_database,
-                allow_historical=True,
-                expected_basis=expected_basis,
-            )
-        except Exception:
-            # 单个版本的快照或原件读取故障不能阻断其余版本。
-            logger.warning("Skipping material version %d: failed to load export sources", version_number, exc_info=True)
-            loaded = None
-        if loaded is None:
-            unavailable_versions.append(version_tag)
-            continue
-        job_id, status_payload, source_pdf, source_meta = loaded
-        entries.append(
-            {
-                "job_id": job_id,
-                "status_payload": status_payload,
-                "source_pdf_path": source_pdf,
-                "source_url": source_meta.get("source_url"),
-                "published_at": source_meta.get("published_at"),
-                "version_tag": version_tag,
-            }
+        run_by_job = {
+            str(run.get("job_id") or ""): run for run in [*runs, current_run]
+            if isinstance(run, Mapping) and run.get("job_id")
+        }
+        completed = sorted(
+            (review for review in reviews if review.get("completed_at")),
+            key=lambda review: (str(review["completed_at"]), str(review.get("review_session_id") or "")),
         )
+        if not completed and str(ver_review.get("status") or "") == "completed" and current_run.get("job_id"):
+            completed = [{"analysis_job_uuid": current_run["job_id"], "completed_at": ver_review.get("reviewed_at")}]
+
+        used_tags = set()
+        for review_index, review in enumerate(completed, start=1):
+            job = review.get("analysis_job_uuid")
+            run = run_by_job.get(job)
+            basis = str(review.get("analysis_basis_token") or "").strip() or None
+            revision = review.get("analysis_revision")
+            if not run:
+                continue
+            if revision:
+                run = {**run, "current_fact_revision_id": revision}
+            version_number = int(ver_num) if str(ver_num).isdigit() else index
+            base_tag = format_version_tag(version_number, review.get("completed_at")) or f"V{index}"
+            version_tag = f"{base_tag}-R{review_index}" if base_tag in used_tags else base_tag
+            used_tags.add(version_tag)
+            if not revision and basis and str(run.get("analysis_revision") or "").isdigit() and (
+                basis != f"{job}:{run['analysis_revision']}"
+            ):
+                unavailable_versions.append(version_tag)
+                continue
+            try:
+                session_id = UUID(review["review_session_id"]) if review.get("review_session_id") and use_database else None
+                loaded = await _load_verified_export_entry_materials(
+                    run, user=user, use_database=use_database, allow_historical=True, expected_basis=basis,
+                    **({"review_session_id": session_id} if session_id else {}),
+                )
+            except Exception:
+                # 一个会话的原件或快照损坏时，继续打包还能验证的版本。
+                logger.warning("Skipping material version %d: failed to load export sources", version_number, exc_info=True)
+                loaded = None
+            if loaded is None:
+                unavailable_versions.append(version_tag)
+                continue
+            job_id, status_payload, source_pdf, source_meta = loaded
+            entries.append(
+                {"job_id": job_id, "status_payload": status_payload, "source_pdf_path": source_pdf,
+                 "source_url": source_meta.get("source_url"), "published_at": source_meta.get("published_at"),
+                 "version_tag": version_tag}
+            )
 
     if not entries:
         if unavailable_versions:

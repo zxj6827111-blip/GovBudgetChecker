@@ -14,9 +14,11 @@ export function reviewJobReadPath(
   expectedRevision?: string,
   issueId?: string,
   cursor?: string,
+  reviewSessionId?: string,
 ): string {
   const query = new URLSearchParams();
   if (revision) query.set("analysis_revision", revision);
+  if (reviewSessionId) query.set("review_session_id", reviewSessionId);
   if (view) query.set("view", view);
   if (expectedRevision) query.set("expected_revision", expectedRevision);
   if (issueId) query.set("issue_id", issueId);
@@ -24,8 +26,8 @@ export function reviewJobReadPath(
   return `/api/jobs/${encodeURIComponent(jobId)}${query.size ? `?${query}` : ""}`;
 }
 
-export function unfinishedCheckPath(jobId: string, historyRevision: string | undefined, revision: string, checkId: string) {
-  const path = reviewJobReadPath(jobId, historyRevision, "diagnostics", revision);
+export function unfinishedCheckPath(jobId: string, historyRevision: string | undefined, revision: string, checkId: string, reviewSessionId?: string) {
+  const path = reviewJobReadPath(jobId, historyRevision, "diagnostics", revision, undefined, undefined, reviewSessionId);
   return `${path}&${new URLSearchParams({ check_id: checkId })}`;
 }
 

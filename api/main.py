@@ -3212,6 +3212,13 @@ async def _run_pipeline_body(job_dir: Path, *, candidate_only: bool = False) -> 
             from src.services.analysis_fact_snapshot import synchronize_published_mirror
             await synchronize_published_mirror(job_dir.name, job_dir)
         _safe_write(job_dir, payload)
+        if not candidate_only and os.getenv("GBC_REVIEW_SOURCE_GROUPING") == "1":
+            try:
+                from src.services.review_source_grouping import prepare_current_grouping
+
+                await prepare_current_grouping(job_dir.name, publish=True)
+            except Exception:
+                logger.exception("Review source grouping publication failed for job %s", job_dir.name)
 
     except Exception as e:
         # 只记异常类型与消息，不记 PDF 正文/证据原文

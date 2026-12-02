@@ -98,6 +98,11 @@ async def mutate_workflow(request: Request, background_tasks: BackgroundTasks):
         expected_revision = body.get("expected_analysis_revision")
         if expected_revision is not None and (not isinstance(expected_revision, str) or not expected_revision.strip()):
             raise HTTPException(status_code=400, detail="expected_analysis_revision must be a non-empty string")
+        expected_decision_revision = body.get("expected_decision_revision")
+        if expected_decision_revision is not None and (
+            type(expected_decision_revision) is not int or expected_decision_revision < 0
+        ):
+            raise HTTPException(400, detail="expected_decision_revision must be a non-negative integer")
         _state = await issue_workflow_store.update_issue(
             user,
             job_id=str(body.get("job_id") or ""),
@@ -106,6 +111,7 @@ async def mutate_workflow(request: Request, background_tasks: BackgroundTasks):
             note=body.get("note") if isinstance(body.get("note"), str) else None,
             reason_code=body.get("reason_code") if isinstance(body.get("reason_code"), str) else None,
             expected_analysis_revision=expected_revision,
+            expected_decision_revision=expected_decision_revision,
         )
         normalized_job_id = str(body.get("job_id") or "").strip()
         _schedule_sync_job_review_report(background_tasks, normalized_job_id)
@@ -193,10 +199,14 @@ async def mutate_workflow(request: Request, background_tasks: BackgroundTasks):
     if action == "batch_update_issues":
         normalized_job_id = str(body.get("job_id") or "").strip()
         issue_ids = body.get("issue_ids")
+        expected_revision = body.get("expected_analysis_revision")
+        if expected_revision is not None and (not isinstance(expected_revision, str) or not expected_revision.strip()):
+            raise HTTPException(400, detail="expected_analysis_revision must be a non-empty string")
         _state = await issue_workflow_store.batch_update_issues(
             user,
             job_id=normalized_job_id,
             issue_ids=issue_ids,
+            expected_analysis_revision=expected_revision,
             status=str(body.get("status") or ""),
             note=body.get("note") if isinstance(body.get("note"), str) else None,
         )

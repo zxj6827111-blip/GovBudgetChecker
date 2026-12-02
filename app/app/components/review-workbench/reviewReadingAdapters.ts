@@ -853,6 +853,8 @@ export function buildCalculationGroups(problem: Problem): CalculationGroup[] {
 
 /** 金额三栏：优先用问题自带的当前值/应为/差额；否则只有一组勾稽时用表内合计/明细合计/差额。 */
 export function buildAmountComparison(problem: Problem, groups: CalculationGroup[]): AmountComparison | null {
+  // 跨表共同发现的两个原文金额已显示。核对底稿后才能判断该更改哪一格。
+  if (problem.commonSourceDetails?.length && problem.ruleId === "V33-CROSS-SAN-GONG-ECON") return null;
   if (problem.actual || problem.expected || problem.difference) {
     return {
       labels: ["当前值", "应为", "差额"],

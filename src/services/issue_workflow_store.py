@@ -184,6 +184,7 @@ def _normalize_state(value: Any) -> Dict[str, Any]:
                 "decision_actor": str(item.get("decision_actor") or "").strip() or None,
                 "hide_from_results": bool(item.get("hide_from_results", False)),
                 "decision_origin": str(item.get("decision_origin") or "workflow"),
+                **({key: copy.deepcopy(item[key]) for key in ("source_issue_ids", "adopted_suggestion") if key in item}),
                 "migration_id": item.get("migration_id"),
                 "check_relation_id": str(item.get("check_relation_id") or "").strip() or None,
                 "fact_ids": _strings(item.get("fact_ids")),
@@ -591,7 +592,24 @@ def _member_issue_ids(item: Dict[str, Any]) -> Set[str]:
     return values
 
 
-def _find_issue(payload: Dict[str, Any], issue_id: str) -> Optional[Dict[str, Any]]:
+def _grouped_issue(payload: Dict[str, Any], issue_id: str) -> Optional[Dict[str, Any]]:
+    from src.services.review_source_grouping import MAP_KEY, group_findings
+
+    grouping = payload.get(MAP_KEY)
+    if not grouping:
+        return None
+    groups = group_findings(payload.get("result") or {}, grouping)
+    if issue_id in groups:
+        return groups[issue_id]
+    matches = [item for item in groups.values() if issue_id in _member_issue_ids(item)]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _find_issue(payload: Dict[str, Any], issue_id: str, *, source_only: bool = False) -> Optional[Dict[str, Any]]:
+    if not source_only:
+        group = _grouped_issue(payload, issue_id)
+        if group is not None:
+            return group
     # 规范 id 精确匹配优先；旧成员 id 只在当前分析的问题集合内解析，
     # 且必须唯一——歧义时不写任何决定（fail-closed）。
     exact = next((item for item in _iter_finding_items(payload)
@@ -847,6 +865,8 @@ def get_visible_state(user: Dict[str, Any], *, job_id: Optional[str] = None) -> 
                                   'hide_from_results', 'analysis_revision', 'decision_revision', 'updated_at'):
                         visible[field] = projected.get(field)
                     visible['decision_actor'] = projected.get('actor')
+                    if canonical.get("grouping_proof"):
+                        visible["member_decisions"] = projected.get("member_decisions") or []
                 if not projected and str(record.get('analysis_revision') or '') != str(payload.get('analysis_revision') or ''):
                     prior_decisions.append({**copy.deepcopy(record), 'requires_reconfirmation': True})
                     visible.pop('note', None)
@@ -1072,6 +1092,20 @@ def _project_group(canonical_id: str, issue: Dict[str, Any], records: List[Dict[
         return None
 
     record = chosen.get("record") or {}
+    is_common = bool(issue.get("grouping_proof"))
+    if is_common and not current_canonical and status in {"confirmed", "in_package", "no_issue"}:
+        # 单侧误报不能否定整组。旧确认只沿用可证明采用的是同一整改意见的记录。
+        notes = {str((item.get("record") or {}).get("note") or "").strip()
+                 for item in (current_members or inherited_members)}
+        expected = str(issue.get("suggestion") or "").strip()
+        rule_ids = {str(source["id"]) for source in issue["common_source_details"] if source.get("source") == "rule"}
+        from_rule_only = all(item.get("event_issue_id") in rule_ids for item in current_members)
+        safe_confirmation = status == "confirmed" and (
+            bool(expected and notes == {expected})
+            or bool(current_members and from_rule_only and notes == {""}
+                    and (issue.get("grouping_proof") or {}).get("kind") != "cross_table"))
+        if not safe_confirmation:
+            status, conflict = "needs_review", True
     if inherited and not conflict and status not in {'confirmed', 'no_issue'}:
         # 撤销/待复核/旧整改包仍是有效的阻断事件，但不伪装成本轮已处理。
         return None
@@ -1096,7 +1130,7 @@ def _project_group(canonical_id: str, issue: Dict[str, Any], records: List[Dict[
         "member_decisions": [_member_decision(item) for item in member_records],
         **({"superseded_member_decisions": superseded} if superseded else {}),
         "note": (
-            "成员结论冲突，需显式组级重新确认"
+            "原来源决定的结论或采用范围需要重新确认"
             if conflict
             else record.get("note")
         ),
@@ -1117,6 +1151,13 @@ def _project_group(canonical_id: str, issue: Dict[str, Any], records: List[Dict[
         "evidence_ids": evidence,
         "identity_fingerprint": issue_identity_fingerprint(issue),
     }
+    if is_common:
+        if status in {"confirmed", "in_package"}:
+            result["adopted_suggestion"] = record.get("adopted_suggestion") or issue.get("suggestion")
+        # 源决定和组决定使用不同的 ID；统一用审计事件顺序做组级乐观锁。
+        result["decision_revision"] = str(max(
+            (int((item.get("record") or {}).get("event_sequence") or 0) for item in records), default=0
+        ) or max((_event_revision(item.get("record") or {}) for item in records), default=0))
     return result
 
 
@@ -1210,12 +1251,14 @@ def project_job_issue_decisions(
                 old_identity = _event_source_identity(normalized_job_id, event, archive_identities, archive_snapshots)
                 successors = identities.get(old_identity['digest'], {}) if old_identity else {}
                 if len(successors) == 1:
-                    issue = next(iter(successors.values()))
+                    successor = next(iter(successors.values()))
+                    issue = _grouped_issue(payload, str(successor["id"])) or successor
                     source_identity_match = True
                     source_identity_digest = old_identity['digest']
             if issue is None:
                 continue
-            issue_fingerprint = issue_identity_fingerprint(issue)
+            original = _find_issue(payload, issue_id, source_only=True) if issue.get("grouping_proof") and issue_id != issue["id"] else None
+            issue_fingerprint = issue_identity_fingerprint(original or issue)
             # An ignore is an explicit judgment for one analysis. Reusing an ID,
             # or even its evidence identity, cannot silently carry that judgment.
             if str(event.get("status")) == "no_issue":
@@ -1327,8 +1370,10 @@ PROBLEM_SNAPSHOT_ALGORITHM = "sha256(version_bound_workflow_decisions + hidden_n
 
 def _problem_snapshot_components(state: Dict[str, Any], job_id: str) -> Dict[str, Any]:
     """在同一把锁内只投影一次，保持原报告的版本与问题指纹匹配规则。"""
-    if not any(str(event.get("job_id") or "") == job_id for event in state.get("decision_events", [])):
-        # 没有人工决定时无需加载报告；待处理问题仍由调用方按分析结果计算。
+    from src.services.review_source_grouping import GROUP_DIRECTORY, MAP_KEY
+
+    has_events = any(str(event.get("job_id") or "") == job_id for event in state.get("decision_events", []))
+    if not has_events and not (runtime.resolve_job_dir(job_id) / GROUP_DIRECTORY).is_dir():
         return {"decisions": [], "ignored_issue_ids": []}
     try:
         payload = _load_job_payload_lightweight(job_id)
@@ -1336,6 +1381,9 @@ def _problem_snapshot_components(state: Dict[str, Any], job_id: str) -> Dict[str
         return {"decisions": [], "ignored_issue_ids": []}
     projected = project_job_issue_decisions(job_id, payload, _state=state)
     return {
+        **({"source_grouping": payload[MAP_KEY],
+            "grouped_decisions": [item for item in projected if item["issue_id"].startswith("review-group-")]}
+           if payload.get(MAP_KEY) else {}),
         "decisions": sorted([[item["issue_id"], item["status"]] for item in projected], key=lambda pair: pair[0]),
         "ignored_issue_ids": sorted(item["issue_id"] for item in projected
                                     if item["status"] == "no_issue" and item["hide_from_results"]),
@@ -1392,6 +1440,8 @@ def get_job_problem_snapshot(job_id: str) -> Dict[str, Any]:
             "decisions": dict(components["decisions"]),
             "ignored_issue_ids": components["ignored_issue_ids"],
             "token": _snapshot_token_from_components(components),
+            **({key: components[key] for key in ("source_grouping", "grouped_decisions")}
+                 if "source_grouping" in components else {}),
         }
 
 
@@ -1418,7 +1468,9 @@ def get_jobs_problem_snapshots(job_ids: Sequence[str]) -> Dict[str, Dict[str, An
             ignored_path = runtime.get_ignored_issues_path(runtime.UPLOAD_ROOT / normalized)
             if ignored_path.is_file() and _migrate_legacy_ignored_locked(state, normalized):
                 jobs_with_events.add(normalized)
-            if normalized not in jobs_with_events:
+            from src.services.review_source_grouping import GROUP_DIRECTORY
+
+            if normalized not in jobs_with_events and not (runtime.resolve_job_dir(normalized) / GROUP_DIRECTORY).is_dir():
                 snapshots[normalized] = {
                     "decisions": {},
                     "ignored_issue_ids": [],
@@ -1430,6 +1482,8 @@ def get_jobs_problem_snapshots(job_ids: Sequence[str]) -> Dict[str, Dict[str, An
                 "decisions": dict(components["decisions"]),
                 "ignored_issue_ids": components["ignored_issue_ids"],
                 "token": _snapshot_token_from_components(components),
+                **({key: components[key] for key in ("source_grouping", "grouped_decisions")}
+                 if "source_grouping" in components else {}),
             }
         return snapshots
 
@@ -1565,6 +1619,9 @@ def _decision_record(
         "identity_fingerprint": issue_identity_fingerprint(issue), "hide_from_results": hide_from_results,
         "decision_identity": decision_identity(payload, issue),
         "decision_origin": origin, "migration_id": migration_id,
+        **({"source_issue_ids": [source["id"] for source in issue["common_source_details"]],
+            "adopted_suggestion": issue.get("suggestion") if status in {"confirmed", "in_package"} else None}
+           if issue.get("grouping_proof") else {}),
         "resolved_from_issue_id": resolved_from_issue_id,
         "updated_at": _now(),
     }
@@ -1613,7 +1670,7 @@ def _migrate_legacy_ignored_locked(state: Dict[str, Any], job_id: str) -> bool:
                         break
         outcomes = []
         for issue_id in raw_ids:
-            issue = _find_issue(bound, issue_id) if isinstance(bound, dict) else None
+            issue = _find_issue(bound, issue_id, source_only=True) if isinstance(bound, dict) else None
             reason = None
             if not revision:
                 reason = "analysis_identity_missing"
@@ -1666,6 +1723,7 @@ def get_job_ignored_issue_ids(job_id: str, *, payload: Optional[Dict[str, Any]] 
 def set_job_ignored_issue_ids(
     job_id: str, issue_ids: Set[str], *, user: Optional[Dict[str, Any]] = None,
     note: Optional[str] = None, append: bool = False,
+    expected_analysis_revision: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Compatibility mutation with one authority, version binding and completion lock."""
     normalized = str(job_id or "").strip()
@@ -1676,6 +1734,7 @@ def set_job_ignored_issue_ids(
         payload = _load_job_payload_raw(normalized)
         if user is not None and not user_can_access_job(user, payload):
             raise HTTPException(status_code=403, detail="job access denied")
+        _require_same_analysis(payload, expected_analysis_revision)
         _migrate_legacy_ignored_locked(state, normalized)
         if not isinstance(payload.get("review_report"), dict) and (
             str(payload.get("status") or "").strip().lower() in runtime.TERMINAL_ANALYSIS_STATUSES
@@ -1685,17 +1744,24 @@ def set_job_ignored_issue_ids(
             payload["review_report"] = build_review_report(payload)
         current = {item["issue_id"] for item in project_job_issue_decisions(normalized, payload, _state=state)
                    if item["status"] == "no_issue" and item["hide_from_results"]}
-        target = current | requested if append else requested
+        projected = {item["issue_id"]: item for item in project_job_issue_decisions(normalized, payload, _state=state)} if payload.get("review_source_grouping") else {}
         # Validate the whole batch before the first write.
         resolved = {}
-        for issue_id in current | target:
+        for issue_id in current | requested:
             issue = _find_issue(payload, issue_id)
             if issue is None:
                 raise HTTPException(status_code=404, detail="issue_id does not exist")
             resolved[issue_id] = issue
+        canonical_requested = {str(resolved[issue_id]["id"]) for issue_id in requested}
+        target = current | canonical_requested if append else canonical_requested
+        resolved_by_id = {str(issue["id"]): issue for issue in resolved.values()}
+        for issue_id in current ^ target:
+            if resolved_by_id[issue_id].get("grouping_proof") and issue_id in projected:
+                raise HTTPException(409, detail={"error": "issue_decision_conflict",
+                    "message": "该共同发现已有决定，请在复核工作台刷新后处理。"})
         actor = str((user or {}).get("username") or (user or {}).get("user_id") or "").strip() or None
         for issue_id in sorted((target - current) | (current - target)):
-            record = _decision_record(payload, resolved[issue_id], status="no_issue" if issue_id in target else "pending",
+            record = _decision_record(payload, resolved_by_id[issue_id], status="no_issue" if issue_id in target else "pending",
                                       actor=actor, note=note, hide_from_results=issue_id in target, origin="legacy_api")
             _record_decision(state, record)
         if target != current:
@@ -1707,11 +1773,15 @@ def set_job_ignored_issue_ids(
 
 def add_ignored_issue_id(
     job_id: str, issue_id: str, *, user: Optional[Dict[str, Any]] = None, note: Optional[str] = None,
+    expected_analysis_revision: Optional[str] = None,
 ) -> Dict[str, Any]:
     normalized_issue = str(issue_id or "").strip()
     if not str(job_id or "").strip() or not normalized_issue:
         raise HTTPException(status_code=400, detail="job_id and issue_id are required")
-    return set_job_ignored_issue_ids(job_id, {normalized_issue}, user=user, note=note, append=True)
+    return set_job_ignored_issue_ids(
+        job_id, {normalized_issue}, user=user, note=note, append=True,
+        expected_analysis_revision=expected_analysis_revision,
+    )
 
 
 def get_review_lock(job_id: str) -> Optional[Dict[str, Any]]:
@@ -1879,7 +1949,16 @@ def _invalidate_job_summary_cache_workflow_only(job_id: str) -> None:
 
 
 def _require_same_analysis(payload: Mapping[str, Any], expected_revision: Optional[str]) -> None:
-    # 相同问题 ID 可以出现在两次分析中，必须比较用户看到的版本。
+    # 决算两侧的原始 ID 可跨分析重用，旧兼容写入也必须比较页面所见代际。
+    from src.services.review_source_grouping import GROUP_DIRECTORY
+
+    result = payload.get("result") or {}
+    job_id = payload.get("job_id")
+    grouped_history = bool(job_id and (runtime.resolve_job_dir(job_id) / GROUP_DIRECTORY).is_dir())
+    dual_final = payload.get("report_kind") == "final" and result.get("ai_findings") and result.get("rule_findings")
+    if expected_revision is None and (grouped_history or dual_final or payload.get("review_source_grouping")):
+        raise HTTPException(409, detail={"error": "analysis_identity_required",
+            "message": "该问题需要随分析版本提交，请刷新材料后重试。"})
     if expected_revision is not None and str(payload.get("analysis_revision") or "") != expected_revision:
         raise HTTPException(
             status_code=409,
@@ -1899,6 +1978,7 @@ def _update_issue_local(
     note: Optional[str],
     reason_code: Optional[str],
     expected_analysis_revision: Optional[str] = None,
+    expected_decision_revision: Optional[int] = None,
 ) -> Dict[str, Any]:
     with _state_lock():
         state = _read_state()
@@ -1906,6 +1986,20 @@ def _update_issue_local(
         payload, issue, resolved_from = _job_issue_and_alias(user, normalized_job_id, normalized_issue_id)
         _require_same_analysis(payload, expected_analysis_revision)
         _migrate_legacy_ignored_locked(state, normalized_job_id)
+        if issue.get("grouping_proof"):
+            current = next((item for item in project_job_issue_decisions(normalized_job_id, payload, _state=state)
+                            if item["issue_id"] == issue["id"]), {})
+            current_revision = int(current.get("decision_revision") or 0)
+            seen_revision = expected_decision_revision if expected_decision_revision is not None else 0
+            if seen_revision != current_revision:
+                if (current.get("status") == normalized_status
+                        and current.get("note") == (str(note or "").strip() or None)
+                        and current.get("reason_code") == reason_code):
+                    return state
+                raise HTTPException(409, detail={"error": "issue_decision_conflict",
+                    "message": "该问题的决定已变更，请刷新查看当前决定。",
+                    "issue_id": issue["id"], "current_status": current.get("status"),
+                    "current_decision_revision": current_revision})
         record = _decision_record(payload, issue, status=normalized_status,
                                   actor=str(user.get("username") or user.get("user_id") or user.get("id") or "").strip() or None,
                                   note=note, resolved_from_issue_id=resolved_from,
@@ -1926,6 +2020,7 @@ async def update_issue(
     note: Optional[str],
     reason_code: Optional[str] = None,
     expected_analysis_revision: Optional[str] = None,
+    expected_decision_revision: Optional[int] = None,
 ) -> Dict[str, Any]:
     normalized_job_id = str(job_id or "").strip()
     normalized_issue_id = str(issue_id or "").strip()
@@ -1944,6 +2039,7 @@ async def update_issue(
         note=note,
         reason_code=reason_code,
         expected_analysis_revision=expected_analysis_revision,
+        expected_decision_revision=expected_decision_revision,
     )
     await persist_workflow_state(next_state)
     return next_state
@@ -1974,6 +2070,7 @@ def _cross_job_batch_update_local(
 ) -> Tuple[Dict[str, Any], int, List[str]]:
     validated: List[Tuple[Dict[str, Any], Dict[str, Any], Optional[str], Optional[Dict[str, Any]]]] = []
     affected_jobs: Set[str] = set()
+    seen_canonical = set()
     migrated_jobs: Set[str] = set()
     projected_by_job: Dict[str, Dict[str, Dict[str, Any]]] = {}
 
@@ -2004,8 +2101,13 @@ def _cross_job_batch_update_local(
                         "issue_id": issue_id,
                     },
                 )
+            canonical_key = (job_id, issue["id"])
+            if canonical_key in seen_canonical:
+                continue
+            seen_canonical.add(canonical_key)
             actual_fp = issue_identity_fingerprint(issue)
-            if expected_fp and expected_fp != actual_fp:
+            original = _find_issue(payload, issue_id, source_only=True) if resolved_from and issue.get("grouping_proof") else None
+            if expected_fp and expected_fp != actual_fp and (not original or expected_fp != issue_identity_fingerprint(original)):
                 raise HTTPException(
                     status_code=409,
                     detail={
@@ -2392,13 +2494,23 @@ def _batch_update_issues_local(
     normalized_status: str,
     note: Optional[str],
     actor: Optional[str],
+    expected_analysis_revision: Optional[str] = None,
 ) -> Dict[str, Any]:
     with _state_lock():
         state = _read_state()
         _require_issue_mutable(state, normalized_job_id)
         _migrate_legacy_ignored_locked(state, normalized_job_id)
+        seen_canonical = set()
         for issue_id in normalized_ids:
             payload, issue, resolved_from = _job_issue_and_alias(user, normalized_job_id, issue_id)
+            _require_same_analysis(payload, expected_analysis_revision)
+            if issue["id"] in seen_canonical:
+                continue
+            seen_canonical.add(issue["id"])
+            if issue.get("grouping_proof") and any(
+                item["issue_id"] == issue["id"] for item in project_job_issue_decisions(normalized_job_id, payload, _state=state)
+            ):
+                raise HTTPException(409, detail={"error": "issue_decision_conflict", "message": "请刷新后逐条核对已有决定。"})
             _require_batch_rule_id(issue, normalized_job_id, issue_id)
             record = _decision_record(
                 payload,
@@ -2422,6 +2534,7 @@ async def batch_update_issues(
     issue_ids: Any,
     status: str,
     note: Optional[str] = None,
+    expected_analysis_revision: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Batch update decisions for multiple issues on one job under a single lock."""
     normalized_job_id = str(job_id or "").strip()
@@ -2441,6 +2554,7 @@ async def batch_update_issues(
         normalized_status=normalized_status,
         note=note,
         actor=actor,
+        expected_analysis_revision=expected_analysis_revision,
     )
     await persist_workflow_state(next_state)
     return next_state

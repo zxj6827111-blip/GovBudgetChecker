@@ -295,6 +295,7 @@ def _build_cache_signature(
         int(run.get("result_id") or 0),
         workflow_sig,
         ignored_sig,
+        runtime._review_group_directory_signature(runtime.UPLOAD_ROOT / job_uuid) if job_uuid else 0,
         status_sig,
         decision_sig,
     )
@@ -422,7 +423,7 @@ async def _fetch_visible_runs(
                s.mapping_key, s.applicability_status, s.caliber_conflict_candidate,
                s.updated_at AS slot_updated_at,
                v.original_filename, v.id AS document_version_id,
-               j.id, j.job_uuid, j.status, j.analysis_revision,
+               j.id, j.job_uuid, j.status, j.analysis_revision, j.current_fact_revision_id,
                j.analysis_result_fingerprint,
                j.started_at, j.completed_at, j.created_at, j.updated_at,
                r.id AS result_id,
@@ -570,7 +571,7 @@ async def _hydrate_run_summaries(
         # 第二段：分批为缓存未命中的当前运行取摘要要读的字段与分析结论，
         # 控制全量预热峰值内存；非当前运行与已缓存运行不再传输。
         details = await conn.fetch(
-            f"""SELECT j.id, j.status, j.analysis_revision, j.analysis_result_fingerprint,
+            f"""SELECT j.id, j.status, j.analysis_revision, j.current_fact_revision_id, j.analysis_result_fingerprint,
                        {_RUN_SUMMARY_METADATA_PROJECTION},
                        r.id AS result_id, r.ai_findings, r.rule_findings, r.merged_result
                 FROM analysis_jobs j LEFT JOIN analysis_results r ON r.job_id = j.id

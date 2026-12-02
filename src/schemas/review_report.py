@@ -128,14 +128,14 @@ def review_report_counts(report: Mapping[str, Any], ignored_issue_ids=()) -> Dic
         return selected
     issues, tips = visible(report.get("issues")), visible(report.get("tips"))
     candidate_records = [item for item in visible(report.get("manual_review"))
-                         if item.get("record_type") == "finding_review_candidate"]
+                         if item.get("record_type") in {"finding_review_candidate", "ai_candidate"}]
     candidates = [
         item for item in candidate_records
         if str(_mapping(item.get("finding")).get("evidence_status") or "").strip().lower()
         != "degraded_missing_evidence"
     ]
     notices = [item for item in visible(report.get("manual_review"))
-               if item.get("record_type", "review_reason") not in {"unfinished_check", "finding_review_candidate"}]
+               if item.get("record_type", "review_reason") not in {"unfinished_check", "finding_review_candidate", "ai_candidate"}]
     verified_issues = [item for item in issues if _is_confirmed_material_finding(item)]
     # formal_issue_total retains the evidence_guard contract, including legacy
     # findings that lack source-verification metadata. Those rows remain
@@ -144,12 +144,8 @@ def review_report_counts(report: Mapping[str, Any], ignored_issue_ids=()) -> Dic
     formal_sources.extend(
         _mapping(item.get("finding"))
         for item in candidate_records
-        if isinstance(item.get("finding"), Mapping)
-    )
-    formal_sources.extend(
-        _mapping(item.get("finding"))
-        for item in _mapping_list(report.get("candidate_findings"))
-        if isinstance(item.get("finding"), Mapping)
+        if item.get("record_type") == "finding_review_candidate"
+        and isinstance(item.get("finding"), Mapping)
     )
     unique_formal_sources, seen_formal_ids = [], set()
     for item in formal_sources:
@@ -276,7 +272,11 @@ def build_review_report(
 ) -> Dict[str, Any]:
     """Build the canonical report from a terminal job payload without guessing."""
     job_id = str(payload.get("job_id") or "")
-    result = _mapping(payload.get("result"))
+    from src.services.review_source_grouping import MAP_KEY, grouped_result
+
+    source_grouping = _mapping(payload.get(MAP_KEY))
+    result = grouped_result(_mapping(payload.get("result")), source_grouping)
+    grouping_notes = _mapping(source_grouping.get("unresolved"))
     meta = _mapping(result.get("meta"))
     source_issues = [normalize_issue_source_page(item) for item in _collect_findings(result)]
     tips = [
@@ -376,7 +376,8 @@ def build_review_report(
                 "id": candidate["issue_id"],
                 "title": finding.get("title") or "AI 候选发现待确认",
                 "message": finding.get("message") or "该模型候选尚未与确定性规则结果建立事实关系。",
-                "suggestion": "核对原始证据及财政事实后确认；该候选不计入正式问题。",
+                "suggestion": grouping_notes.get(candidate["issue_id"])
+                or "核对原始证据及财政事实后确认；该候选不计入正式问题。",
                 **candidate,
             }
         )
@@ -592,6 +593,9 @@ def build_review_report(
     )
     # 轻详情继续按白名单投影；无需深拷贝整个报告及其原始证据。
     output = vars(report).copy() if for_workbench else report.to_dict()
+    if payload.get(MAP_KEY):
+        output["common_issue_total"] = sum(bool(item.get("common_source_details")) for item in confirmed_issues
+                                           if item.get("id") not in (payload.get("ignored_issue_ids") or []))
     output["conclusion"].update(review_report_counts(output, payload.get("ignored_issue_ids") or []))
     output["conclusion"]["issue_total"] = output["conclusion"]["review_issue_total"]
     from src.schemas.review_lifecycle import RESOLVED_ISSUE_STATUSES

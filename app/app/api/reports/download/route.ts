@@ -33,6 +33,8 @@ export async function GET(req: NextRequest) {
     }
     const revision = req.nextUrl.searchParams.get("analysis_revision");
     if (revision !== null) params.set("analysis_revision", revision);
+    const sessionId = req.nextUrl.searchParams.get("review_session_id");
+    if (sessionId !== null) params.set("review_session_id", sessionId);
     if (req.nextUrl.searchParams.has("version_tag")) {
       const versionTag = (req.nextUrl.searchParams.get("version_tag") ?? "").trim();
       if (!/^[A-Za-z0-9_-]{1,32}$/.test(versionTag)) {

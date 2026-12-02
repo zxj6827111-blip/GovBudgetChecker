@@ -27,7 +27,7 @@ export interface MaterialVersion {
   analysis_unavailable?: boolean;
   review: MaterialReview;
   runs?: MaterialRun[];
-  reviews?: { status: string; completed_at?: string | null; analysis_job_uuid: string; analysis_basis_token: string; completed_by?: string; confirmed_count?: number | null }[];
+  reviews?: { review_session_id?: string; analysis_revision?: string | null; status: string; completed_at?: string | null; analysis_job_uuid: string; analysis_basis_token: string; completed_by?: string; confirmed_count?: number | null }[];
 }
 export interface MaterialReport {
   item_id: string;

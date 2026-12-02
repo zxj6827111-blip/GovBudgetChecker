@@ -119,13 +119,13 @@ export function MaterialVersionExportMenu({
 
   const handleDownloadVersion = async (item: CompletedVersionExport) => {
     if (downloadingKey) return;
-    const key = `v-${item.documentVersionId}`;
+    const key = item.reviewSessionId ?? `v-${item.documentVersionId}`;
     setDownloadingKey(key);
     setActionError(null);
     setExportNotice(null);
     try {
       const result = await executeZipDownload({
-        url: reviewedBundleDownloadUrl(item.jobId, item.analysisRevision, item.versionTag),
+        url: reviewedBundleDownloadUrl(item.jobId, item.analysisRevision, item.versionTag, item.reviewSessionId),
         fallbackFilename: `${safePrefix}_${item.versionTag || `V${item.versionNumber}`}.zip`,
       });
       if (!result.ok) {
@@ -213,11 +213,11 @@ export function MaterialVersionExportMenu({
             <div className="space-y-2">
               <ul className="max-h-52 space-y-1.5 overflow-y-auto">
                 {completedVersions.map((ver) => {
-                  const rowKey = `v-${ver.documentVersionId}`;
+                  const rowKey = ver.reviewSessionId ?? `v-${ver.documentVersionId}`;
                   const busy = downloadingKey === rowKey;
                   return (
                     <li
-                      key={ver.documentVersionId}
+                      key={rowKey}
                       className="flex items-center justify-between gap-2 rounded border border-border/80 bg-slate-50/70 px-2.5 py-2 text-xs"
                     >
                       <div className="min-w-0 flex-1">

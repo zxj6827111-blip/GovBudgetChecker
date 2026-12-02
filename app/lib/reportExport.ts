@@ -462,6 +462,7 @@ export interface CompletedVersionExport {
   isCurrent: boolean;
   jobId: string;
   analysisRevision?: string;
+  reviewSessionId?: string;
   reviewedAt: string | null;
   confirmedCount: number | null;
   filename: string | null;
@@ -499,6 +500,25 @@ export function extractCompletedVersionExports(
     );
     const runByJob = new Map(runs.map((run) => [run.job_id.trim(), run]));
     const reviews = version.reviews ?? [];
+    const exact = reviews.filter((review) => review.completed_at && review.review_session_id);
+    if (exact.length) {
+      for (const review of exact) {
+        const jobId = review.analysis_job_uuid;
+        const run = runByJob.get(jobId);
+        const isSameBasis = run && review.analysis_basis_token === `${jobId}:${run.analysis_revision}`;
+        const analysisRevision = review.analysis_revision ?? (isSameBasis ? resolveRunAnalysisRevision(run) : undefined);
+        if (!analysisRevision || !run) continue;
+        const reviewedAt = review.completed_at ?? null;
+        results.push({
+          documentVersionId: version.document_version_id, versionNumber, jobId, analysisRevision, reviewedAt,
+          reviewSessionId: review.review_session_id, filename: version.filename ?? null,
+          isCurrent: Boolean(version.is_current && version.review?.status === "completed" && review.status === "completed"
+            && version.current_run?.job_id === jobId && isSameBasis),
+          confirmedCount: review.confirmed_count ?? null, versionTag: formatVersionTag(versionNumber, reviewedAt),
+        });
+      }
+      continue;
+    }
 
     let jobId = "";
     let analysisRevision: string | undefined;

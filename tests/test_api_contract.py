@@ -862,7 +862,7 @@ def test_job_issue_ignore_endpoint_returns_filtered_status(monkeypatch, tmp_path
     runtime.write_json_file(job_dir / "status.json", {"job_id": "job-issue", "status": "done"})
     client = TestClient(app)
 
-    def _fake_ignore(job_id: str, issue_id: str, *, user=None, note=None):
+    def _fake_ignore(job_id: str, issue_id: str, *, user=None, note=None, expected_analysis_revision=None):
         assert isinstance(user, dict)
         assert job_id == "job-issue"
         assert issue_id == "ai:001"

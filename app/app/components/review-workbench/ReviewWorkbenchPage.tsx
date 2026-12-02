@@ -218,6 +218,7 @@ export function ReviewWorkbenchPage({
   const returnTo = safeReviewReturnPath(searchParams.get("returnTo"));
   // 历史版本回看：只读展示当时的报告与核对分组，不写复核决定、不触发完成。
   const analysisRevision = (searchParams.get("analysis_revision") ?? "").trim() || undefined;
+  const historySessionId = analysisRevision ? searchParams.get("review_session_id")?.trim() || undefined : undefined;
 
   const [detail, setDetail] = useState<JobDetailRecord | null>(null);
   const [baseProblems, setProblems] = useState<Problem[]>([]);
@@ -496,14 +497,14 @@ export function ReviewWorkbenchPage({
       }
       // 生命周期独立读取，原文和问题不等待复核状态。
       if (!analysisRevision) void loadReviewContext();
-      const path = reviewJobReadPath(jobId, analysisRevision);
+      const path = reviewJobReadPath(jobId, analysisRevision, undefined, undefined, undefined, undefined, historySessionId);
       detailReadRef.current?.abort();
       const controller = new AbortController();
       detailReadRef.current = controller;
       setDetailError(null);
       try {
         let jobDetail = preferSummary
-          ? await readReviewJson<JobDetailRecord>(reviewJobReadPath(jobId, analysisRevision, "summary"), controller.signal)
+          ? await readReviewJson<JobDetailRecord>(reviewJobReadPath(jobId, analysisRevision, "summary", undefined, undefined, undefined, historySessionId), controller.signal)
           : null;
         let structured: StructuredIngestRecord | undefined;
         // 仅服务端声明引用不稳定的旧任务走兼容读取。权限和版本错误由页面直接显示。
@@ -554,7 +555,7 @@ export function ReviewWorkbenchPage({
         if (seq === loadSeqRef.current && !controller.signal.aborted) setLoading(false);
       }
     },
-    [analysisRevision, jobId, loadReviewContext, loadWorkflow, preferSummary],
+    [analysisRevision, historySessionId, jobId, loadReviewContext, loadWorkflow, preferSummary],
   );
 
   const loadProblemEvidence = useCallback(async (problem: Problem) => {
@@ -567,7 +568,7 @@ export function ReviewWorkbenchPage({
     setEvidenceRequest({ id: problem.id });
     try {
       const response = await readReviewJson<ReviewEvidence>(
-        reviewJobReadPath(jobId, analysisRevision, "evidence", revision, problem.id), controller.signal,
+        reviewJobReadPath(jobId, analysisRevision, "evidence", revision, problem.id, undefined, historySessionId), controller.signal,
       );
       if (controller.signal.aborted || detailRef.current?.analysis_revision !== revision) return;
       const loaded = mapReviewEvidence(basis, response, problem.id);
@@ -582,7 +583,7 @@ export function ReviewWorkbenchPage({
         setEvidenceRequest({ id: problem.id, error: describeReviewReadError(error) });
       }
     }
-  }, [analysisRevision, jobId]);
+  }, [analysisRevision, historySessionId, jobId]);
 
   // 首次详情由轮询控制器负责，避免 effect 与 controller.start 重复发起读取。
   // 两者都要：只拉详情会让"已确认/已忽略"在刷新后归零（工作流状态是另一条接口），
@@ -712,7 +713,7 @@ export function ReviewWorkbenchPage({
       : { revision: diagnosticRevision, items: [], loading: true });
     try {
       const report = await readReviewJson<{ diagnostic_total: number; next_cursor?: string }>(
-        reviewJobReadPath(jobId, analysisRevision, "diagnostics", diagnosticRevision, undefined, cursor), controller.signal,
+        reviewJobReadPath(jobId, analysisRevision, "diagnostics", diagnosticRevision, undefined, cursor, historySessionId), controller.signal,
       );
       const current = detailRef.current;
       if (controller.signal.aborted || current?.analysis_revision !== diagnosticRevision) return;
@@ -729,7 +730,7 @@ export function ReviewWorkbenchPage({
       setDiagnostics(previous => previous?.revision === diagnosticRevision
         ? { ...previous, loading: false, error: describeReviewReadError(error) } : previous);
     }
-  }, [analysisRevision, diagnosticRevision, jobId]);
+  }, [analysisRevision, historySessionId, diagnosticRevision, jobId]);
   useEffect(() => {
     if (!infoPanel || !summaryMode) return;
     void loadDiagnostics();
@@ -742,7 +743,7 @@ export function ReviewWorkbenchPage({
   const loadUnfinishedCheckDetail = useCallback(async (checkId: string, signal: AbortSignal) => {
     if (!diagnosticRevision) throw new ReviewReadError(409);
     const response = await readReviewJson<{ analysis_revision: string; check: Record<string, unknown> }>(
-      unfinishedCheckPath(jobId, analysisRevision, diagnosticRevision, checkId), signal,
+      unfinishedCheckPath(jobId, analysisRevision, diagnosticRevision, checkId, historySessionId), signal,
     );
     const current = detailRef.current;
     if (!current || response.analysis_revision !== diagnosticRevision
@@ -752,7 +753,7 @@ export function ReviewWorkbenchPage({
     const [check] = extractReviewDiagnostics({ ...current, review_report: { diagnostics: [response.check] } });
     if (!check) throw new ReviewReadError(404);
     return check.message;
-  }, [analysisRevision, diagnosticRevision, jobId]);
+  }, [analysisRevision, historySessionId, diagnosticRevision, jobId]);
   const unfinishedChecks = useMemo(() => extractReviewDiagnostics(detail, "unfinished_checks"), [detail]);
   const unfinishedGroups = useMemo(() => extractUnfinishedCheckGroups(detail, unfinishedChecks), [detail, unfinishedChecks]);
   const obligationAuthorityLive = Boolean(obligationBlock?.available);
@@ -881,16 +882,39 @@ export function ReviewWorkbenchPage({
     // 来源桶只决定“谁发现的”；同一条已在主列表（服务端复核报告口径）里时，沿用
     // 主列表那一条，否则按来源筛选时会把服务端判为待核实的 AI 候选重新算成正式问题。
     const problemById = new Map(problems.map((problem) => [problem.id, problem]));
-    const alignWithReport = (problem: Problem) => problemById.get(problem.id) ?? evidenceByIssue[problem.id] ?? problem;
-    const aiProblems = toUiSourceProblems(detail, "ai", { includeEvidencePreview: false }).map(alignWithReport);
-    const ruleProblems = toUiSourceProblems(detail, "rule", { includeEvidencePreview: false }).map(alignWithReport);
+    const canonicalGroups = problems.filter((problem) => problem.commonSourceDetails?.length);
+    const canonicalByMember = new Map(canonicalGroups.flatMap((problem) =>
+      (problem.memberIssueIds ?? []).map((id) => [id, problem] as const)));
+    const alignWithReport = (problem: Problem) =>
+      canonicalByMember.get(problem.id) ?? problemById.get(problem.id) ?? evidenceByIssue[problem.id] ?? problem;
+    const ignoredIds = new Set(detail.ignored_issue_ids ?? []);
+    const hiddenMembers = new Set<string>();
+    const report = detail.review_report;
+    const reportIssues = report && typeof report === "object" && "issues" in report ? report.issues : undefined;
+    if (Array.isArray(reportIssues)) {
+      for (const issue of reportIssues) {
+        if (ignoredIds.has(String(issue.id)) && issue.common_source_details?.length && Array.isArray(issue.member_issue_ids)) {
+          issue.member_issue_ids.forEach((id: unknown) => hiddenMembers.add(String(id)));
+        }
+      }
+    }
+    const sourceProblems = (source: "ai" | "rule") => {
+      const original = toUiSourceProblems(detail, source, { includeEvidencePreview: false })
+        .filter((problem) => !hiddenMembers.has(problem.id)).map(alignWithReport);
+      return Array.from(new Map(original.map((problem) => [problem.id, problem])).values());
+    };
+    const aiProblems = sourceProblems("ai");
+    const ruleProblems = sourceProblems("rule");
     const aiById = new Map(aiProblems.map((problem) => [problem.id, problem]));
     const ruleById = new Map(ruleProblems.map((problem) => [problem.id, problem]));
     const classification = classifyFindingSources(result);
-    const common: Problem[] = [];
-    const pairedIds = new Set<string>();
+    const common: Problem[] = [...canonicalGroups];
+    const pairedIds = new Set<string>([...Array.from(canonicalByMember.keys()), ...canonicalGroups.map((problem) => problem.id)]);
 
+    let earlierCommonCount = 0;
     for (const relation of classification.commonRelations) {
+      if ([...relation.aiIssueIds, ...relation.ruleIssueIds].some((id) => canonicalByMember.has(id))) continue;
+      earlierCommonCount += 1;
       const aiItems = relation.aiIssueIds.flatMap((id) => aiById.has(id) ? [aiById.get(id)!] : []);
       const ruleItems = relation.ruleIssueIds.flatMap((id) => ruleById.has(id) ? [ruleById.get(id)!] : []);
       [...relation.aiIssueIds, ...relation.ruleIssueIds].forEach((id) => pairedIds.add(id));
@@ -952,7 +976,7 @@ export function ReviewWorkbenchPage({
       other,
       aiFindingCount,
       ruleFindingCount,
-      commonRelationCount: classification.commonRelations.length,
+      commonRelationCount: canonicalGroups.length + earlierCommonCount,
       aiState: String(aiExecution.state ?? meta.ai_status ?? "unknown"),
       aiModel: String(aiExecution.model ?? "").trim() || undefined,
       aiCoverage,
@@ -1056,6 +1080,8 @@ export function ReviewWorkbenchPage({
             status,
             ...(typeof displayedRevision === "string" && displayedRevision.trim()
               ? { expected_analysis_revision: displayedRevision } : {}),
+            ...(problem.commonSourceDetails?.length
+              ? { expected_decision_revision: workflowIssues[problem.id]?.decision_revision ?? 0 } : {}),
             note: typeof note === "string" ? note : workflowNotes[problem.id] ?? null,
             ...(reasonCode ? { reason_code: reasonCode } : {}),
           }),
@@ -1122,7 +1148,7 @@ export function ReviewWorkbenchPage({
       void loadReviewContext();
       return false;
     },
-    [workflowReady, jobId, loadReviewContext, loadWorkflow, workflowNotes, reviewContext, reviewBusy, isReanalyzing],
+    [workflowReady, jobId, loadReviewContext, loadWorkflow, workflowIssues, workflowNotes, reviewContext, reviewBusy, isReanalyzing],
   );
 
   const handleIssueAction = useCallback(
@@ -1368,11 +1394,10 @@ export function ReviewWorkbenchPage({
     if (!jobId || !detail) {
       return;
     }
-    window.open(reportDownloadUrl(jobId, "pdf", displayedAnalysisRevision(detail)), "_blank");
-  }, [jobId, detail]);
+    window.open(reportDownloadUrl(jobId, "pdf", analysisRevision, undefined, historySessionId), "_blank");
+  }, [jobId, detail, analysisRevision, historySessionId]);
 
-  const exportRevision = detail ? displayedAnalysisRevision(detail) : undefined;
-  const zipExportUrl = jobId ? reviewedBundleDownloadUrl(jobId, exportRevision) : "";
+  const zipExportUrl = jobId ? reviewedBundleDownloadUrl(jobId, analysisRevision, undefined, historySessionId) : "";
   const [isExportingZip, setIsExportingZip] = useState(false);
   const [completeExportError, setCompleteExportError] = useState<string | null>(null);
 
@@ -1873,7 +1898,8 @@ export function ReviewWorkbenchPage({
     if (loading || !jobId || problems.length === 0) return;
     if (initialSelectDoneRef.current === jobId) return;
     initialSelectDoneRef.current = jobId;
-    const requested = initialIssueIdParam ? selectableProblems.find((p) => p.id === initialIssueIdParam) : null;
+    const requested = initialIssueIdParam ? selectableProblems.find((p) =>
+      p.id === initialIssueIdParam || (p.commonSourceDetails?.length && p.memberIssueIds?.includes(initialIssueIdParam))) : null;
     const target =
       requested
       ?? pendingNumbered[0]?.problem

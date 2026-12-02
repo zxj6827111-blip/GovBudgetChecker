@@ -197,6 +197,8 @@ class ReviewState:
     #: 门禁判定所用的"问题集合快照"指纹（workflow 决定 + legacy 忽略清单）。
     #: 落编辑锁时用它做 CAS：只有集合没变才允许宣告复核完成。
     problem_snapshot_token: str = ""
+    source_grouping: Optional[Dict[str, Any]] = None
+    grouped_decisions: List[Dict[str, Any]] = field(default_factory=list)
     coverage_available: bool = False
     coverage_blocking_total: Optional[int] = None
     #: 当前分析代际上的覆盖台账实例（obligation ledger 的逐项）。WP3-B 起，
@@ -449,8 +451,12 @@ def _load_problem_set(
     result_row = state.analysis.result_row or {}
     snapshot = decision_snapshot if decision_snapshot is not None else _issue_decision_snapshot(job_uuid)
     ignored = list(snapshot.get("ignored_issue_ids") or [])
+    grouping = snapshot.get("source_grouping")
+    if grouping and grouping.get("analysis_revision") != result_row.get("current_fact_revision_id"):
+        # 旧库可能只保留分析序号，未绑定原始报告版本时保留现有问题集合。
+        grouping = None
     problems = collect_review_problems(
-        job_uuid=job_uuid,
+        job_uuid=job_uuid, source_grouping=grouping,
         ai_findings=result_row.get("ai_findings"),
         rule_findings=result_row.get("rule_findings"),
         merged_result=result_row.get("merged_result"),
@@ -458,6 +464,8 @@ def _load_problem_set(
         ignored_issue_ids=ignored,
     )
     state.problems = problems
+    state.source_grouping = grouping
+    state.grouped_decisions = list(snapshot.get("grouped_decisions") or []) if grouping else []
     state.decisions = dict(snapshot.get("decisions") or {})
     state.problem_snapshot_token = str(snapshot.get("token") or "")
 
@@ -608,7 +616,8 @@ def _unresolved_obligations(state: ReviewState) -> List[CoverageObligationItem]:
 
 def _cascade_visible_issue_ids(state: ReviewState) -> set[str]:
     # 只有能在工作台处理的问题才能承接补核；识别诊断没有可表态的问题卡。
-    return {problem.issue_id for problem in state.problems}
+    return {issue_id for problem in state.problems for issue_id in
+            (problem.issue_id, *(problem.member_issue_ids if problem.grouping_proof else ()))}
 
 
 def _blocking_obligations(state: ReviewState) -> List[CoverageObligationItem]:
@@ -1670,6 +1679,12 @@ async def complete_review(
             # 问题身份随本次人工复核结论冻结，不能从后来的重新分析倒推旧问题。
             from src.services.supervision_query import confirmed_snapshot
             review_result["confirmed_findings"] = confirmed_snapshot(state)
+            revision = (state.analysis.result_row or {}).get("current_fact_revision_id")
+            if revision:
+                review_result["analysis_revision"] = revision
+            review_result["review_source_grouping"] = state.source_grouping
+            if state.source_grouping:
+                review_result["review_grouped_decisions"] = state.grouped_decisions
 
             # 缺少槽位来源也要留在完成快照中，区分旧会话没有保存来源的情形。
             review_result["material_source"] = await MaterialDetailQueryService(conn).load_current_publication_source(

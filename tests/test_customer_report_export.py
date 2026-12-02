@@ -1943,7 +1943,7 @@ def test_historical_completed_version_export_in_db_mode(
             if "FROM fiscal_document_versions" in sql:
                 ver_id = args[0]
                 if ver_id == 101:
-                    return {"id": 101, "version_number": 1}
+                    return {"id": 101, "version_number": 1, "slot_id": "slot-multi"}
                 return None
             if "FROM review_sessions" in sql:
                 jid = args[1]
@@ -2510,7 +2510,7 @@ def test_historical_export_preserves_frozen_confirmed_findings_after_later_redec
             if "FROM analysis_jobs" in sql:
                 return {"current_fact_revision_id": "fact-hist-1", "analysis_revision": 1}
             if "FROM fiscal_document_versions" in sql:
-                return {"id": 201, "version_number": 1}
+                return {"id": 201, "version_number": 1, "slot_id": "slot-multi"}
             if "FROM review_sessions" in sql:
                 return {
                     "review_session_id": "sess-hist-1",

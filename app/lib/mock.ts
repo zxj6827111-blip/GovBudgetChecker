@@ -140,6 +140,17 @@ export interface Problem {
   /** Explicit source provenance used by the review workbench comparison views. */
   findingSources?: Array<"ai" | "rule">;
   sourceRelationLabel?: string;
+  reviewIssueNumber?: string;
+  commonSourceDetails?: Array<{
+    id: string;
+    source: "rule" | "ai";
+    ruleId: string;
+    severity: string;
+    title: string;
+    message: string;
+    suggestion: string;
+    evidence: Array<{ page: number; quote: string }>;
+  }>;
   /** Original manual_review record_type (e.g. "ai_candidate") when projected from review_report. */
   manualReviewType?: string;
   /** Original severity preserved before manual_review normalization. */
