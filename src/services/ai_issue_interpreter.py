@@ -47,6 +47,22 @@ _TYPE_TO_KIND = {
     "generic": "generic",
 }
 
+_KIND_LABELS = {
+    "ratio_recalc": "比例复算",
+    "sum_mismatch": "勾稽检查",
+    "document_kind_mismatch": "文种检查",
+    "placeholder_residue": "模板残留",
+    "unit_scope_conflict": "口径检查",
+    "duplicate_text": "文本规范",
+    "text_error": "文字规范",
+    "missing_explanation": "说明完整性",
+    "explanation_insufficient": "说明合理性",
+    "cross_section_conflict": "跨段一致性",
+    "direction_conflict": "方向校验",
+    "code_subject_mismatch": "科目校验",
+    "generic": "AI检测",
+}
+
 _TEXT_TYPE_LABELS = {
     "typo": "错别字",
     "missing_char": "漏字",
@@ -124,6 +140,7 @@ def interpret_ai_issue(
         confidence=raw_issue.get("confidence"),
         raw_issue=raw_issue,
     )
+    metrics["problem_kind"] = normalized_kind
     title = _build_title(
         normalized_kind=normalized_kind,
         fallback_title=_compact_text(raw_issue.get("title")),
@@ -430,22 +447,7 @@ def _build_tags(
     table_or_section: str,
     is_manual_review: bool,
 ) -> list[str]:
-    labels = {
-        "ratio_recalc": "比例复算",
-        "sum_mismatch": "勾稽检查",
-        "document_kind_mismatch": "文种检查",
-        "placeholder_residue": "模板残留",
-        "unit_scope_conflict": "口径检查",
-        "duplicate_text": "文本规范",
-        "text_error": "文字规范",
-        "missing_explanation": "说明完整性",
-        "explanation_insufficient": "说明合理性",
-        "cross_section_conflict": "跨段一致性",
-        "direction_conflict": "方向校验",
-        "code_subject_mismatch": "科目校验",
-        "generic": "AI检测",
-    }
-    tags = [labels.get(normalized_kind, "AI检测")]
+    tags = [_KIND_LABELS.get(normalized_kind, "AI检测")]
     if issue_type:
         tags.append(issue_type)
     if table_or_section:
@@ -538,6 +540,26 @@ def _resolve_rule_id(
     if match:
         return f"{prefix}-{match.group(1)}"
     return fallback_rule_id or prefix
+
+
+def saved_problem_kind(finding: Mapping[str, Any]) -> Optional[str]:
+    """从已保存的 AI 发现恢复类别，兼容自定义规则号和缺少标签的旧结果。"""
+    kind = (finding.get("metrics") or {}).get("problem_kind")
+    if isinstance(kind, str) and kind in _RULE_PREFIX:
+        return kind
+    tags = finding.get("tags") or []
+    for tag in tags:
+        if not isinstance(tag, str):
+            continue
+        kind = _TYPE_TO_KIND.get(tag, tag)
+        if kind in _RULE_PREFIX and kind != "generic":
+            return kind
+    # 旧记录可能只留下解释器生成的中文标签，模型自带的规则号也可能完全自定义。
+    for kind, label in _KIND_LABELS.items():
+        if label in tags and kind != "generic":
+            return kind
+    prefix = re.sub(r"-\d+$", "", str(finding.get("rule_id") or ""))
+    return next((kind for kind, value in _RULE_PREFIX.items() if value == prefix), None)
 
 
 def _comparison_text(*, actual: str, expected: str, difference: str) -> str:

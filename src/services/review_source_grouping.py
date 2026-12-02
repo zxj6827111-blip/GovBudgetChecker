@@ -11,11 +11,12 @@ import json
 import re
 from pathlib import Path
 
+from src.services.ai_issue_interpreter import saved_problem_kind
 from src.services.rule_source_binding import _indexed_text, _native_span
 from src.services.text_source_relations import _verified_spans
 
 POLICY = "final-review-sources-v1"
-MATCHER_VERSION = 2
+MATCHER_VERSION = 3
 MAP_KEY = "review_source_grouping"
 _BASIC = "一般公共预算财政拨款基本支出决算表"
 _THREE = "财政拨款“三公”经费支出决算表"
@@ -24,6 +25,11 @@ _KIND_BY_RULE = {
     "CMM-012": "report_year",
     "V33-CROSS-SAN-GONG-ECON": "cross_table",
     "CMM-007": "year_on_year",
+}
+_KIND_BY_AI = {
+    "document_kind_mismatch": "report_year",
+    "ratio_recalc": "year_on_year",
+    "cross_section_conflict": "cross_table",
 }
 
 
@@ -69,10 +75,22 @@ def _year_claim(value):
     return int(match[1]) if match else None
 
 
-def _report_year(rule, ai, year, bounds, pages, digest):
+def _ai_review_kind(ai):
+    kind = saved_problem_kind(ai)
+    if kind and kind != "generic":
+        return _KIND_BY_AI.get(kind)
+    # 早期发现未必携带类型；保留原有入口，所有入口仍须通过同一组原件核验。
     check = _compact(_claim(ai, "check"))
-    if check not in {"年度一致性", "决算年度一致性", "报告年度一致性", "决算年份一致性"}:
-        return None
+    if check in {"年度一致性", "决算年度一致性", "报告年度一致性", "决算年份一致性"}:
+        return "report_year"
+    if re.fullmatch(r"(?:同比(?:降幅|增幅|增长率|下降率|比例|百分比)?|增长率|下降率)(?:计算|复算)(?:异常)?", check):
+        return "year_on_year"
+    if "三公" in check and any(word in check for word in ("基本支出", "费用明细", "科目跨表")) and "一致性" in check:
+        return "cross_table"
+    return None
+
+
+def _report_year(rule, ai, year, bounds, pages, digest):
     wrong_year = _year_claim(_claim(ai, "actual"))
     if not wrong_year or wrong_year == year or _year_claim(_claim(ai, "expected")) != year:
         return None
@@ -97,8 +115,8 @@ def _report_year(rule, ai, year, bounds, pages, digest):
 
 
 def _year_on_year(rule, ai, year, bounds, pages, digest):
-    check = _compact(_claim(ai, "check"))
-    if not re.fullmatch(r"(?:同比(?:降幅|增幅|增长率|下降率|比例|百分比)?|增长率|下降率)(?:计算|复算)(?:异常)?", check):
+    # 同一句可以同时披露多个比例。模型明确检查其他分母时，保留独立候选。
+    if re.search(r"占比|比重|构成比|完成率|执行率|完成.*预算", _compact(_claim(ai, "check"))):
         return None
     loc = rule.get("location") or {}
     metric = _compact(loc.get("indicator"))
@@ -165,15 +183,66 @@ def _cell_text(pdf, page, bbox):
         return ""
 
 
-def _claims_cross_table(ai):
-    check = _compact(_claim(ai, "check"))
-    return "三公" in check and ("基本支出" in check or "费用明细" in check or "科目跨表" in check) and "一致性" in check
+def _cross_table_sections(ai):
+    loc = ai.get("location") or {}
+    return [_compact(_claim(ai, "table_or_section")), _compact(loc.get("table_or_section")), *(
+        _compact(ref.get("table_or_section")) for ref in loc.get("evidence_pairs") or [] if isinstance(ref, dict)
+    )]
+
+
+def _mentions_san_gong_comparison(ai):
+    scope = "|".join([_compact(_claim(ai, "check")), *_cross_table_sections(ai)])
+    return "三公" in scope and any(term in scope for term in ("基本支出", "跨表", "费用明细", "经济分类"))
+
+
+def _unresolved_note(ai, kind, rules, bound_pages, year, page_count):
+    cited = sorted({page for page, quote in _ai_quotes(ai)
+                    if type(page) is int and 1 <= page <= page_count and quote})
+    where = "请核对 AI 引用的第 " + "、".join(map(str, cited)) + " 页。" if cited else ""
+    if kind == "cross_table" and _mentions_san_gong_comparison(ai):
+        if len(bound_pages) < 2:
+            return where + "AI 引文未能定位至双方原表，请补核没有原文引文的一侧。"
+        return where + "请在基本支出表核对经济科目，并在三公表核对该分项的决算数列。"
+    if kind == "report_year" and _year_claim(_claim(ai, "actual")) and _year_claim(_claim(ai, "expected")) == year:
+        return where + "请对照封面年度与编制范围原句，确认两条发现是否指向同一处年份。"
+    if kind == "year_on_year" and re.search("同比|增减|增幅|降幅|增长|下降", _compact(_claim(ai, "check"))):
+        actual = re.fullmatch(rf"({_NUMBER})%", _compact(_claim(ai, "actual")))
+        if actual and any(_number((rule.get("location") or {}).get("declared_percent")) == _number(actual[1])
+                          for rule in rules):
+            return where + "请核对同比说明所属章节、指标和原句中的本期数、增减额及比例。"
+    return None
+
+
+def _matches_claimed_amount(text, value, component):
+    # 金额可以独立出现；带说明时，说明中指定的科目也须匹配。列身份随后由原件表头核实。
+    tokens = re.findall(rf"(?<![\d.,])([+\-−]?{_NUMBER})万元", text)
+    if len(tokens) != 1 or _number(tokens[0]) != value:
+        return False
+    return bool(re.fullmatch(rf"{_NUMBER}万元", text) or re.search(component, text))
+
+
+def _three_public_column_matches(page, bbox, component):
+    x = (bbox[0] + bbox[2]) / 2
+    y = (bbox[1] + bbox[3]) / 2
+    # 规则记录的指标也需要用原件复验。同一行往往有多个分项的决算数都为零。
+    for table in page.find_tables():
+        if not any(left < x < right and top < y < bottom for left, top, right, bottom in table.cells):
+            continue
+        above = sorted((cell for cell in table.cells if cell[0] < x < cell[2] and cell[3] <= y),
+                       key=lambda cell: cell[3], reverse=True)
+        if len(above) < 2:
+            return False
+        leaf, subject = (_compact(page.crop(cell).extract_text()) for cell in above[:2])
+        return leaf == "决算数" and bool(re.fullmatch(component, subject))
+    # 无框线时，仅接受同列能完整读到的分项名称及紧邻其下的决算数表头。
+    header = page.crop((bbox[0], 0, bbox[2], bbox[1])).extract_text() or ""
+    lines = [_compact(line) for line in header.splitlines() if line.strip()]
+    return bool(lines and lines[-1] == "决算数" and
+                any(re.fullmatch(component, "".join(lines[start:-1])) for start in range(len(lines) - 1)))
 
 
 def _cross_table(rule, ai, year, bounds, pages, digest, pdf):
     loc = rule.get("location") or {}
-    if not _claims_cross_table(ai):
-        return None
     from src.engine.rules_v33 import _SAN_GONG_ECON_CODES_2025, _SAN_GONG_ECON_ITEM_SPECS
 
     indicator = loc.get("san_gong_item")
@@ -195,22 +264,28 @@ def _cross_table(rule, ai, year, bounds, pages, digest, pdf):
     if isinstance(claimed, dict):
         amounts = {_compact(key): _compact(value) for key, value in claimed.items()}
         basic, three = amounts.get(_compact(_BASIC), ""), amounts.get(_compact(_THREE), "")
-        if len(amounts) != 2:
+        if set(amounts) != {_compact(_BASIC), _compact(_THREE)}:
             return None
     else:
         basic, three = _compact(claimed), _compact(_claim(ai, "expected"))
     values = (_number(loc.get("basic_amount")), _number(loc.get("three_public_amount")))
     if None in values or values[0] <= values[1]:
         return None
-    if basic or three:
-        # 模型明确声称了金额与列：原件绑定须和这份声明一致。
-        if not re.search(component, basic) or not re.search(rf"{component}.*决算数", three):
+    sections = "|".join(_cross_table_sections(ai))
+    # 三公表把购置费和运行维护费置于同一合并表头下。只在分项已点明时忽略引用位置中的父标题。
+    vehicle_parent = r"公务用车购置及运行(?:维护)?费"
+    if indicator in {"vehicle_purchase", "vehicle_operation"} and re.search(component, re.sub(vehicle_parent, "", sections)):
+        sections = re.sub(vehicle_parent, "", sections)
+    scope = "|".join([_compact(_claim(ai, "check")), sections, basic, three])
+    # 一般公共预算是资金来源。显式比较预算列、合计或另一分项时，即使数额一样也不归并。
+    if "预算" in scope.replace("一般公共预算", "") or re.search(r"合计|总计|总额|小计", scope):
+        return None
+    for other, name, other_aliases, _ in _SAN_GONG_ECON_ITEM_SPECS:
+        if other != indicator and any(_compact(term) in scope for term in (name, *other_aliases)):
             return None
-        basic_tokens = re.findall(rf"({_NUMBER})万元", basic)
-        three_tokens = re.findall(rf"({_NUMBER})万元", three)
-        if len(basic_tokens) != 1 or len(three_tokens) != 1 or (
-            _number(basic_tokens[0]), _number(three_tokens[0])
-        ) != values:
+    if basic or three:
+        if not (_matches_claimed_amount(basic, values[0], component)
+                and _matches_claimed_amount(three, values[1], component)):
             return None
 
     refs = []
@@ -240,6 +315,10 @@ def _cross_table(rule, ai, year, bounds, pages, digest, pdf):
     if basic_page == three_page or _compact(_BASIC) not in _compact(pages[basic_page - 1]):
         return None
     if _compact(_THREE) not in _compact(pages[three_page - 1]):
+        return None
+    # 三公表的运行维护费也可印作“公务用车运行费”，基本支出表仍按经济科目名称核验。
+    three_component = f"(?:{component}|公务用车运行费)" if indicator == "vehicle_operation" else component
+    if not _three_public_column_matches(pdf.pages[three_page - 1], refs[1]["bbox"], three_component):
         return None
     cell = refs[0]["bbox"]
     pdf_page = pdf.pages[basic_page - 1]
@@ -316,6 +395,11 @@ def compile_grouping(payload, source_pdf: Path):
     rules = {item["id"]: item for item in result.get("rule_findings") or [] if item.get("id") in rule_ids and _verified_rule(item)}
     if not ai_items or not rules:
         return None
+    rules_by_kind = {kind: [] for kind in _KIND_BY_RULE.values()}
+    for rule in rules.values():
+        kind = _KIND_BY_RULE.get(rule.get("rule_id"))
+        if kind:
+            rules_by_kind[kind].append(rule)
     digest = hashlib.sha256(source_pdf.read_bytes()).hexdigest()
     proposals, bound_by_ai = {}, {}
     with pdfplumber.open(source_pdf) as pdf:
@@ -325,8 +409,8 @@ def compile_grouping(payload, source_pdf: Path):
                 continue
             bounds = list(_bound_quotes(ai, pages, digest))
             bound_by_ai[aid] = {ref["source_block_id"]: ref for ref in bounds}
-            for rid, rule in rules.items():
-                kind = _KIND_BY_RULE.get(rule.get("rule_id"))
+            kind = _ai_review_kind(ai)
+            for rule in rules_by_kind.get(kind, []):
                 if kind == "report_year":
                     proof = _report_year(rule, ai, year, bounds, pages, digest)
                 elif kind == "cross_table":
@@ -336,7 +420,7 @@ def compile_grouping(payload, source_pdf: Path):
                 else:
                     continue
                 if proof:
-                    proposals[(rid, aid)] = (kind, proof)
+                    proposals[(rule["id"], aid)] = (kind, proof)
         for relation in merged.get("relations") or []:
             rule_refs, ai_refs = relation.get("rule_issue_ids") or [], relation.get("ai_issue_ids") or []
             if relation.get("status") not in {"agreement", "conflict"} or len(rule_refs) != 1 or len(ai_refs) != 1:
@@ -357,16 +441,19 @@ def compile_grouping(payload, source_pdf: Path):
                        "ai_quotes": list(bound_by_ai.get(aid, {}).values())})
     used = {group["ai_id"] for group in groups}
     unresolved = {}
-    if any(rule.get("rule_id") == "V33-CROSS-SAN-GONG-ECON" for rule in rules.values()):
-        for aid, ai in ai_items.items():
-            if aid not in used and _claims_cross_table(ai):
-                pages_with_quote = {ref["physical_page"] for ref in bound_by_ai.get(aid, {}).values()}
-                if len(pages_with_quote) < 2:
-                    note = "AI 引文未能定位至双方原表，请补核没有原文引文的一侧。"
-                else:
-                    note = "未能唯一确认两张表的同一科目和决算金额列，请分别核对原文。"
+    for aid, refs in bound_by_ai.items():
+        if aid in used:
+            continue
+        ai = ai_items[aid]
+        kind = _ai_review_kind(ai)
+        relevant = rules_by_kind.get(kind)
+        if relevant:
+            bound_pages = {ref["physical_page"] for ref in refs.values()}
+            note = _unresolved_note(ai, kind, relevant, bound_pages, year, len(pages))
+            if note:
                 unresolved[aid] = note
-    if not groups and not unresolved:
+    # 旧版本可能只留有待核提示。一次有效的空提案也需要发布，才能清掉已失效的提示。
+    if not groups and not unresolved and not payload.get(MAP_KEY):
         return None
     return {"policy": POLICY, "job_id": payload.get("job_id"),
             "analysis_revision": payload["analysis_revision"], "file_hash": digest,
@@ -508,8 +595,6 @@ async def prepare_current_grouping(job_id, *, publish=False):
         # 升级未结任务时仅补充不冲突的新组，已生效的 ID 和归类证据保留。
         members = {item[key] for item in existing["groups"] for key in ("rule_id", "ai_id")}
         added = [item for item in grouping["groups"] if item["rule_id"] not in members and item["ai_id"] not in members]
-        if not added:
-            return {"status": "already_published", "grouping": existing}
         grouping = {**existing, "groups": [*existing["groups"], *added],
                     "unresolved": {key: value for key, value in grouping["unresolved"].items() if key not in members},
                     "matcher_version": MATCHER_VERSION}
