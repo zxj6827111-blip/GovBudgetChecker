@@ -18,7 +18,7 @@ function createFixture(t) {
     fs.writeFileSync(target, contents);
   };
   for (const file of [
-    "app/next-output.cjs", "app/next.config.js", "app/tsconfig.json",
+    "app/lib/acceptGzip.cjs", "app/next-output.cjs", "app/next.config.js", "app/tsconfig.json",
     "scripts/next-build.cjs", "scripts/web-prod.cjs", "scripts/web-compress.cjs", "scripts/web-env.cjs",
   ]) {
     write(file, fs.readFileSync(path.join(workspace, file)));

@@ -47,7 +47,7 @@
     "test:review-severity-tokens": "jiti tests/reviewSeverityTokens.test.ts",
     "test:review-worklist-views": "jiti tests/reviewWorklistViews.test.ts",
     "test:list-requests": "jiti tests/listRequests.test.ts",
-    "test:review-reads": "jiti tests/reviewReadRequests.test.ts",
+    "test:review-reads": "jiti tests/reviewReadRequests.test.ts && jiti tests/largeJsonResponse.test.ts",
     "test:supervision": "jiti tests/supervisionAdapters.test.ts",
     "test:report-version": "jiti tests/reportVersion.test.ts",
     "test:report-export": "jiti tests/reportExport.test.ts",

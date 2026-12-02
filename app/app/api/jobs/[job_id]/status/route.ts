@@ -1,3 +1,4 @@
+import { jsonDataResponse } from "@/lib/largeJsonResponse";
 import { NextResponse } from "next/server";
 import { apiBase } from "@/lib/apiBase";
 import { requireBackendAuthHeaders } from "@/lib/routeAuth";
@@ -12,7 +13,7 @@ async function parseUpstream(res: Response) {
 }
 
 export async function GET(
-  _req: Request,
+  request: Request,
   { params }: { params: Promise<{ job_id: string }> }
 ) {
   const auth = await requireBackendAuthHeaders();
@@ -36,7 +37,7 @@ export async function GET(
       });
       const data = await parseUpstream(res);
       if (res.ok) {
-        return NextResponse.json(data, { status: res.status });
+        return jsonDataResponse(request, data, { status: res.status });
       }
       lastError = { status: res.status, data, source: url };
     } catch {
