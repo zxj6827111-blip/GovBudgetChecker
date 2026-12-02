@@ -163,6 +163,9 @@ def make_job_row(**overrides: Any) -> Dict[str, Any]:
         "created_at": _utc(2026, 9, 20, 15, 39),
         "updated_at": _utc(2026, 9, 20, 15, 42),
         "error_message": None,
+        # 两个代际列默认留空，由用例按需覆盖；假连接只负责列存在。
+        "analysis_revision": None,
+        "current_fact_revision_id": None,
         "metadata": {
             "structured_ingest": {"document_version_id": 11, "status": "done"},
             "result_meta": {"elapsed_ms": {"total": 12345}},
@@ -420,6 +423,8 @@ class FakeDetailConnection:
                     # 少了这一列，投影校验会直接报"列不存在"，而不是悄悄给 None
                     # —— 后者会让"复核绑错代际"这类缺陷在测试里看不出来。
                     "analysis_revision": job.get("analysis_revision"),
+                    # 当前事实代际（migration 0021）：材料详情按它与分析代际核对归类映射。
+                    "current_fact_revision_id": job.get("current_fact_revision_id"),
                 }
             ),
             "r": (
