@@ -566,7 +566,12 @@ def test_yichuan_findings_stay_12(final_replays):
     # D0 批次C：V33-251 的"未纳入"info 撤下，CMM-011 的"4.19 漏万元"warn
     # 接位；批次E RC-6："98% vs 97.64%"在声明精度取整包络内，复算不一致
     # 误报撤下（格式缺陷由 CMM-010 单独报）。
-    assert len(issues) - len(checklist) == 18
+    # 冻结旧规则数量守卫，新增检查单独按业务语义对账。
+    original = [issue for issue in issues if not issue.rule.startswith("N-")]
+    assert len(original) - len(checklist) == 18
+    added = [issue for issue in issues if issue.rule.startswith("N-")]
+    assert [issue.rule for issue in added if issue.severity != "manual_review"] == ["N-09", "N-09"]
+    assert {"N-01", "N-02"} <= {issue.rule for issue in added if issue.severity == "manual_review"}
 
 
 def test_wenlv_cascade_still_zero(final_replays):

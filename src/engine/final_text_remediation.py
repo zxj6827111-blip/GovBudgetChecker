@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 
-from .checklist_support import compact, is_toc_page, page_has_table, subject_scope
+from .checklist_support import compact, subject_scope
 from .rules_v33 import ALL_RULES, Document, Issue, Rule
 
 # 仅列主方案已经给出纠字依据的词形。候选词频不参与判定。
@@ -147,7 +147,7 @@ class N08_FixedSpelling(Rule):
 
 class N09_TemplateResidue(Rule):
     code, severity = "N-09", "low"
-    desc = "决算限定模板、重复字样与正文标点"
+    desc = "决算限定模板与重复字样"
 
     def apply(self, doc: Document) -> list[Issue]:
         from .final_remediation_rules import final_text, text_issue
@@ -175,18 +175,6 @@ class N09_TemplateResidue(Rule):
                 if "共有车辆" in text.compact[start:stop]:
                     continue
                 issue = _fixed_word_issue(self, text, *match.span(), match[0], "本单位", "template")
-                if issue:
-                    issues.append(issue)
-        for page, original in enumerate(doc.page_texts, 1):
-            if not original or is_toc_page(original) or page_has_table(doc, page - 1):
-                continue
-            for match in re.finditer(r"其中[ \t]*:|[%％][ \t]*(?:[,，][ \t]*)?;|(?<=\d)，(?=\d{3}(?:\.\d+)?[ \t]*(?:万|亿)?元)", original):
-                if re.search(r"https?://|[A-Za-z]{3,}", original[max(0, match.start() - 50):match.end() + 50]):
-                    continue
-                left, _ = text.pages[page - 1]
-                begin, end = text.compact_range(left + match.start(), left + match.end())
-                issue = text_issue(self, text, begin, end, "请统一正文中文标点及金额千分位写法。",
-                                   punctuation_source=match[0])
                 if issue:
                     issues.append(issue)
         return issues

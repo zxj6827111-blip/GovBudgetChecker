@@ -139,7 +139,10 @@ class FinalNoiseReview:
                     return "suppress", "标准用途原句"
                 if self._empty_table(page, quote):
                     return "suppress", "本表无数据的原表说明与表格一致"
-        if kind == "cross_section_conflict" and len(self._qualified_pairs(item)) < 2:
+        cross_section = kind == "cross_section_conflict" or (
+            kind in {None, "generic"} and "跨段" in str(item.get("check") or item.get("title") or "")
+        )
+        if cross_section and len(self._qualified_pairs(item)) < 2:
             return "manual_review", "缺少两端可定位的科目、金额和比较口径，实质核算由结构化表格规则继续检查"
         return "keep", ""
 

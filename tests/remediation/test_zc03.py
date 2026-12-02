@@ -30,10 +30,11 @@ def test_canonical_registry_routes_every_production_family() -> None:
     assert catalog["version"] == RULE_REGISTRY_VERSION
     # 2026-10-22：新增 BUD-114（主要内容逐项金额）、BUD-115（三公数量要素）；
     # 检查点清单全系统默认：CMM-008~026（19 条通用）、BUD-116~123（8 条）、V33-251/252。
-    assert catalog["total"] == 117
-    assert len(all_rule_ids()) == 117
+    # 2026-12 决算新增 11 条 N 系列规则，N-12 在 AI 结果治理入口执行。
+    assert catalog["total"] == 128
+    assert len(all_rule_ids()) == 128
     assert len(select_rules("budget")) == 54
-    assert len(select_rules("final")) == 90
+    assert len(select_rules("final")) == 101
     assert len(select_rules("unknown")) == 28
     unknown_codes = {rule.code for rule in select_rules("unknown")}
     assert "V33-004" in unknown_codes
