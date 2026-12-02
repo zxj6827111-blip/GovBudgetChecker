@@ -290,7 +290,8 @@ def _cross_table(rule, ai, year, bounds, pages, digest, pdf):
 
     refs = []
     for code, subject, column, value in zip(
-        ("FIN_06_basic_expenditure", "FIN_07_three_public"), (econ_code, "total"), ("total_actual", indicator), values
+        ("FIN_06_basic_expenditure", "FIN_07_three_public"), (econ_code, "total"), ("total_actual", indicator), values,
+        strict=True,
     ):
         matches = [ref for ref in rule.get("evidence") or []
                    if ref.get("table_code") == code and ref.get("subject_code") == subject
