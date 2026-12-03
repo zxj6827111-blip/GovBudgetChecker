@@ -3604,7 +3604,7 @@ async def _load_verified_export_entry_materials(
 @router.post("/api/reports/batch-export/preview")
 async def preview_batch_export_reviewed_reports(body: BatchExportRequest, request: Request):
     from src.services import material_report_query
-    from src.services.customer_report_export import bind_batch_export_identity, resolve_archive_folder_parts
+    from src.services.customer_report_export import resolve_archive_folder_parts, resolve_batch_export_identity
 
     resolved = await _resolve_batch_export_candidates(body, request)
     catalog_by_id = resolved["catalog_by_id"]
@@ -3614,6 +3614,7 @@ async def preview_batch_export_reviewed_reports(body: BatchExportRequest, reques
     preview_items: List[Dict[str, Any]] = []
     org_ids_seen: set[str] = set()
     excluded_unexportable = 0
+    excluded_organization_pending = 0
     use_database = bool(os.getenv("DATABASE_URL"))
     for item in completed_items:
         current_ver = item.get("current_version") or {}
@@ -3621,8 +3622,16 @@ async def preview_batch_export_reviewed_reports(body: BatchExportRequest, reques
         loaded = await _load_verified_export_entry_materials(
             current_run, user=resolved["user"], use_database=use_database, include_source_metadata=False,
         )
-        if loaded is None or await run_in_threadpool(bind_batch_export_identity, loaded[1], item, loaded[2]) is None:
+        if loaded is None:
             excluded_unexportable += 1
+            continue
+        bound, reason = await run_in_threadpool(
+            resolve_batch_export_identity, loaded[1], item, loaded[2], org_by_id=catalog_by_id,
+        )
+        if bound is None:
+            excluded_unexportable += 1
+            if reason == "organization_pending":
+                excluded_organization_pending += 1
             continue
         review = item.get("review") or {}
         org_id_val = str(item.get("organization_id") or "").strip()
@@ -3639,7 +3648,7 @@ async def preview_batch_export_reviewed_reports(body: BatchExportRequest, reques
                 "slot_id": item.get("slot_id"),
                 "job_id": str(current_run.get("job_id") or "").strip(),
                 "organization_id": org_id_val or None,
-                "organization_name": item.get("organization_name"),
+                "organization_name": getattr(catalog_by_id.get(org_id_val), "name", None) or item.get("organization_name"),
                 "region_name": folder_parts[0] if len(folder_parts) >= 1 else None,
                 "department_name": folder_parts[1] if len(folder_parts) >= 2 else None,
                 "fiscal_year": item.get("fiscal_year"),
@@ -3658,6 +3667,7 @@ async def preview_batch_export_reviewed_reports(body: BatchExportRequest, reques
         "total_completed": len(preview_items),
         "excluded_uncompleted": resolved["excluded_uncompleted"],
         "excluded_unexportable": excluded_unexportable,
+        "excluded_organization_pending": excluded_organization_pending,
         "org_count": len(org_ids_seen),
         "available_years": resolved["available_years"],
         "completed_years": resolved["completed_years"],
@@ -3695,7 +3705,9 @@ async def batch_export_reviewed_reports(body: BatchExportRequest, request: Reque
         if loaded is None:
             continue
         job_id, status_payload, source_pdf, source_meta = loaded
-        if await run_in_threadpool(bind_batch_export_identity, status_payload, item, source_pdf) is None:
+        if await run_in_threadpool(
+            bind_batch_export_identity, status_payload, item, source_pdf, org_by_id=catalog_by_id,
+        ) is None:
             continue
         entries.append(
             {

@@ -781,11 +781,13 @@ def _batch_title_identity(title: str) -> Tuple[Optional[int], str]:
     return (int(years.pop()) if years else None), ("budget" if match[1] == "预算" else "final")
 
 
-def bind_batch_export_identity(
+def resolve_batch_export_identity(
     payload: Mapping[str, Any], item: Mapping[str, Any], source_pdf_path: Optional[Path] = None,
-) -> Optional[Mapping[str, Any]]:
-    """使用台账的财政年度与文种，遇到已知身份与快照矛盾时排除整份材料。"""
+    *, org_by_id: Optional[Mapping[str, Any]] = None,
+) -> Tuple[Optional[Mapping[str, Any]], Optional[str]]:
+    """用台账核对财政年度、文种及明确的部门决算收件归属。"""
     from src.services.document_profile_resolver import detect_cover_facts, resolve_document_profile
+    from src.services.org_name_identity import compare_org_names, organization_name
     from src.utils.reporting_year import coerce_fiscal_year
 
     kind = str(item.get("report_kind") or "").strip().lower()
@@ -795,9 +797,9 @@ def bind_batch_export_identity(
     snapshot_kind = _resolve_report_kind(payload, filename, default="")
     snapshot_year = _resolve_fiscal_year(payload, filename)
     if kind in {"budget", "final"} and snapshot_kind and kind != snapshot_kind:
-        return None
+        return None, "material_identity"
     if year is not None and snapshot_year is not None and year != snapshot_year:
-        return None
+        return None, "material_identity"
     def field(record: Any, key: str) -> Any:
         value = record.get(key) if isinstance(record, Mapping) else None
         return value.get("value") if isinstance(value, Mapping) else value
@@ -819,13 +821,15 @@ def bind_batch_export_identity(
                 kinds.add(resolved)
     titles = [Path(str(raw).replace("\\", "/")).stem for raw in
               (filename, payload.get("original_filename"), field(metadata, "filename"), item.get("filename")) if raw]
+    cover = {}
     if source_pdf_path is not None:
         try:
             with pymupdf.open(source_pdf_path) as pdf:
                 if pdf.page_count:
-                    titles.append(detect_cover_facts([pdf[0].get_text()])["cover_title"])
+                    cover = detect_cover_facts([pdf[0].get_text()])
+                    titles.append(cover["cover_title"])
         except (OSError, RuntimeError, ValueError):
-            return None
+            return None, "material_identity"
     for title in titles:
         title_year, title_kind = _batch_title_identity(title)
         if title_year is not None:
@@ -833,12 +837,33 @@ def bind_batch_export_identity(
         if title_kind:
             kinds.add(title_kind)
     if len(years) > 1 or len(kinds) > 1:
-        return None
+        return None, "material_identity"
+
+    recipient = {}
+    cover_name = cover.get("cover_org_name")
+    if (org_by_id is not None and cover_name and cover.get("cover_scope_hint") == "department"
+            and kinds == {"final"}):
+        org_id = str(item.get("organization_id") or "").strip()
+        org = org_by_id.get(org_id)
+        # 目录关键词用于检索。部门稿派发只依赖台账选定的部门 ID 及其正式名称。
+        if (org is None or getattr(org, "level", None) != "department" or item.get("mapping_required")
+                or not compare_org_names(cover_name, organization_name(org)).equivalent):
+            return None, "organization_pending"
+        recipient = {"organization_id": org_id, "organization_name": organization_name(org)}
     return {
         **payload,
         **({"report_kind": kind} if kind in {"budget", "final", "unknown"} else {}),
         **({"fiscal_year": year if year is not None else "unknown"} if has_year else {}),
-    }
+        **recipient,
+    }, None
+
+
+def bind_batch_export_identity(
+    payload: Mapping[str, Any], item: Mapping[str, Any], source_pdf_path: Optional[Path] = None,
+    *, org_by_id: Optional[Mapping[str, Any]] = None,
+) -> Optional[Mapping[str, Any]]:
+    bound, _ = resolve_batch_export_identity(payload, item, source_pdf_path, org_by_id=org_by_id)
+    return bound
 
 
 def resolve_export_context(
@@ -5068,7 +5093,7 @@ def build_batch_reviewed_zip_bytes(
             item = entry.get("item")
             item_map = item if isinstance(item, Mapping) else {}
             source_pdf_path = entry.get("source_pdf_path")
-            status_payload = bind_batch_export_identity(status_payload, item_map, source_pdf_path)
+            status_payload = bind_batch_export_identity(status_payload, item_map, source_pdf_path, org_by_id=org_by_id)
             if status_payload is None:
                 continue
             try:

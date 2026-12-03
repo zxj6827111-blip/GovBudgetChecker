@@ -363,6 +363,7 @@ export interface BatchExportPreviewData {
   total_completed: number;
   excluded_uncompleted: number;
   excluded_unexportable: number;
+  excluded_organization_pending: number;
   org_count: number;
   available_years: number[];
   completed_years: number[];
@@ -426,6 +427,8 @@ export async function fetchBatchExportPreview(
         typeof parsed.excluded_uncompleted === "number" ? parsed.excluded_uncompleted : 0,
       excluded_unexportable:
         typeof parsed.excluded_unexportable === "number" ? parsed.excluded_unexportable : 0,
+      excluded_organization_pending:
+        typeof parsed.excluded_organization_pending === "number" ? parsed.excluded_organization_pending : 0,
       org_count: typeof parsed.org_count === "number" ? parsed.org_count : 0,
       available_years: Array.isArray(parsed.available_years) ? parsed.available_years : [],
       completed_years: Array.isArray(parsed.completed_years) ? parsed.completed_years : [],
