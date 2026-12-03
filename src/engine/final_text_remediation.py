@@ -24,6 +24,49 @@ _ENUM = re.compile(r"(?:主要包括|包括)[:：](?P<items>[^。；]{2,550})")
 _SEP = re.compile(r"[、,]|以及|和(?=其他)")
 _DEPT_NO_UNITS = re.compile(r"无所属(?:预算)?单位|无下属(?:预算)?单位|无纳入编报范围的下属单位")
 _CITATION = re.compile(r"《[^《》]{0,100}》")
+_VEHICLE_OPERATION = "公务用车运行维护费"
+_PUBLIC_EXPENSE_ENUM = re.compile(
+    r"(?:^|[。；;,:])公用经费(?:为)?[\d,.]+(?:亿元|万元|元),?(?:主要包括|包括):[^。；;]*$"
+)
+_THREE_PUBLIC_DETAIL = re.compile(r"\(二\)[“\"]?三公[”\"]?经费财政拨款支出决算具体情况说明[。:]?")
+_THREE_PUBLIC_END = re.compile(r"[八九十]、")
+_THREE_PUBLIC_AMOUNT = re.compile(
+    r"(?:三公[”\"]?经费财政拨款|公务用车(?:购置及)?运行(?:和)?维护费?)支出(?:决算(?:数)?)?(?:为)?"
+    r"(?P<amount>[\d,.]+)(?P<unit>亿元|万元|元)"
+)
+
+
+def _vehicle_non_expenditure(doc, text, section, enum_start, term_start, table_ref, code):
+    from .final_remediation_rules import amount, cover_year
+    from .native_empty_operands import verified_blank_zero_by_code
+
+    if (code != "30231" or section is None
+            or not _PUBLIC_EXPENSE_ENUM.search(text.compact[max(0, enum_start - 80):term_start])):
+        return None, []
+    if table_ref["page"] >= text.refs(term_start, term_start + 1, "实际开支枚举")[0]["page"]:
+        return None, []
+    blank = verified_blank_zero_by_code(doc, "FIN_06_basic_expenditure", table_ref["page"], code)
+    if not blank or blank["presence"] != "blank" or blank["subject_name"] != _VEHICLE_OPERATION:
+        return None, []
+
+    # 只接受同一材料编报主体在本期三公说明中直接声明无财政拨款支出。
+    year = cover_year(doc)
+    cover = compact(doc.page_texts[0]) if year else ""
+    owner = cover.split(str(year), 1)[0] if year else ""
+    boundary = _THREE_PUBLIC_END.search(text.compact, section.end())
+    end = boundary.start() if boundary else len(text.compact)
+    detail = _THREE_PUBLIC_DETAIL.search(text.compact, section.end(), end)
+    if not owner or not detail:
+        return None, []
+    if any(amount(match["amount"], match["unit"]) != 0
+           for match in _THREE_PUBLIC_AMOUNT.finditer(text.compact, section.end(), end)):
+        return None, []
+    claim = re.compile(rf"(?:{re.escape(owner)}|本单位|本部门)(?:{year}年度?|本年度)"
+                       r"无[“\"]?三公[”\"]?经费财政拨款支出。")
+    match = claim.match(text.compact, detail.end(), end)
+    if not match:
+        return None, []
+    return blank, text.refs(*match.span(), "同期三公经费无支出说明", unique_context=True)
 
 
 class N07_SubjectSpelling(Rule):
@@ -61,7 +104,13 @@ class N07_SubjectSpelling(Rule):
                             expected = candidates[0] if len(candidates) == 1 else None
                         sources = economic.get(expected) or {}
                         if len(sources) == 1:
-                            issue = self._edit(text, start, stop, term, expected, next(iter(sources.values())))
+                            (_, _, code), source = next(iter(sources.items()))
+                            zero, narrative = (None, [])
+                            if expected == _VEHICLE_OPERATION:
+                                zero, narrative = _vehicle_non_expenditure(
+                                    doc, text, following, clause.start(), start, source, code,
+                                )
+                            issue = self._edit(text, start, stop, term, expected, source, zero, narrative)
                             if issue:
                                 issues.append(issue)
                     if part:
@@ -85,12 +134,23 @@ class N07_SubjectSpelling(Rule):
                         ))
         return issues
 
-    def _edit(self, text, start, stop, term, expected, ref):
+    def _edit(self, text, start, stop, term, expected, ref, zero, narrative):
         from .final_remediation_rules import text_issue
 
+        if zero and narrative:
+            page = text.refs(start, stop, "实际开支枚举")[0]["page"]
+            advice = f"从第 {page} 页实际公用经费开支枚举中删去‘{term}’。"
+            return text_issue(
+                self, text, start, stop,
+                f"第{ref['page']}页基本支出决算表的{zero['subject_code']}科目金额格原件为空，"
+                f"第{narrative[0]['page']}页明确披露本年度无“三公”经费财政拨款支出。{advice}",
+                evidence=[ref, *narrative], suggestion=advice, zero_expenditure_cell=zero,
+                remediation_edit={"original": term, "replacement": "", "kind": "remove_non_expenditure"},
+            )
         issue = text_issue(
             self, text, start, stop, f"说明列举“{term}”，原表对应科目为“{expected}”。",
             evidence=[ref], remediation_edit={"original": term, "replacement": expected, "kind": "subject"},
+            suggestion=f"将‘{term}’改为‘{expected}’。" if expected == _VEHICLE_OPERATION else None,
         )
         if issue and _SUFFIX.sub("", term) == _SUFFIX.sub("", expected):
             issue.severity = "low"

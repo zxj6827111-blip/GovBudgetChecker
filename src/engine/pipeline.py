@@ -480,7 +480,7 @@ def _issue_to_dict(issue: Any, idx: int, doc: Any = None) -> Dict[str, Any]:
     location["verification_status"] = verification_status
 
     suggestion = (
-        issue.get("suggestion") if isinstance(issue, dict) else None
+        issue.get("suggestion") if isinstance(issue, dict) else getattr(issue, "suggestion", None)
     ) or _default_suggestion(rule_code, page)
 
     # 去重前分配的原始身份已用于成员别名。若在合并后按展示顺序重新编号，

@@ -53,17 +53,19 @@ def cover_year(doc):
     return int(years.pop()) if len(years) == 1 else None
 
 
-def text_issue(rule, text, begin, end, message, *, evidence=(), missing=(), **details):
+def text_issue(rule, text, begin, end, message, *, evidence=(), missing=(), suggestion=None, **details):
     refs = text.refs(begin, end, "整改位置", unique_context=True)
     if not refs:
         return None
-    return rule._issue(
+    issue = rule._issue(
         message, {"page": refs[0]["page"], "pos": text.positions[begin] - text.pages[refs[0]["page"] - 1][0],
                   "table_refs": [*refs, *evidence],
                   "remediation_rule_version": VERSION, "missing": list(missing), **details},
         severity="manual_review" if missing else None,
         evidence_text=refs[0]["span"],
     )
+    issue.suggestion = suggestion
+    return issue
 
 
 def usable_tables(doc):
@@ -450,13 +452,24 @@ class N03_ClassShares(Rule):
                 continue
             first = total_claim.start() if total_claim else matches[0].start()
             last = matches[-1].end()
-            message = "一般公共预算财政拨款支出结构" + ("：" if verdicts else "") + "；".join(
-                f"{row['name']}原列{row['text_amount_wan']}万元、{row['text_percent']}%，"
-                + (f"应改金额为{row['table_amount_wan']}万元，保留{row['text_percent']}%"
-                   if row["action"] == "correct_amount_keep_percent" else
-                   f"表内{row['table_amount_wan']}万元，按同口径合计复算{row['table_percent']}%")
-                for row in verdicts
-            )
+            messages, suggestions = [], []
+            for row in verdicts:
+                name, percent = row["name"], row["text_percent"]
+                value, unit = row["text_value"], row["text_unit"]
+                action = row["action"]
+                original_amount = f"{row['text_amount_wan']}万元" if unit == "万元" else f"{value}{unit}"
+                if action == "correct_unit_keep_amount_and_percent":
+                    advice = f"将‘{value} {unit}’改为‘{value} 万元’，保留 {percent}%"
+                    messages.append(f"{name}原列{value} {unit}、{percent}%（金额换算值为{row['text_amount_wan']}万元），{advice}")
+                    suggestions.append(advice)
+                elif action == "correct_amount_keep_percent":
+                    advice = f"应改金额为{row['table_amount_wan']}万元，保留{percent}%"
+                    messages.append(f"{name}原列{original_amount}、{percent}%，{advice}")
+                    suggestions.append(f"将{name}金额‘{value}{unit}’改为‘{row['table_amount_wan']}万元’，保留{percent}%")
+                else:
+                    messages.append(f"{name}原列{original_amount}、{percent}%，表内{row['table_amount_wan']}万元，"
+                                    f"按同口径合计复算{row['table_percent']}%")
+            message = "一般公共预算财政拨款支出结构" + ("：" + "；".join(messages) if messages else "")
             if missing:
                 message += "。待核实：" + "、".join(dict.fromkeys(missing))
             finding = text_issue(
@@ -466,6 +479,7 @@ class N03_ClassShares(Rule):
                 text_total_wan=str(denominator) if denominator is not None else None,
                 table_total_wan=str(table_total) if table_total is not None else None,
                 components=verdicts,
+                suggestion="；".join(suggestions) + "。" if suggestions and len(suggestions) == len(verdicts) and not missing else None,
             )
             if finding:
                 findings.append(finding)
@@ -490,12 +504,19 @@ class N03_ClassShares(Rule):
         if abs(ratio - percent) <= tolerance and abs(correct_ratio - percent) <= tolerance:
             return None, None, None
         only_amount = abs(correct_ratio - percent) <= tolerance and abs(declared - operand) > CENT
+        action = "verify_amount_and_percent"
+        if only_amount:
+            # 只有原写数字与原表万元值相等、分母同口径时，才保留数字并改单位。
+            unit_only = (claim["unit"] != "万元" and amount(claim["value"]) == operand
+                         and abs(denominator - table_total) <= CENT)
+            action = "correct_unit_keep_amount_and_percent" if unit_only else "correct_amount_keep_percent"
         return {
             "name": name, "text_amount_wan": display(declared), "text_percent": claim["percent"],
+            "text_value": claim["value"], "text_unit": claim["unit"],
             "text_recomputed_percent": display(ratio), "table_amount_wan": display(operand),
             "table_percent": display(correct_ratio), "difference_pp": str(abs(ratio - percent)),
             "tolerance_pp": str(tolerance),
-            "action": "correct_amount_keep_percent" if only_amount else "verify_amount_and_percent",
+            "action": action,
         }, evidence, None
 
 

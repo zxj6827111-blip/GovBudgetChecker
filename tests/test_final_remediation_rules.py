@@ -246,6 +246,15 @@ def test_class_share_uses_table_amount_and_keeps_correct_percentage():
     assert component["action"] == "correct_amount_keep_percent"
     assert component["table_amount_wan"] == "149.72"
     assert component["table_percent"] == "3.74"
+    assert issue.suggestion == "将住房保障支出金额‘194.50万元’改为‘149.72万元’，保留3.74%。"
+    [wrong_unit] = N03_ClassShares().apply(document(
+        table_text, text.replace("194.50万元", "149.72元"), tables=([table], []),
+    ))
+    [component] = wrong_unit.location["components"]
+    assert component["action"] == "correct_unit_keep_amount_and_percent"
+    assert (component["text_value"], component["text_unit"], component["text_amount_wan"]) == ("149.72", "元", "0.01")
+    assert "原列149.72 元" in wrong_unit.message and "换算值为0.01万元" in wrong_unit.message
+    assert wrong_unit.suggestion == "将‘149.72 元’改为‘149.72 万元’，保留 3.74%。"
     [manual] = N03_ClassShares().apply(document(text.replace("4,006.83", "0")))
     assert manual.severity == "manual_review"
 
