@@ -46,14 +46,17 @@ def test_three_public_narrative_heading_distinguishes_wording_missing_and_unread
     assert not any(item.location.get("three_public_requirement") for item in deferred.value.partial_issues)
 
 
-def test_townwide_finance_keeps_both_department_template_obligations_pending():
+def test_townwide_finance_keeps_both_department_template_obligations_pending(monkeypatch):
+    import asyncio
     import pytest
 
+    from api.main import _evaluate_quality_gate
     from src.engine.checklist_content_rules import CMM021_TableTitleNormative, CMM023_SectionTemplate
     from src.engine.pipeline import build_issues_payload
     from src.engine.rule_outcome import RuleDeferred
+    from src.schemas.issues import AnalysisConfig, JobContext
+    from src.services.engine_rule_runner import EngineRuleRunner
     from src.services.report_confirmation_gate import build_report_confirmation
-    from api.main import _evaluate_quality_gate
 
     doc = build_document(
         "甲镇2025年决算.pdf",
@@ -74,6 +77,16 @@ def test_townwide_finance_keeps_both_department_template_obligations_pending():
         assert item.severity == "manual_review"
 
     payload = build_issues_payload(doc, report_kind="final", rules=rules)
+    runner = EngineRuleRunner()
+    monkeypatch.setattr(runner, "_select_rule_set", lambda *_: rules)
+
+    async def prepared_document(_):
+        return doc
+
+    monkeypatch.setattr(runner, "_prepare_document", prepared_document)
+    context = JobContext(job_id="town-test", pdf_path="甲镇2025年决算.pdf", pages=5, filesize=1)
+    asyncio.run(runner.run_rules(context, [], AnalysisConfig(enable_ai_analysis=False)))
+    assert runner.get_rule_execution_summary()["unresolved_rules"] == payload["rule_execution_summary"]["unresolved_rules"]
     findings = payload["issues"]["all"]
     by_rule = {issue["rule_id"]: issue for issue in findings}
     assert {ref["span"] for ref in by_rule["CMM-021"]["location"]["table_refs"]

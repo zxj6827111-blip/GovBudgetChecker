@@ -1155,9 +1155,10 @@ def _evaluate_quality_gate(
                         f"有 {error_rules} 条规则执行异常、{parse_error_rules} 条解析失败，"
                         "对应检查项未得出可信结论"
                     ),
-                    "unresolved_rules": (
-                        rule_execution_summary.get("unresolved_rules") or []
-                    )[:20],
+                    "unresolved_rules": [
+                        item for item in (rule_execution_summary.get("unresolved_rules") or [])
+                        if not isinstance(item, dict) or business_review_from_outcome(item) is None
+                    ][:20],
                 }
             )
         if insufficient_rules > 0:
