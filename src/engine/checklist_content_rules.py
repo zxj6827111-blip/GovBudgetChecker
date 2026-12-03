@@ -18,7 +18,11 @@ from collections import Counter, defaultdict
 from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from .annual_template_facts import normative_three_public_table_name
+from .annual_template_facts import (
+    normalize_table_name,
+    normative_three_public_narrative_title,
+    normative_three_public_table_name,
+)
 from .checklist_support import (
     CJK,
     _normalize_for_binding,
@@ -686,6 +690,28 @@ def table_title_lines(doc: Document) -> List[Tuple[int, str, int, int, str]]:
     return found
 
 
+def _defer_townwide_template(rule: Rule, doc: Document, kind: str) -> None:
+    from .final_sections import has_townwide_final_tables
+
+    pages = doc.page_texts
+    if kind != "final" or not has_townwide_final_tables(pages):
+        return
+    required = ("收支汇总表及其规范表题" if rule.code == "CMM-021"
+                else "三公经费说明可否置于表下及应使用的标题")
+    detail = f"原件为镇政府财政总决算，须确认适用的镇级公开模板及{required}"
+    cover = pages[0]
+    refs = [{"page": 1, "span": cover.strip(), "role": "镇政府财政总决算封面"}]
+    for page, raw in enumerate(pages[1:4], 2):
+        for line in raw.splitlines():
+            if is_toc_page(raw) and "一般公共预算财政决算及其说明" in compact(line):
+                refs.append({"page": page, "span": line.strip(), "role": "镇级财政决算目录"})
+    issue = issue_at(rule, f"{detail}。", 1, cover, 0, len(cover), severity="manual_review",
+                     document_level=True, template_applicability="townwide_final_unconfirmed",
+                     table_refs=refs, missing=["2025年度适用的镇级公开模板或主管部门确认", required])
+    raise RuleDeferred(rule.code, detail=detail, partial_issues=[issue],
+                       unresolved_reasons=[detail])
+
+
 class CMM021_TableTitleNormative(Rule):
     code, severity = "CMM-021", "info"
     desc = "表名与规范表名一致（预/决算通用，清单 E-06）"
@@ -694,6 +720,7 @@ class CMM021_TableTitleNormative(Rule):
         kind = report_kind(doc)
         if kind not in {"budget", "final"}:
             raise RuleNotApplicable(self.code, detail="文种未识别，规范表名无法确定")
+        _defer_townwide_template(self, doc, kind)
         from src.services.template_anchor_checks import additional_anchor_issues
         extra, pending = additional_anchor_issues(self, doc, "normative_table")
         titles = table_title_lines(doc)
@@ -920,6 +947,54 @@ _FINAL_PARTS: Sequence[Tuple[str, str]] = (
 )
 
 
+def _three_public_narrative_requirement(rule: Rule, doc: Document) -> Tuple[List[Issue], List[str]]:
+    """普通部门和单位决算第三部分里的三公说明，与目录和决算表分开核对。"""
+    from .final_sections import final_headings
+    from src.services.structure_view import structure_view_for_document
+
+    normative = normative_three_public_narrative_title(report_year(doc))
+    if normative is None:
+        return [], []
+    title, basis = normative
+    texts = doc.page_texts
+    headings = final_headings(texts)
+    if not {"part_two", "part_three"} <= {heading.kind for heading in headings}:
+        return [], []
+    three_public = [heading for heading in headings if heading.kind == "three_public"]
+    if any(normalize_table_name(heading.title) == normalize_table_name(title.removeprefix("七、"))
+           for heading in three_public):
+        return [], []
+    if len(three_public) == 1:
+        heading = three_public[0]
+        offset = sum(len(page) + 1 for page in texts[:heading.page - 1])
+        start, stop = heading.start - offset, heading.body_start - offset
+        original = texts[heading.page - 1][start:stop].strip()
+        return [issue_at(rule, f"第三部分三公经费说明标题写为“{original}”，应为“{title}”。",
+                         heading.page, texts[heading.page - 1], start, stop, severity="warn",
+                         checklist_item="A-01", expected=title, actual=original,
+                         template_basis=basis, three_public_requirement="nonstandard_title")], []
+    if three_public:
+        return [], []
+    structure = structure_view_for_document(doc)
+    start = next(heading for heading in headings if heading.kind == "part_three")
+    end = next((heading for heading in headings if heading.kind == "glossary"), None)
+    # 正文使用了另一种小节形式时，需要核对写法。表格和目录里的正文字样不供代用。
+    body = "\n".join(texts)[start.body_start:end.start if end else None]
+    if re.search(r"三\s*公|公务用车|因公出国|公务接待", body):
+        return [], [f"第三部分有三公经费相关文字，但正文标题尚未定位，请核对是否已单列“{title}”"]
+    if not structure["absence_check_ready"]:
+        return [], [f"第三部分结构证据未齐，尚不能确认三公经费说明缺失：{title}"]
+    # 用正文最后一个已定位的小节作缺段范围见证，不把封面作为缺段位置。
+    previous = [heading for heading in headings if heading.kind != "part_two"
+                and heading.start >= start.start and (end is None or heading.start < end.start)][-1]
+    offset = sum(len(page) + 1 for page in texts[:previous.page - 1])
+    return [issue_at(rule, f"第三部分决算情况说明缺少“{title}”及对应正文，请补充。",
+                     previous.page, texts[previous.page - 1], previous.start - offset,
+                     previous.body_start - offset, severity="warn", checklist_item="A-01",
+                     expected=title, template_basis=basis, document_level=True,
+                     three_public_requirement="missing_section")], []
+
+
 class CMM023_SectionTemplate(Rule):
     code, severity = "CMM-023", "warn"
     desc = "报告结构与章节模板齐全（预/决算通用，清单 A-01/A-03/A-04/A-08/A-11/A-12）"
@@ -928,6 +1003,7 @@ class CMM023_SectionTemplate(Rule):
         kind = report_kind(doc)
         if kind not in {"budget", "final"}:
             raise RuleNotApplicable(self.code, detail="文种未识别，章节模板无法确定")
+        _defer_townwide_template(self, doc, kind)
         texts = list(doc.page_texts or [])
         if len(texts) < 4 or not any(str(t or "").strip() for t in texts):
             from src.services.template_anchor_checks import additional_anchor_issues
@@ -968,6 +1044,13 @@ class CMM023_SectionTemplate(Rule):
                     _missing("A-01", f"报告缺少“{part}”（标题或“{part}”字样缺失）。")
         from src.services.template_anchor_checks import additional_anchor_issues
         extra, pending = additional_anchor_issues(self, doc, "normative_section")
+        if kind == "final":
+            standard, unresolved = _three_public_narrative_requirement(self, doc)
+            if standard:
+                expected = normalize_table_name(standard[0].location["expected"])
+                extra = [issue for issue in extra if normalize_table_name(issue.location.get("expected", "")) != expected]
+                issues.extend(standard)
+            pending = list(dict.fromkeys([*pending, *unresolved]))
         issues.extend(extra)
         if pending: raise RuleDeferred(self.code, detail="；".join(pending), partial_issues=issues)
         return issues

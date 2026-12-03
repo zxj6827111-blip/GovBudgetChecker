@@ -356,6 +356,31 @@ def _cover_scope(doc: Document) -> Optional[str]:
     return None
 
 
+def _mixed_final_scope_refs(doc: Document):
+    from .final_sections import final_headings
+
+    pages = doc.page_texts
+    headings = {item.kind: item for item in final_headings(pages)}
+    tables, narrative = headings.get("part_two"), headings.get("part_three")
+    if not tables or not narrative or not all("年度部门决算" in compact(item.title) for item in (tables, narrative)):
+        return []
+    refs = []
+    for page in range(tables.page, narrative.page):
+        raw = pages[page - 1]
+        flat, positions = page_flat(doc, page, raw)
+        for match in re.finditer(r"本表反映单位(?:本年度|年度)", flat):
+            begin, stop = flat_span(positions, match.start(), match.end())
+            refs.append({"page": page, "span": unique_quote(raw, begin, stop), "role": "单位口径表注"})
+    if not refs:
+        return []
+    headings_refs = []
+    for item in (tables, narrative):
+        offset = sum(len(p) + 1 for p in pages[:item.page - 1])
+        headings_refs.append({"page": item.page, "span": pages[item.page - 1][item.start - offset:item.body_start - offset].strip(),
+                              "role": "部门口径正文标题"})
+    return [*headings_refs, *refs]
+
+
 class CMM018_ScopeTerminology(Rule):
     code, severity = "CMM-018", "warn"
     desc = "部门/单位主体口径与层级口径一致（预/决算通用，清单 B-02）"
@@ -371,9 +396,18 @@ class CMM018_ScopeTerminology(Rule):
         effective_scope = confirmed_scope or scope
         bare_cover = (_cover_scope(doc) == "unit" and "部门" not in page1 and "单位" not in page1
                       and not confirmed_scope)
+        conflict_refs = _mixed_final_scope_refs(doc) if bare_cover and report_kind(doc) == "final" else []
+        if conflict_refs:
+            message = "封面仅写年度决算，第二、三部分标题写部门决算，表注采用单位写法。请核定材料主体后再统一写法。"
+            issues.append(issue_at(
+                self, message, 1, page1, 0, len(page1), severity="manual_review", checklist_item="B-02",
+                table_refs=[{"page": 1, "span": page1.strip(), "role": "封面未明示主体写法"}, *conflict_refs],
+                missing=["部门汇总或本级单位的编报范围确认"],
+                writing_basis="conflicting_original_scope",
+            ))
         # R2（封面优先级）：封面明确为无“部门”的年度决算时，正文用语按单位
         # 口径核对，不因正文/表注多数写成“部门”而跳过“本部门”扫描。
-        term_scope = "unit" if bare_cover else effective_scope
+        term_scope = None if conflict_refs else "unit" if bare_cover else effective_scope
         if term_scope in _SCOPE_WRONG_TERMS:
             label = "部门" if term_scope == "department" else "单位"
             for term, pattern in _SCOPE_WRONG_TERMS[term_scope]:
@@ -415,7 +449,7 @@ class CMM018_ScopeTerminology(Rule):
                     ))
         # R21：表注/构成段的部门-单位口径必须与封面/选定层级一致。
         # 优先链：已授权人工/归档口径 > 自动封面 R2 > 正文推断。
-        caption_scope = confirmed_scope or _cover_scope(doc) or scope
+        caption_scope = None if conflict_refs else confirmed_scope or _cover_scope(doc) or scope
         caption_re = {
             "department": re.compile(r"本表反映单位(?:本年度|年度)|单位本年度没有|纳入[^，。；]{0,40}单位决算"),
             "unit": re.compile(r"本表反映部门(?:本年度|年度)|部门本年度没有|纳入[^，。；]{0,40}部门决算|部门决算单位构成"),
@@ -470,6 +504,9 @@ class CMM018_ScopeTerminology(Rule):
                         page, text, start, end, severity="warn", checklist_item="B-02",
                     ))
                     break
+        if conflict_refs:
+            raise RuleDeferred(self.code, detail="部门正文标题与单位表注冲突，待确认编报范围",
+                               partial_issues=issues)
         if not scope and _uses_writing_resolution(doc):
             detail = "写法口径未确认；主体用语子项未完成"
             resolution = getattr(getattr(doc, "document_profile", None), "writing_scope", {}) or {}

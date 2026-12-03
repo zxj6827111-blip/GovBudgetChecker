@@ -19,6 +19,73 @@ def test_final_rules_registered_only_in_final():
     assert {"N-01", "N-02", "N-03", "N-10", "N-11"} <= final_rules - budget_rules
 
 
+def test_three_public_narrative_heading_distinguishes_wording_missing_and_unreadable_body():
+    import pytest
+
+    from src.engine.checklist_content_rules import CMM023_SectionTemplate
+    from src.engine.rule_outcome import RuleDeferred
+
+    title = "七、财政拨款“三公”经费支出决算情况说明"
+    third = "第三部分 甲单位2025年度决算情况说明\n二、收入决算情况说明\n财政拨款100万元。"
+
+    def report(*body):
+        return document(f"目录\n{title}\n第四部分 名词解释",
+                        "第二部分 甲单位2025年度决算表\n财政拨款“三公”经费支出决算表", *body)
+
+    def target(doc):
+        return [item for item in CMM023_SectionTemplate().apply(doc) if item.location.get("three_public_requirement")]
+
+    [missing] = target(report(third))
+    assert missing.location["page"] == 4 and missing.location["three_public_requirement"] == "missing_section"
+    variant = title.replace("财政拨款", "一般公共预算财政拨款")
+    [wording] = target(report(third + "\n" + variant + "\n本年度无三公经费支出。"))
+    assert wording.location["actual"] == variant and wording.location["expected"] == title
+    assert not target(report(third + "\n" + title + "\n本年度无三公经费支出。"))
+    with pytest.raises(RuleDeferred, match="结构证据未齐") as deferred:
+        CMM023_SectionTemplate().apply(report(third, ""))
+    assert not any(item.location.get("three_public_requirement") for item in deferred.value.partial_issues)
+
+
+def test_townwide_finance_keeps_both_department_template_obligations_pending():
+    import pytest
+
+    from src.engine.checklist_content_rules import CMM021_TableTitleNormative, CMM023_SectionTemplate
+    from src.engine.rule_outcome import RuleDeferred
+
+    doc = build_document(
+        "甲镇2025年决算.pdf",
+        ["上海市甲区甲镇\n2025年决算\n甲镇财政所编制",
+         "目 录\n一、一般公共预算财政决算及其说明\n二、政府性基金预算财政决算及其说明",
+         "甲镇2025年社会保险基金收入决算表\n收入100万元",
+         "甲镇2025年社会保险基金支出决算表\n支出100万元"], [], 1,
+    )
+    for rule in (CMM021_TableTitleNormative(), CMM023_SectionTemplate()):
+        with pytest.raises(RuleDeferred, match="镇级公开模板") as deferred:
+            rule.apply(doc)
+        [item] = deferred.value.partial_issues
+        assert item.severity == "manual_review"
+
+
+def test_bare_final_cover_does_not_direct_scope_replacement_against_mixed_body_evidence():
+    import pytest
+
+    from src.engine.checklist_identity_rules import CMM018_ScopeTerminology
+    from src.engine.rule_outcome import RuleDeferred
+
+    doc = build_document(
+        "甲区甲局2025年度部门决算.pdf",
+        ["甲区甲局\n2025年度决算",
+         "第二部分 甲区甲局2025年度部门决算表\n注：本表反映单位本年度的总收支。",
+         "第三部分 甲区甲局2025年度部门决算情况说明\n领导参与本部门预算绩效管理工作。"], [], 1,
+    )
+    with pytest.raises(RuleDeferred, match="编报范围") as deferred:
+        CMM018_ScopeTerminology().apply(doc)
+    [item] = deferred.value.partial_issues
+    assert item.severity == "manual_review"
+    assert item.location["writing_basis"] == "conflicting_original_scope"
+    assert {r["page"] for r in item.location["table_refs"]} == {1, 2, 3}
+
+
 def test_procurement_child_exceeds_parent_but_contract_is_not_the_budget():
     doc = document(
         "十一、政府采购支出情况。政府采购金额（以合同签订为准）为6.58万元。"

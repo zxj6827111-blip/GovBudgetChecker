@@ -33,6 +33,21 @@ class FinalHeading:
     end: int
 
 
+def has_townwide_final_tables(pages):
+    """用封面、目录和镇级分资金决算表共同区分镇政府总决算与镇属部门决算。"""
+    if not pages:
+        return False
+    cover = re.sub(r"\s+", "", pages[0])
+    if not re.match(r"^[\u4e00-\u9fff]{2,40}镇(?:人民政府)?20\d{2}年度?决算(?!表)", cover):
+        return False
+    if not any(is_toc_page(page) and "一般公共预算财政决算及其说明" in re.sub(r"\s+", "", page)
+               for page in pages[1:4]):
+        return False
+    tables = {kind for page in pages[2:] for kind in
+              re.findall(r"社会保险基金(收入|支出)决算(?:情况)?表", re.sub(r"\s+", "", page)[:170])}
+    return tables == {"收入", "支出"}
+
+
 def final_headings(pages):
     """标题按行识别，位移始终对应系统拼接的原文，续页保留到下一同级标题。"""
     records = []

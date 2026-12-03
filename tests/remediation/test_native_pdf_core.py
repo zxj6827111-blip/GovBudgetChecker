@@ -321,6 +321,16 @@ def test_three_public_current_facts_compare_the_same_subject_and_decision_stage(
     assert "40万元" in incorrect_summary.evidence_text
     assert incorrect_summary.location["operand_refs"][0]["indicator"] == "vehicle_purchase_operation"
 
+    summary_head, detail_body = both.format(40).split("（二）", 1)
+    first, continuation = summary_head.split("支出决算为40万元", 1)
+    doc.page_texts = [first + "支\n1", "出决算为40万元" + continuation + "（二）"
+                      + detail_body.replace("公务用车购置及运行费决算为30", "公务用车购置及运行费决算为40")]
+    [repeated] = R33224_Narrative7_T7().apply(doc)
+    anchors = [ref for ref in repeated.location["table_refs"] if ref["role"] == "总体说明同一错误金额"]
+    assert {ref["page"] for ref in anchors} == {1, 2}
+    assert "出决算为40万元" in anchors[1]["span"]
+    assert repeated.location["pages"] == [1, 2]
+
 
 def test_soft_native_spacing_and_fullwidth_thousands_separator_are_normalized_before_clauses():
     from src.utils.narration import merge_page_texts, split_clauses

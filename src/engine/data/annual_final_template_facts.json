@@ -1,6 +1,12 @@
 {
-  "_note": "上海市级决算公开官方模板的年度事实（只收已逐年比对过的项）。来源 gold/templates/README.md：2022–2024 由 Claude 用 textutil 从官方 .doc 转出并逐行比对；2025 年度模板尚未取得，按 2024 处理。改这里之前先核对官方模板。",
+  "_note": "第二部分字号和三公表名沿用 gold/templates/README.md 的 2022–2024 比对，未建模时取最近年度。第三部分三公正文标题另按《PDF模板章节表格发布确认单》逐年收录。",
   "source": "gold/templates/README.md",
+  "three_public_narrative_titles": {
+    "2025": {
+      "title": "七、财政拨款“三公”经费支出决算情况说明",
+      "basis": "《PDF模板章节表格发布确认单》A1（2026-10-31），2025年度部门和单位决算模板正文"
+    }
+  },
   "final": {
     "2022": {
       "department": {
