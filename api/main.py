@@ -1807,6 +1807,8 @@ async def _run_pipeline_body(job_dir: Path, *, candidate_only: bool = False) -> 
         )
 
         pdf_path = _find_first_pdf(job_dir)
+        if prior_ai and await asyncio.to_thread(runtime.calculate_file_checksum, pdf_path) != prior_ai["pdf_sha256"]:
+            raise ValueError("续跑开始时原件指纹已变化")
         declared_report_kind = report_kind
         if not report_kind or report_kind == "unknown":
             report_kind = runtime.normalize_report_kind(
@@ -2971,6 +2973,8 @@ async def _run_pipeline_body(job_dir: Path, *, candidate_only: bool = False) -> 
                     source_digest.update(chunk)
             source_file_hash = source_digest.hexdigest()
         ai_coverage = result["meta"].get("ai_coverage")
+        if prior_ai and source_file_hash != prior_ai["pdf_sha256"]:
+            raise ValueError("不得将旧专业意见写入不同原件")
         if isinstance(ai_coverage, dict) and ai_coverage.get("windows"):
             ai_coverage["source_pdf_sha256"] = source_file_hash
         from src.services.rule_source_binding import (

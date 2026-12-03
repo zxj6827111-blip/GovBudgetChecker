@@ -795,6 +795,12 @@ class DualModeAnalyzer:
                 resumed = await service.resume_failed_units(job_context, self._ai_resume, operator_retry=True)
                 items = [IssueItem.model_validate(item) for item in resumed["ai_issues"]]
                 service.ai_coverage = resumed["coverage"]
+                if service.ai_coverage["status"] != "complete":
+                    service.ai_errors = [{
+                        "type": "audit_resume_incomplete",
+                        "remaining_units": len(service.ai_coverage["failed_units"]),
+                        "uncovered_ranges": service.ai_coverage["uncovered_ranges"],
+                    }]
                 self._resume_receipt = {"source_revision": self._ai_resume["source_revision"],
                                         "units": resumed["resumed_units"],
                                         "prior_execution": self._ai_resume["prior_execution"],
