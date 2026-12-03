@@ -32,8 +32,10 @@ def read_archived_partial(job_dir: Path, archive: str) -> dict[str, Any]:
     folder = job_dir / "preserved_analyses" / archive
     manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
     stored = (folder / "status.json").read_bytes()
+    files = manifest.get("files") or {}
     if (manifest.get("job_id") != job_dir.name or manifest.get("archive_sha256") != archive
-            or (manifest.get("files") or {}).get("status.json") != hashlib.sha256(stored).hexdigest()):
+            or hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest() != archive
+            or files.get("status.json") != hashlib.sha256(stored).hexdigest()):
         raise ValueError("续跑归档与旧版结果指纹不一致")
     previous = saved_partial(json.loads(stored))
     if previous is None or previous["source_revision"] != manifest.get("source_revision"):

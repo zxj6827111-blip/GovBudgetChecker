@@ -307,6 +307,20 @@ def test_three_public_current_facts_compare_the_same_subject_and_decision_stage(
     assert len(issues) == 1 and "公务接待费" in issues[0].message
     assert issues[0].fact_ids and issues[0].check_relation_id.startswith("V33-224:")
 
+    # 具体说明写对金额时，也必须核对总体说明中同字段的另一处披露。
+    both = ("七、财政拨款三公经费支出决算情况说明\n"
+            "（一）三公经费支出决算总体情况说明\n"
+            "“三公”经费支出年初预算为100万元，支出决算为80万元。\n"
+            "公务用车购置及运行费支出决算为{}万元。\n"
+            "（二）三公经费支出决算具体情况说明\n"
+            "因公出国（境）费决算为30万元，公务用车购置及运行费决算为30万元，公务接待费决算为20万元。")
+    doc.page_texts[0] = both.format(30)
+    assert not R33224_Narrative7_T7().apply(doc)
+    doc.page_texts[0] = both.format(40)
+    [incorrect_summary] = R33224_Narrative7_T7().apply(doc)
+    assert "40万元" in incorrect_summary.evidence_text
+    assert incorrect_summary.location["operand_refs"][0]["indicator"] == "vehicle_purchase_operation"
+
 
 def test_soft_native_spacing_and_fullwidth_thousands_separator_are_normalized_before_clauses():
     from src.utils.narration import merge_page_texts, split_clauses
