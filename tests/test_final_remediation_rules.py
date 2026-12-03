@@ -67,6 +67,8 @@ def test_townwide_finance_keeps_both_department_template_obligations_pending():
 
 
 def test_bare_final_cover_does_not_direct_scope_replacement_against_mixed_body_evidence():
+    from types import SimpleNamespace
+
     import pytest
 
     from src.engine.checklist_identity_rules import CMM018_ScopeTerminology
@@ -84,6 +86,14 @@ def test_bare_final_cover_does_not_direct_scope_replacement_against_mixed_body_e
     assert item.severity == "manual_review"
     assert item.location["writing_basis"] == "conflicting_original_scope"
     assert {r["page"] for r in item.location["table_refs"]} == {1, 2, 3}
+    doc.document_profile = SimpleNamespace(writing_scope={"status": "confirmed",
+                                                         "source": "archive", "value": "department"})
+    with pytest.raises(RuleDeferred, match="编报范围") as archived:
+        CMM018_ScopeTerminology().apply(doc)
+    assert archived.value.partial_issues[0].location["writing_basis"] == "conflicting_original_scope"
+    doc.document_profile.writing_scope["source"] = "human_confirmation"
+    [confirmed] = CMM018_ScopeTerminology().apply(doc)
+    assert confirmed.severity == "warn" and "本部门/部门" in confirmed.message
 
 
 def test_procurement_child_exceeds_parent_but_contract_is_not_the_budget():

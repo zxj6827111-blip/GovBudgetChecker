@@ -394,9 +394,15 @@ class CMM018_ScopeTerminology(Rule):
         page1 = str((doc.page_texts or [""])[0] or "")
         confirmed_scope = _confirmed_scope(doc)
         effective_scope = confirmed_scope or scope
-        bare_cover = (_cover_scope(doc) == "unit" and "部门" not in page1 and "单位" not in page1
-                      and not confirmed_scope)
-        conflict_refs = _mixed_final_scope_refs(doc) if bare_cover and report_kind(doc) == "final" else []
+        bare_title = _cover_scope(doc) == "unit" and "部门" not in page1 and "单位" not in page1
+        bare_cover = bare_title and not confirmed_scope
+        resolution = getattr(getattr(doc, "document_profile", None), "writing_scope", {}) or {}
+        archive_only = str(resolution.get("source") or "").strip().lower() == "archive"
+        # 所选组织层级用于通常的写法匹配。封面、正文标题及单位表注互相冲突时，
+        # 仅凭归档层级仍无法确认这份稿件具体采用的写法，已授权人工决定优先。
+        conflict_refs = (_mixed_final_scope_refs(doc)
+                         if bare_title and (not confirmed_scope or archive_only) and report_kind(doc) == "final"
+                         else [])
         if conflict_refs:
             message = "封面仅写年度决算，第二、三部分标题写部门决算，表注采用单位写法。请核定材料主体后再统一写法。"
             issues.append(issue_at(
