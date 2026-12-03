@@ -474,7 +474,7 @@ def _dedupe_refs_by_identity(field, refs):
     return result
 
 
-def _claim_position(item, token, doc):
+def _claim_position(item, token, doc, *, source_refs=None):
     """相同声明必须定位到同一个原文出现位置，不能仅靠相同页码。"""
     pages = getattr(doc, 'page_texts', None) if doc is not None else None
     if not pages:
@@ -496,9 +496,10 @@ def _claim_position(item, token, doc):
         return raw_start, raw_end
     if len(matches) > 1:
         # 同一增减句在多段出现时（如一、总表说明与四、财政拨款说明），用本条证据的更大唯一上下文 span 消歧。
+        refs = (_location(item).get('table_refs') or []) if source_refs is None else source_refs
         ref_spans = [
             ''.join(c for c in _compact(ref.get('span') or ref.get('quote')) if c not in '“”"「」')
-            for ref in (_location(item).get('table_refs') or [])
+            for ref in refs
             if isinstance(ref, dict) and (ref.get('span') or ref.get('quote'))
         ]
         candidates = list(ref_spans)
@@ -623,10 +624,15 @@ def _text_key(item, doc, context):
         if len(set(claims)) != 1:
             return None
         return ('text_vs_blank_table',identity,str(claims[0].normalize()),_version(item,context))
-    matches = list(pattern.finditer(_source_spans(item)))
+    # 已附带的总体说明只提供第二处原文证据，比较关系仍锚定具体说明原句。
+    # 否则同一张卡上的两处金额会破坏原来的跨规则合并键。
+    primary_refs = [ref for ref in literal_refs if ref.get('role') != '总体说明同一错误金额']
+    primary_source = (_source_spans(item) if len(primary_refs) == len(literal_refs)
+                      else ''.join(_compact(ref.get('span') or ref.get('quote')) for ref in primary_refs))
+    matches = list(pattern.finditer(primary_source))
     if len(matches) != 1:
         return None
-    position = _claim_position(item, matches[0].group(), doc)
+    position = _claim_position(item, matches[0].group(), doc, source_refs=primary_refs)
     return ('text_vs_table', identity, position, _version(item, context)) if position is not None else None
 
 
