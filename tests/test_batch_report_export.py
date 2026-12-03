@@ -1274,3 +1274,36 @@ def test_batch_holds_completed_department_final_with_unconfirmed_recipient(batch
     preview = client.post("/api/reports/batch-export/preview", json=query).json()
     assert {item["job_id"] for item in preview["items"]} == {"unconfirmed", "correct"}
     assert preview["excluded_organization_pending"] == 0
+
+
+@pytest.mark.parametrize(("name_lines", "title_prefix", "full_name"), [
+    (["甲市科学技术委", "员会"], "", "甲市科学技术委员会"),
+    (["中共甲市委员会"], "党校", "中共甲市委员会党校"),
+])
+def test_department_dispatch_checks_the_whole_wrapped_cover(tmp_path, name_lines, title_prefix, full_name):
+    from src.services.customer_report_export import resolve_batch_export_identity
+    from tests.test_customer_report_export import _create_sample_pdf
+
+    item = {"report_kind": "final", "fiscal_year": 2025}
+    catalog = {
+        "whole": SimpleNamespace(name=full_name, level="department"),
+        "prefix": SimpleNamespace(name=name_lines[0], level="department"),
+    }
+    cover = [*name_lines, title_prefix + "2025年度部门决算"]
+    for index, (other_pages, eligible) in enumerate([
+        ([["第一部分 " + full_name + "概况"]], True),
+        ([["目录"], ["续目录"], ["第一部分", full_name + "概况"]], True),
+        ([], False),
+        ([["本年度工作涉及" + full_name]], False),
+        ([["第一部分 " + name_lines[0] + "概况"]], False),
+    ]):
+        path = tmp_path / f"case-{index}.pdf"
+        _create_sample_pdf(path, [cover, *other_pages], fontname="china-s")
+        for org_id in catalog:
+            bound, reason = resolve_batch_export_identity(
+                {}, {**item, "organization_id": org_id}, path, org_by_id=catalog,
+            )
+            if eligible and org_id == "whole":
+                assert reason is None and bound["organization_name"] == full_name
+            else:
+                assert bound is None and reason == "organization_pending"

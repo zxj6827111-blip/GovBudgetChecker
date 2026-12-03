@@ -786,7 +786,7 @@ def resolve_batch_export_identity(
     *, org_by_id: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[Optional[Mapping[str, Any]], Optional[str]]:
     """用台账核对财政年度、文种及明确的部门决算收件归属。"""
-    from src.services.document_profile_resolver import detect_cover_facts, resolve_document_profile
+    from src.services.document_profile_resolver import COVER_SUBJECT_PAGE_LIMIT, detect_cover_facts, resolve_document_profile
     from src.services.org_name_identity import compare_org_names, organization_name
     from src.utils.reporting_year import coerce_fiscal_year
 
@@ -826,7 +826,11 @@ def resolve_batch_export_identity(
         try:
             with pymupdf.open(source_pdf_path) as pdf:
                 if pdf.page_count:
-                    cover = detect_cover_facts([pdf[0].get_text()])
+                    pages = [pdf[0].get_text()]
+                    cover = detect_cover_facts(pages)
+                    if org_by_id is not None and cover["cover_org_ambiguous"] and cover["cover_scope_hint"] == "department":
+                        pages.extend(pdf[i].get_text() for i in range(1, min(pdf.page_count, COVER_SUBJECT_PAGE_LIMIT)))
+                        cover = detect_cover_facts(pages)
                     titles.append(cover["cover_title"])
         except (OSError, RuntimeError, ValueError):
             return None, "material_identity"
@@ -841,12 +845,13 @@ def resolve_batch_export_identity(
 
     recipient = {}
     cover_name = cover.get("cover_org_name")
-    if (org_by_id is not None and cover_name and cover.get("cover_scope_hint") == "department"
+    if (org_by_id is not None and (cover_name or cover.get("cover_org_ambiguous"))
+            and cover.get("cover_scope_hint") == "department"
             and kinds == {"final"}):
         org_id = str(item.get("organization_id") or "").strip()
         org = org_by_id.get(org_id)
         # 目录关键词用于检索。部门稿派发只依赖台账选定的部门 ID 及其正式名称。
-        if (org is None or getattr(org, "level", None) != "department" or item.get("mapping_required")
+        if (not cover_name or org is None or getattr(org, "level", None) != "department" or item.get("mapping_required")
                 or not compare_org_names(cover_name, organization_name(org)).equivalent):
             return None, "organization_pending"
         recipient = {"organization_id": org_id, "organization_name": organization_name(org)}
