@@ -52,6 +52,7 @@ class CheckReceipt:
     candidates: List[Dict[str, Any]] = field(default_factory=list)
     next_action: Optional[str] = None
     root_cause_key: Optional[str] = None
+    business_review: Optional[Dict[str, Any]] = None
     # 2A：下游回执的金额子检查状态与单位错解释
     # - amount_subcheck_status：executed/not_executed，关闭/隐藏金额检查必须留痕
     # - explained_by：unit_error 表示差额被同源单位错精确解释
@@ -94,7 +95,10 @@ class CheckReceipt:
             raise ValueError(f"invalid next_action: {self.next_action}")
 
     def to_dict(self) -> Dict[str, Any]:
-        return dataclasses.asdict(self)
+        result = dataclasses.asdict(self)
+        if self.business_review is None:
+            result.pop("business_review")
+        return result
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "CheckReceipt":
@@ -107,6 +111,7 @@ class CheckReceipt:
             operand_sources={str(k): str(v) for k, v in (data.get("operand_sources") or {}).items()},
             cell_observations=[dict(item) for item in data.get("cell_observations") or [] if isinstance(item, dict)],
             disclosure_sources=[dict(item) for item in data.get("disclosure_sources") or [] if isinstance(item, dict)],
+            business_review=dict(review) if isinstance(review := data.get("business_review"), Mapping) else None,
             reason_codes=[str(item) for item in data.get("reason_codes") or [] if str(item)],
             blocked_by=[dict(item) for item in data.get("blocked_by") or [] if isinstance(item, dict)],
             missing_operands=[dict(item) for item in data.get("missing_operands") or [] if isinstance(item, dict)],

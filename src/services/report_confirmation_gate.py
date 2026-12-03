@@ -37,7 +37,7 @@ from __future__ import annotations
 import json
 from typing import Any, Dict, List, Optional
 
-from src.engine.rule_outcome import business_review_from_outcome
+from src.engine.rule_outcome import business_review_from_outcome, business_review_obligation_ids
 
 _SYSTEM_NEXT_ACTIONS = {"system_recheck", "tech_fix", "system_fix"}
 #: 人工决定中把对象移出"确定问题"的状态（不覆盖人工疑问/忽略决定）
@@ -208,10 +208,12 @@ def build_report_confirmation(
         (str(item.get("rule_id")), str(item.get("detail"))[:80])
         for item in system_incomplete + ambiguities
     }
-    for instance in (coverage.get("instances") or []):
+    instances = coverage.get("instances") or []
+    business_obligations = business_review_obligation_ids(instances, unresolved_rules)
+    for instance in instances:
         instance_status = str(instance.get("status") or "").strip()
         obligation_id = str(instance.get("obligation_id") or "")
-        if instance_status in {"completed", "not_applicable"}:
+        if instance_status in {"completed", "not_applicable"} or obligation_id in business_obligations:
             continue
         key = (obligation_id, "")
         if key[0] and any(k[0] == obligation_id for k in covered_rule_keys):

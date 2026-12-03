@@ -38,7 +38,11 @@ from src.engine.pipeline import (
     build_document,
     build_issues_payload,
 )
-from src.engine.rule_outcome import STATUS_INSUFFICIENT_DATA, business_review_from_outcome
+from src.engine.rule_outcome import (
+    STATUS_INSUFFICIENT_DATA,
+    business_review_from_outcome,
+    business_review_obligation_ids,
+)
 from src.services.document_profile_resolver import resolve_document_profile
 from src.services.evidence_guard import (
     apply_evidence_completeness,
@@ -1197,6 +1201,13 @@ def _evaluate_quality_gate(
     # 业务要求计数，因此"规则不存在"这类漏查只有台账能发现。
     obligation_blocking = 0
     if remaining_blocking_obligations is not None:
+        business_obligations = business_review_obligation_ids(
+            (obligation_coverage or {}).get("instances") or [],
+            (rule_execution_summary or {}).get("unresolved_rules") or [],
+        )
+        remaining_blocking_obligations = [
+            item for item in remaining_blocking_obligations if item.obligation_id not in business_obligations
+        ]
         obligation_blocking = len(remaining_blocking_obligations)
         if obligation_blocking > 0:
             from collections import Counter

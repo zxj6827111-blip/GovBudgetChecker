@@ -64,6 +64,7 @@ from src.engine.rule_outcome import (
     STATUS_PARSE_ERROR,
     STATUS_PASS,
     STATUS_PRIORITY,
+    business_review_from_outcome,
 )
 from src.schemas.parse_artifact import CheckReceipt
 from src.schemas.document_profile import DocumentProfile
@@ -2025,12 +2026,24 @@ def build_check_receipts(
 
     statuses = _rule_statuses(rule_execution_summary)
     registry = registry_rule_ids(report_kind)
+    business_outcomes = {
+        str(item["rule_id"]): item
+        for item in (rule_execution_summary or {}).get("unresolved_rules") or []
+        if isinstance(item, dict) and business_review_from_outcome(item) is not None
+    }
     findings_by_pair: Dict[Tuple[str, str], List[str]] = {}
+    evidence_by_finding: Dict[str, List[Dict[str, Any]]] = {}
     for finding in iter_findings(result):
         rule_ids = _finding_rule_ids(finding)
         finding_id = str(finding.get("id") or "")
         if not rule_ids or not finding_id:
             continue
+        if business_outcomes.keys() & rule_ids:
+            location = finding.get("location") or {}
+            if isinstance(location.get("business_review"), Mapping):
+                evidence_by_finding[finding_id] = [
+                    dict(ref) for ref in finding.get("evidence") or [] if isinstance(ref, Mapping)
+                ]
         obligation_ids = finding.get("obligation_ids")
         if isinstance(obligation_ids, list):
             for rule_id in rule_ids:
@@ -2210,6 +2223,9 @@ def build_check_receipts(
                         "sub_check_id": f"{obligation_id}:{raw_rule_id}",
                         "obligation_id": obligation_id,
                     })
+            issue_refs = list(dict.fromkeys(findings_by_pair.get(pair, [])))
+            business_outcome = business_outcomes.get(raw_rule_id, {}) if status == STATUS_INSUFFICIENT_DATA else {}
+            business_review = business_review_from_outcome(business_outcome)
             receipt = CheckReceipt(
                 rule_id=raw_rule_id,
                 sub_check_id=f"{obligation_id}:{raw_rule_id}",
@@ -2218,8 +2234,8 @@ def build_check_receipts(
                 formula=None,
                 tolerance=tolerance,
                 status=status,
-                incomplete_reason=incomplete_reason,
-                issue_refs=list(dict.fromkeys(findings_by_pair.get(pair, []))),
+                incomplete_reason=business_outcome.get("detail") or incomplete_reason,
+                issue_refs=issue_refs,
                 obligation_id=obligation_id or None,
                 evaluation_basis="fiscal_fact" if is_fact_based else "legacy_document",
                 fact_migration_status="complete" if is_fact_based else "pending",
@@ -2229,6 +2245,9 @@ def build_check_receipts(
                 candidates=structured.get("candidates") or [],
                 next_action=structured.get("next_action"),
                 root_cause_key=structured.get("root_cause_key"),
+                business_review=business_review,
+                disclosure_sources=[ref for issue_id in issue_refs for ref in evidence_by_finding.get(issue_id, [])]
+                if business_review else [],
             )
             receipt_items.append(receipt.to_dict())
             if receipt.status in UNCOMPLETED_RECEIPT_STATUSES and receipt.root_cause_key:

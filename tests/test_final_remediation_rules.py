@@ -51,10 +51,12 @@ def test_townwide_finance_keeps_both_department_template_obligations_pending(mon
     import pytest
 
     from api.main import _evaluate_quality_gate
+    from src.engine.check_obligations import attach_obligation_ids, build_check_receipts, build_obligation_ledger
     from src.engine.checklist_content_rules import CMM021_TableTitleNormative, CMM023_SectionTemplate
     from src.engine.pipeline import build_issues_payload
     from src.engine.rule_outcome import RuleDeferred
     from src.schemas.issues import AnalysisConfig, JobContext
+    from src.schemas.review_report import build_review_report
     from src.services.engine_rule_runner import EngineRuleRunner
     from src.services.report_confirmation_gate import build_report_confirmation
 
@@ -98,13 +100,24 @@ def test_townwide_finance_keeps_both_department_template_obligations_pending(mon
     assert "决算数3.00万元，比预算数\n减少2.00万元" in three_public_refs[-1]["span"]
 
     result = {"rule_findings": findings}
+    attach_obligation_ids(result)
+    coverage = build_obligation_ledger(None, report_kind="final", rule_execution_summary=payload["rule_execution_summary"])
+    receipts = build_check_receipts(result, report_kind="final", obligation_coverage=coverage,
+                                    rule_execution_summary=payload["rule_execution_summary"])
+    obligation_ids = {"OBL-STRUCT-TABLE-NAMES", "OBL-STRUCT-SECTIONS"}
+    assert {receipt["obligation_id"] for receipt in receipts if receipt.get("business_review")} == obligation_ids
+    for receipt in (item for item in receipts if item.get("business_review")):
+        assert receipt["next_action"] == "human_confirm"
+        assert receipt["issue_refs"] == [by_rule[receipt["rule_id"]]["id"]]
+        assert receipt["disclosure_sources"] == by_rule[receipt["rule_id"]]["evidence"]
     quality = _evaluate_quality_gate(
         {"page_coverage": 1}, "final", 2025, False, False, 0, result_row=result,
-        rule_execution_summary=payload["rule_execution_summary"],
+        rule_execution_summary=payload["rule_execution_summary"], obligation_coverage=coverage,
     )
     assert quality["quality_status"] == "review_required"
     reasons = quality["review_reasons"]
-    assert [row["code"] for row in reasons] == ["rule_business_review"] * 2
+    assert [row["code"] for row in reasons].count("rule_business_review") == 2
+    assert not any(obligation_ids.intersection(reason.get("blocking_obligation_ids", [])) for reason in reasons)
     report = build_report_confirmation({"review_reasons": reasons, "result": result})
     assert report["counts"] == {
         "confirmed_material_issues": 0, "genuine_ambiguities": 2, "system_incomplete": 0,
@@ -116,6 +129,13 @@ def test_townwide_finance_keeps_both_department_template_obligations_pending(mon
         assert routed[rule_id]["business_review"] == finding["location"]["business_review"]
         assert routed[rule_id]["business_review"]["owner"] == "区财政"
     assert routed["CMM-021"]["business_review"]["key"] != routed["CMM-023"]["business_review"]["key"]
+    report_payload = {"review_reasons": reasons, "result": result, "check_coverage": coverage}
+    confirmation = build_report_confirmation(report_payload)
+    assert not any(row.get("rule_id") in obligation_ids for row in confirmation["categories"]["system_incomplete"])
+    canonical = build_review_report(report_payload, resolve_pdf_bboxes=False)
+    assert sum(bool(row.get("business_review")) for row in canonical["manual_review"]) == 2
+    assert not any(row.get("obligation_id") in obligation_ids or row.get("code") == "rule_business_review"
+                   for row in canonical["unfinished_checks"])
 
 
 def test_bare_final_cover_does_not_direct_scope_replacement_against_mixed_body_evidence():

@@ -22,7 +22,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Mapping, Optional
 
 # 六态枚举值。用字符串常量而非 Enum 类，便于 JSON 序列化与跨进程传输
 # （规则运行在子进程里，摘要需要走 JSON）。
@@ -69,6 +69,27 @@ def business_review_from_outcome(outcome: Dict[str, Any]) -> Optional[Dict[str, 
     ):
         return review
     return None
+
+
+def business_review_obligation_ids(instances: Iterable[Any], outcomes: Iterable[Dict[str, Any]]) -> set[str]:
+    """只归并与业务待核完全同源的义务，保留含独立技术卡点的复合义务。"""
+    by_root = {
+        diagnostic["root_cause_key"]: diagnostic
+        for outcome in outcomes if business_review_from_outcome(outcome) is not None
+        for diagnostic in outcome["diagnostics"] if diagnostic.get("root_cause_key")
+    }
+    matched = set()
+    for instance in instances:
+        if (not isinstance(instance, Mapping) or instance.get("status") != STATUS_INSUFFICIENT_DATA
+                or instance.get("next_action") != "human_confirm" or instance.get("missing_checkers")):
+            continue
+        diagnostic = by_root.get(instance.get("root_cause_key"))
+        if diagnostic is not None and all(
+            (instance.get(key) or []) == (diagnostic.get(key) or [])
+            for key in ("reason_codes", "blocked_by", "missing_operands", "candidates")
+        ):
+            matched.add(str(instance["obligation_id"]))
+    return matched
 
 
 # 六态状态优先级（聚合时高优先级优先）：

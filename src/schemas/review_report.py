@@ -6,6 +6,7 @@ import dataclasses
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional
 
+from src.engine.rule_outcome import business_review_from_outcome, business_review_obligation_ids
 from src.schemas.result_semantics import (
     CAUSE_EXECUTION_FAILURE,
     CAUSE_EXTRACTION_FAILURE,
@@ -334,6 +335,7 @@ def build_review_report(
     # 全局处理原因进入 diagnostics；业务参考区只保留具体候选/冲突，
     # 不再生成“系统提示”式泛化卡片。
     manual_review: List[Dict[str, Any]] = []
+    visible_business_keys = set()
     for item in source_issues:
         severity = str(item.get("severity") or "").strip().lower()
         if severity == "info" or _is_rounding_hint(item) or _is_confirmed_material_finding(item):
@@ -343,7 +345,7 @@ def build_review_report(
         # finding_review_candidate 会让同一候选在页面上重复出现两次。
         if str(item.get("source") or "") == "ai" and issue_id in candidate_ids:
             continue
-        manual_review.append({
+        entry = {
             "record_type": "finding_review_candidate",
             "id": issue_id,
             "code": item.get("rule_id") or item.get("rule") or "",
@@ -351,7 +353,19 @@ def build_review_report(
             "message": item.get("message") or "该项尚未完成原件证据绑定，不能确认为实质问题。",
             "suggestion": item.get("suggestion") or "请核对原始 PDF 对应页后再确认。",
             "finding": item,
-        })
+        }
+        business_review = _mapping(_mapping(item.get("location")).get("business_review"))
+        if severity == "manual_review" and business_review.get("key"):
+            key = (entry["code"], business_review["key"])
+            if key in visible_business_keys:
+                continue
+            visible_business_keys.add(key)
+            entry.update(
+                business_review=business_review,
+                title=f"{entry['code']} 待业务裁定",
+                suggestion=business_review["action"],
+            )
+        manual_review.append(entry)
     merge_conflicts = _mapping_list(merged.get("conflicts"))
     source_by_id = {
         str(item.get("id") or ""): item
@@ -438,6 +452,14 @@ def build_review_report(
         if isinstance(coverage_dict.get("instances"), list)
         else []
     )
+    review_reasons = _mapping_list(payload.get("review_reasons"))
+    business_notices = []
+    for notice in review_reasons:
+        for outcome in _mapping_list(notice.get("unresolved_rules")):
+            review = business_review_from_outcome(outcome)
+            if review and (outcome.get("rule_id"), review["key"]) in visible_business_keys:
+                business_notices.append(outcome)
+    business_obligations = business_review_obligation_ids(coverage_instances, business_notices)
     # 根问题关联只在报告层用同一次分析的正式问题做证据判定；找不到就保持
     # extraction_failure，不按中文提示猜“材料缺陷”。
     cascade_row = {
@@ -460,7 +482,8 @@ def build_review_report(
     for item in coverage_instances:
         if not isinstance(item, Mapping):
             continue
-        if str(item.get("status") or "") in {"completed", "not_applicable"}:
+        if (str(item.get("status") or "") in {"completed", "not_applicable"}
+                or item.get("obligation_id") in business_obligations):
             continue
         record = {
             "record_type": "unfinished_check",
@@ -519,8 +542,12 @@ def build_review_report(
                 legacy=legacy,
             )
         )
-    for raw_reason in _mapping_list(payload.get("review_reasons")):
+    for raw_reason in review_reasons:
         code = str(raw_reason.get("code") or "").strip()
+        if code == "rule_business_review" and any(
+            outcome in business_notices for outcome in _mapping_list(raw_reason.get("unresolved_rules"))
+        ):
+            continue
         diagnostics.append(
             {
                 **raw_reason,
@@ -656,7 +683,7 @@ def build_review_report(
     ] if isinstance(structure_view.get("page_texts"), list) else []
     raw_blocking_ids = [
         str(oid) for oid in (coverage_dict.get("blocking_obligation_ids") or [])
-        if str(oid or "").strip()
+        if str(oid or "").strip() and str(oid) not in business_obligations
     ] if isinstance(coverage_dict.get("blocking_obligation_ids"), list) else []
     blocking_ids = list(raw_blocking_ids)
     covered_obligation_ids: List[str] = []
