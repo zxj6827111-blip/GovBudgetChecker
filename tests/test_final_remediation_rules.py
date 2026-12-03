@@ -50,20 +50,59 @@ def test_townwide_finance_keeps_both_department_template_obligations_pending():
     import pytest
 
     from src.engine.checklist_content_rules import CMM021_TableTitleNormative, CMM023_SectionTemplate
+    from src.engine.pipeline import build_issues_payload
     from src.engine.rule_outcome import RuleDeferred
+    from src.services.report_confirmation_gate import build_report_confirmation
+    from api.main import _evaluate_quality_gate
 
     doc = build_document(
         "甲镇2025年决算.pdf",
         ["上海市甲区甲镇\n2025年决算\n甲镇财政所编制",
-         "目 录\n一、一般公共预算财政决算及其说明\n二、政府性基金预算财政决算及其说明",
+         "目 录\n一、一般公共预算财政决算及其说明\n1．甲镇一般公共预算收入决算表\n"
+         "2．甲镇一般公共预算支出决算表\n二、政府性基金预算财政决算及其说明",
          "甲镇2025年社会保险基金收入决算表\n收入100万元",
-         "甲镇2025年社会保险基金支出决算表\n支出100万元"], [], 1,
+         "甲镇2025年社会保险基金支出决算表\n支出100万元",
+         "甲镇2025年“三公”经费决算表\n项目 预算数 决算数\n合计 5.00 3.00\n"
+         "注：\n“三公”经费决算数3.00万元，比预算数\n减少2.00万元。"],
+        [[], [], [], [], [[["项目", "预算数", "决算数"], ["合计", "5.00", "3.00"]]]], 1,
     )
-    for rule in (CMM021_TableTitleNormative(), CMM023_SectionTemplate()):
+    rules = [CMM021_TableTitleNormative(), CMM023_SectionTemplate()]
+    for rule in rules:
         with pytest.raises(RuleDeferred, match="镇级公开模板") as deferred:
             rule.apply(doc)
         [item] = deferred.value.partial_issues
         assert item.severity == "manual_review"
+
+    payload = build_issues_payload(doc, report_kind="final", rules=rules)
+    findings = payload["issues"]["all"]
+    by_rule = {issue["rule_id"]: issue for issue in findings}
+    assert {ref["span"] for ref in by_rule["CMM-021"]["location"]["table_refs"]
+            if ref["role"] == "现有收支表目录条目"} == {
+        "1．甲镇一般公共预算收入决算表", "2．甲镇一般公共预算支出决算表",
+    }
+    three_public_refs = by_rule["CMM-023"]["location"]["table_refs"]
+    assert [ref["page"] for ref in three_public_refs if ref["role"].startswith("三公")] == [5, 5]
+    assert "决算数3.00万元，比预算数\n减少2.00万元" in three_public_refs[-1]["span"]
+
+    result = {"rule_findings": findings}
+    quality = _evaluate_quality_gate(
+        {"page_coverage": 1}, "final", 2025, False, False, 0, result_row=result,
+        rule_execution_summary=payload["rule_execution_summary"],
+    )
+    assert quality["quality_status"] == "review_required"
+    reasons = quality["review_reasons"]
+    assert [row["code"] for row in reasons] == ["rule_business_review"] * 2
+    report = build_report_confirmation({"review_reasons": reasons, "result": result})
+    assert report["counts"] == {
+        "confirmed_material_issues": 0, "genuine_ambiguities": 2, "system_incomplete": 0,
+    }
+    routed = {item["rule_id"]: item for item in report["categories"]["genuine_ambiguities"]}
+    for rule_id, finding in by_rule.items():
+        assert routed[rule_id]["id"] == finding["id"]
+        assert routed[rule_id]["next_action"] == "human_confirm"
+        assert routed[rule_id]["business_review"] == finding["location"]["business_review"]
+        assert routed[rule_id]["business_review"]["owner"] == "区财政"
+    assert routed["CMM-021"]["business_review"]["key"] != routed["CMM-023"]["business_review"]["key"]
 
 
 def test_bare_final_cover_does_not_direct_scope_replacement_against_mixed_body_evidence():
@@ -91,6 +130,12 @@ def test_bare_final_cover_does_not_direct_scope_replacement_against_mixed_body_e
     with pytest.raises(RuleDeferred, match="编报范围") as archived:
         CMM018_ScopeTerminology().apply(doc)
     assert archived.value.partial_issues[0].location["writing_basis"] == "conflicting_original_scope"
+    [diagnostic] = archived.value.diagnostics
+    assert diagnostic["reason_codes"] == ["subject_conflict"]
+    assert diagnostic["next_action"] == "human_confirm"
+    assert diagnostic["business_review"] == archived.value.partial_issues[0].location["business_review"]
+    assert diagnostic["business_review"]["owner"] == "编报单位说明编报范围，区财政复核"
+    assert diagnostic["missing_operands"][0]["role"] == "本稿属于部门汇总还是本级单位决算的编报范围确认"
     doc.document_profile.writing_scope["source"] = "human_confirmation"
     [confirmed] = CMM018_ScopeTerminology().apply(doc)
     assert confirmed.severity == "warn" and "本部门/部门" in confirmed.message

@@ -38,7 +38,7 @@ from src.engine.pipeline import (
     build_document,
     build_issues_payload,
 )
-from src.engine.rule_outcome import STATUS_INSUFFICIENT_DATA
+from src.engine.rule_outcome import STATUS_INSUFFICIENT_DATA, business_review_from_outcome
 from src.services.document_profile_resolver import resolve_document_profile
 from src.services.evidence_guard import (
     apply_evidence_completeness,
@@ -1096,6 +1096,7 @@ def _evaluate_quality_gate(
     )
 
     # ---- 规则执行摘要（parse/execution 异常不再伪装成 hint finding） ----
+    business_review_count = 0
     if isinstance(rule_execution_summary, dict) and rule_execution_summary:
         error_rules = int(rule_execution_summary.get("execution_error") or 0)
         parse_error_rules = int(rule_execution_summary.get("parse_error") or 0)
@@ -1110,10 +1111,25 @@ def _evaluate_quality_gate(
             if isinstance(item, dict)
             and str(item.get("status") or "") == STATUS_INSUFFICIENT_DATA
         ]
+        technical_or_legacy_unresolved: List[Dict[str, Any]] = []
+        for item in raw_insufficient_unresolved:
+            business_review = business_review_from_outcome(item)
+            if business_review is None:
+                technical_or_legacy_unresolved.append(item)
+                continue
+            business_review_count += 1
+            review_reasons.append({
+                "code": "rule_business_review",
+                "message": (
+                    f"{item['rule_id']} 待业务裁定。{business_review['owner']}。"
+                    f"待补依据为{business_review['missing_basis']}。{business_review['action']}"
+                ),
+                "unresolved_rules": [item],
+            })
         reading_blocks = any(reason["code"] == "table_reading_incomplete" for reason in review_reasons)
         insufficient_unresolved = [
             item
-            for item in raw_insufficient_unresolved
+            for item in technical_or_legacy_unresolved
             if not _is_cascaded_quality_rule(
                 item,
                 cascaded_name_mismatch_ids,
@@ -1124,11 +1140,11 @@ def _evaluate_quality_gate(
             )
             and not (reading_blocks and _invalid_amount_rule_covered_by_reading_gate(item, result_row, structured_ingest))
         ]
-        cascaded_rule_count = len(raw_insufficient_unresolved) - len(
+        cascaded_rule_count = len(technical_or_legacy_unresolved) - len(
             insufficient_unresolved
         )
         insufficient_rules = max(
-            raw_insufficient_rules - cascaded_rule_count,
+            raw_insufficient_rules - business_review_count - cascaded_rule_count,
             len(insufficient_unresolved),
         )
         if error_rules + parse_error_rules > 0:
@@ -1285,11 +1301,12 @@ def _evaluate_quality_gate(
         else:
             total_rules = int(rule_execution_summary.get("total_rules") or 0)
             executed_rules = int(rule_execution_summary.get("executed") or 0)
-            if total_rules > 0 and executed_rules < total_rules:
+            if total_rules > 0 and executed_rules + business_review_count < total_rules:
                 unresolved_ids = [
                     str(item.get("rule_id") or "").strip()
                     for item in (rule_execution_summary.get("unresolved_rules") or [])
                     if isinstance(item, dict) and str(item.get("rule_id") or "").strip()
+                    and business_review_from_outcome(item) is None
                 ]
                 rule_suffix = (
                     f"（未完成规则：{'、'.join(unresolved_ids[:5])}"

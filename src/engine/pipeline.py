@@ -205,7 +205,9 @@ def run_rules_with_outcomes(
             # DH-02：把规则执行期间登记的失败事实转成结构化卡点；文本保持不变。
             from .diagnostic_fields import diagnostics_for_texts
 
-            diagnostics = diagnostics_for_texts(doc, [detail_str, *unresolved], rule_id=str(code))
+            diagnostics = signal.diagnostics or diagnostics_for_texts(
+                doc, [detail_str, *unresolved], rule_id=str(code)
+            )
             outcomes.append(
                 RuleOutcome(
                     rule_id=str(code),

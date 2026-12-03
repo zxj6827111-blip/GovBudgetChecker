@@ -992,6 +992,20 @@ def blocker(*, dimension: str, ref: str, reason_code: str) -> Dict[str, Any]:
     return {"dimension": str(dimension), "ref": str(ref), "reason_code": str(reason_code)}
 
 
+def business_review_diagnostic(rule_id: str, review: Mapping[str, Any], *,
+                               reason_code: str, dimension: str, section: str
+                               ) -> Dict[str, Any]:
+    """外部书面依据没有原件页码，已存在的原文证据随待核事项单独定位。"""
+    diagnostic = finalize({
+        "reason_codes": [reason_code],
+        "blocked_by": [blocker(dimension=dimension, ref=review["key"], reason_code=reason_code)],
+        "missing_operands": [text_missing_operand(section=section, role=review["missing_basis"], page=None)],
+        "preferred_action": "human_confirm",
+    }, rule_id=rule_id)
+    diagnostic["business_review"] = dict(review)
+    return diagnostic
+
+
 def record_gap(doc: Any, texts: Any, *, reason_codes: Sequence[str],
                missing_operands: Sequence[Mapping[str, Any]] = (),
                candidates: Sequence[Mapping[str, Any]] = (),

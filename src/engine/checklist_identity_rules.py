@@ -30,6 +30,7 @@ from .checklist_support import (
     report_year,
     subject_scope,
 )
+from .diagnostic_fields import business_review_diagnostic
 from .rule_outcome import RuleNotApplicable, RuleDeferred
 from .rules_v33 import Document, Issue, Rule
 from src.services.material_writing import identity_document, prepare_identity_document, budget_resolution_enabled
@@ -403,12 +404,23 @@ class CMM018_ScopeTerminology(Rule):
         conflict_refs = (_mixed_final_scope_refs(doc)
                          if bare_title and (not confirmed_scope or archive_only) and report_kind(doc) == "final"
                          else [])
+        scope_diagnostics: List[Dict[str, Any]] = []
         if conflict_refs:
+            review = {
+                "key": "final_compilation_scope",
+                "owner": "编报单位说明编报范围，区财政复核",
+                "missing_basis": "本稿属于部门汇总还是本级单位决算的编报范围确认",
+                "action": "由编报单位提交编报范围说明，区财政复核后按确认的口径统一封面、正文标题和表注。",
+            }
+            scope_diagnostics.append(business_review_diagnostic(
+                self.code, review, reason_code="subject_conflict", dimension="organization",
+                section="决算编报范围",
+            ))
             message = "封面仅写年度决算，第二、三部分标题写部门决算，表注采用单位写法。请核定材料主体后再统一写法。"
             issues.append(issue_at(
                 self, message, 1, page1, 0, len(page1), severity="manual_review", checklist_item="B-02",
                 table_refs=[{"page": 1, "span": page1.strip(), "role": "封面未明示主体写法"}, *conflict_refs],
-                missing=["部门汇总或本级单位的编报范围确认"],
+                missing=[review["missing_basis"]], business_review=review,
                 writing_basis="conflicting_original_scope",
             ))
         # R2（封面优先级）：封面明确为无“部门”的年度决算时，正文用语按单位
@@ -512,7 +524,7 @@ class CMM018_ScopeTerminology(Rule):
                     break
         if conflict_refs:
             raise RuleDeferred(self.code, detail="部门正文标题与单位表注冲突，待确认编报范围",
-                               partial_issues=issues)
+                               partial_issues=issues, diagnostics=scope_diagnostics)
         if not scope and _uses_writing_resolution(doc):
             detail = "写法口径未确认；主体用语子项未完成"
             resolution = getattr(getattr(doc, "document_profile", None), "writing_scope", {}) or {}

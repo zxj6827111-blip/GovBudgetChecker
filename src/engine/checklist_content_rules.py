@@ -42,6 +42,7 @@ from .checklist_support import (
     unique_quote,
 )
 from .checklist_identity_rules import body_scope
+from .diagnostic_fields import business_review_diagnostic
 from .rule_outcome import RuleDeferred, RuleNotApplicable
 from src.services.fiscal_table_rules import ECONOMIC_CODES
 from src.services.pdf_page_extract import TablePageBody, extract_table_page_body
@@ -690,26 +691,58 @@ def table_title_lines(doc: Document) -> List[Tuple[int, str, int, int, str]]:
     return found
 
 
-def _defer_townwide_template(rule: Rule, doc: Document, kind: str) -> None:
+_TOWN_BUDGET_TOC_TABLE = re.compile(
+    r"一般公共预算(?:收入|支出)决算(?:情况)?表(?:[.．…·\s]*\d+)?$"
+)
+_TOWN_THREE_PUBLIC_TABLE = re.compile(r"[「『]?三公[」』]?经费(?:支出)?决算(?:情况)?表$")
+_TABLE_NOTE = re.compile(r"(?m)^[ \t]*(?:表注|附注|注)[ \t]*[:：]")
+
+
+def _defer_townwide_template(rule: Rule, doc: Document, kind: str, *, check_table: bool) -> None:
     from .final_sections import has_townwide_final_tables
 
     pages = doc.page_texts
     if kind != "final" or not has_townwide_final_tables(pages):
         return
-    required = ("收支汇总表及其规范表题" if rule.code == "CMM-021"
-                else "三公经费说明可否置于表下及应使用的标题")
-    detail = f"原件为镇政府财政总决算，须确认适用的镇级公开模板及{required}"
+    year = report_year(doc)
+    year_label = f"{year}年" if year else "本年度"
+    review = {
+        "key": "town_finance_summary_table" if check_table else "town_three_public_disclosure",
+        "owner": "区财政",
+        "missing_basis": f"{year_label}适用的镇级财政总决算公开表样或区财政书面口径",
+        "action": (
+            "依据镇级公开模板或书面口径，裁定是否需要另设收支汇总表及其规范表名。"
+            if check_table else "依据镇级公开模板或书面口径，裁定“三公”表下注释是否满足披露要求、是否须另设说明章节。"
+        ),
+    }
+    detail = f"原件为镇政府财政总决算。{review['action']}"
     cover = pages[0]
     refs = [{"page": 1, "span": cover.strip(), "role": "镇政府财政总决算封面"}]
-    for page, raw in enumerate(pages[1:4], 2):
+    for page, raw in iter_pages(doc, skip_toc=False):
+        if not is_toc_page(raw):
+            continue
         for line in raw.splitlines():
-            if is_toc_page(raw) and "一般公共预算财政决算及其说明" in compact(line):
+            if "一般公共预算财政决算及其说明" in compact(line):
                 refs.append({"page": page, "span": line.strip(), "role": "镇级财政决算目录"})
-    issue = issue_at(rule, f"{detail}。", 1, cover, 0, len(cover), severity="manual_review",
+            if check_table and _TOWN_BUDGET_TOC_TABLE.search(compact(line)):
+                refs.append({"page": page, "span": line.strip(), "role": "现有收支表目录条目"})
+    if not check_table:
+        for page, raw, start, end, title in table_title_lines(doc):
+            if is_toc_page(raw) or not _TOWN_THREE_PUBLIC_TABLE.search(title):
+                continue
+            refs.append({"page": page, "span": raw[start:end].strip(), "role": "三公经费决算表题"})
+            note = _TABLE_NOTE.search(raw, end)
+            if note:
+                refs.append({"page": page, "span": raw[note.start():].strip(), "role": "三公经费表下注释"})
+    issue = issue_at(rule, detail, 1, cover, 0, len(cover), severity="manual_review",
                      document_level=True, template_applicability="townwide_final_unconfirmed",
-                     table_refs=refs, missing=["2025年度适用的镇级公开模板或主管部门确认", required])
+                     table_refs=refs, missing=[review["missing_basis"]], business_review=review)
+    diagnostic = business_review_diagnostic(
+        rule.code, review, reason_code="scope_unconfirmed", dimension="org_scope",
+        section="镇级财政总决算公开表样或书面口径",
+    )
     raise RuleDeferred(rule.code, detail=detail, partial_issues=[issue],
-                       unresolved_reasons=[detail])
+                       diagnostics=[diagnostic])
 
 
 class CMM021_TableTitleNormative(Rule):
@@ -720,7 +753,7 @@ class CMM021_TableTitleNormative(Rule):
         kind = report_kind(doc)
         if kind not in {"budget", "final"}:
             raise RuleNotApplicable(self.code, detail="文种未识别，规范表名无法确定")
-        _defer_townwide_template(self, doc, kind)
+        _defer_townwide_template(self, doc, kind, check_table=True)
         from src.services.template_anchor_checks import additional_anchor_issues
         extra, pending = additional_anchor_issues(self, doc, "normative_table")
         titles = table_title_lines(doc)
@@ -1003,7 +1036,7 @@ class CMM023_SectionTemplate(Rule):
         kind = report_kind(doc)
         if kind not in {"budget", "final"}:
             raise RuleNotApplicable(self.code, detail="文种未识别，章节模板无法确定")
-        _defer_townwide_template(self, doc, kind)
+        _defer_townwide_template(self, doc, kind, check_table=False)
         texts = list(doc.page_texts or [])
         if len(texts) < 4 or not any(str(t or "").strip() for t in texts):
             from src.services.template_anchor_checks import additional_anchor_issues

@@ -55,6 +55,22 @@ UNRESOLVED_STATUSES = frozenset(
 NON_FINDING_STATUSES = UNRESOLVED_STATUSES | frozenset({STATUS_NOT_APPLICABLE})
 
 
+def business_review_from_outcome(outcome: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """仅采用规则显式登记的业务裁定。存在其他未决诊断时仍按原门禁处理。"""
+    diagnostics = outcome.get("diagnostics") or []
+    if outcome.get("status") != STATUS_INSUFFICIENT_DATA or len(diagnostics) != 1:
+        return None
+    diagnostic = diagnostics[0]
+    if not isinstance(diagnostic, dict) or diagnostic.get("next_action") != "human_confirm":
+        return None
+    review = diagnostic.get("business_review")
+    if isinstance(review, dict) and all(
+        review.get(field) for field in ("key", "owner", "missing_basis", "action")
+    ):
+        return review
+    return None
+
+
 # 六态状态优先级（聚合时高优先级优先）：
 # execution_error (50) > parse_error (40) > insufficient_data (30) > fail (20) > not_applicable (10) > pass (0)
 # 核心契约：
@@ -133,6 +149,7 @@ class RuleDeferred(RuleOutcomeSignal):
         partial_issues: Optional[List[Any]] = None,
         unresolved_reasons: Optional[List[str]] = None,
         reason_codes: Optional[List[str]] = None,
+        diagnostics: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
         super().__init__(
             rule_id,
@@ -140,6 +157,7 @@ class RuleDeferred(RuleOutcomeSignal):
             partial_issues=partial_issues,
             unresolved_reasons=unresolved_reasons,
             reason_codes=reason_codes,
+            diagnostics=diagnostics,
         )
 
     def __str__(self) -> str:  # pragma: no cover - 调试用
