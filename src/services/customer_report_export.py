@@ -15,7 +15,9 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import io
+import json
 import logging
 import re
 import struct
@@ -36,6 +38,13 @@ from src.schemas.issues import COMPLETED_JOB_STATUSES, normalize_job_status
 from src.schemas.review_lifecycle import RESOLVED_OBLIGATION_DECISIONS
 from src.services import disclosure_calendar
 from src.services.evidence_guard import is_formal_finding
+from src.services.final_checklist_evidence import (
+    RowEvidence,
+    ThreePublicAmounts,
+    collect_final_source_evidence,
+    collect_three_public_baseline,
+)
+from src.services.final_prior_year import PriorLookup, find_prior_final_source
 
 logger = logging.getLogger(__name__)
 CANVAS_BG = "FFE6ECF2"
@@ -743,6 +752,22 @@ def _resolve_report_kind(payload: Mapping[str, Any], filename: str, *, default: 
     if "决算" in filename and "预算" not in filename:
         return "final"
     return default
+
+
+def _mapping(value: Any) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
+def expected_export_pdf_sha256(payload: Mapping[str, Any]) -> str:
+    """已冻结版本使用会话哈希，当前决算使用分析入库记录的原件哈希。"""
+    review = _mapping(_mapping(payload.get("review_report")).get("obligation_review"))
+    source_hash = str(review.get("source_file_hash") or "").strip().lower()
+    if source_hash and review.get("is_historical"):
+        return source_hash
+    if _resolve_report_kind(payload, str(payload.get("filename") or ""), default="unknown") != "final":
+        return ""
+    checksum = str(source_hash or payload.get("checksum") or "").strip().lower()
+    return checksum if re.fullmatch(r"[0-9a-f]{64}", checksum) else ""
 
 
 def _resolve_fiscal_year(payload: Mapping[str, Any], filename: str) -> Optional[int]:
@@ -2641,7 +2666,52 @@ _FINAL_TABLE_ALIASES = {
 _FINAL_TABLE_KEY_BY_ROW = dict(zip(_FINAL_TABLE_ROWS, _FINAL_TABLE_KEYS, strict=True))
 
 
-def _scan_pdf_evidence_pages(source_pdf_path: Optional[Path]) -> Dict[str, List[int]]:
+def _final_table_key_for_heading(line: str, fiscal_year: int | None = None) -> str | None:
+    title = _table_title_key(re.sub(r"^\s*表\s*\d+\s*[：:]?\s*", "", line))
+    period = re.match(r"^(20\d{2})年(?:度)?", title)
+    if period:
+        if fiscal_year is not None and fiscal_year != int(period[1]):
+            return None
+        title = title[period.end():]
+    row = _FINAL_TABLE_ALIASES.get(title)
+    return _FINAL_TABLE_KEY_BY_ROW[row] if row is not None else None
+
+
+def _exclude_final_page_numbers(doc: pymupdf.Document, pages: List[str], start: int) -> None:
+    """去掉版面确认的页脚。PDF 文本层可能把页脚编号排到续页正文之前。"""
+    numbers: dict[int, tuple[int, float, str]] = {}
+    for index in range(doc.page_count):
+        raw = pages[start + index]
+        if not re.search(r"(?m)^[ \t]*[0-9]{1,4}[ \t]*$", raw):
+            continue
+        page = doc[index]
+        blocks = page.get_text("blocks", flags=pymupdf.TEXTFLAGS_TEXT)
+        if "".join(str(block[4]) for block in blocks) != raw:
+            continue
+        footers = []
+        for position, (x0, y0, x1, _, content, *_rest) in enumerate(blocks):
+            label = str(content).strip()
+            if not re.fullmatch(r"[1-9][0-9]{0,3}", label) or float(y0) < page.rect.height * 0.9:
+                continue
+            center = (float(x0) + float(x1)) / (2 * page.rect.width)
+            if 0.35 <= center <= 0.65:
+                text = "".join(str(block[4]) for i, block in enumerate(blocks) if i != position)
+                footers.append((int(label), center, text))
+        if len(footers) == 1:
+            numbers[index] = footers[0]
+    for index, (label, center, text) in numbers.items():
+        sequential = any(
+            neighbor in numbers and numbers[neighbor][0] - label == neighbor - index
+            and abs(numbers[neighbor][1] - center) <= 0.04
+            for neighbor in (index - 1, index + 1)
+        )
+        if label == index + 1 or sequential:
+            pages[start + index] = text
+
+
+def _scan_pdf_evidence_pages(
+    source_pdf_path: Optional[Path], *, body_pages: Optional[List[str]] = None, fiscal_year: int | None = None,
+) -> Dict[str, List[int]]:
     """扫描原件各页，自动采集核心表与重点说明章节的页码范围（仅作定位参考，不作为达标判定依据）。"""
     patterns: Dict[str, Tuple[str, ...]] = {
         "duty": ("主要职能", "主要职责"),
@@ -2669,6 +2739,7 @@ def _scan_pdf_evidence_pages(source_pdf_path: Optional[Path]) -> Dict[str, List[
     doc = pymupdf.open(str(source_pdf_path))
     try:
         in_toc = False
+        body_start = len(body_pages) if body_pages is not None else 0
         for idx in range(doc.page_count):
             raw_txt = doc[idx].get_text("text") or ""
             txt = re.sub(r"\s+", "", raw_txt)
@@ -2678,7 +2749,7 @@ def _scan_pdf_evidence_pages(source_pdf_path: Optional[Path]) -> Dict[str, List[
                 re.match(r"^[一二三四五六七八九十\d]+[、.．]\s*(.+)$", line)
                 for line in lines
             ]
-            numbered_tables = sum(1 for m in entries if m and _table_title_key(m[1]) in _FINAL_TABLE_ALIASES)
+            numbered_tables = sum(1 for m in entries if m and _final_table_key_for_heading(m[1], fiscal_year))
             toc_continuation = (
                 in_toc and len(lines) >= 2
                 and all(
@@ -2687,18 +2758,19 @@ def _scan_pdf_evidence_pages(source_pdf_path: Optional[Path]) -> Dict[str, List[
                 )
             )
             in_toc = _is_toc_evidence_page(raw_txt, txt) or numbered_tables >= 3 or toc_continuation
+            if body_pages is not None:
+                # 保留物理页序，目录内容不能进入正文证据。
+                body_pages.append("" if in_toc else raw_txt)
             if in_toc:
                 continue
             pg = idx + 1
-            table_rows = {
-                _FINAL_TABLE_ALIASES.get(_table_title_key(re.sub(r"^\s*表\s*\d+\s*[：:]?\s*", "", line)))
-                for line in lines
-            }
-            for row in table_rows - {None}:
-                hits[_FINAL_TABLE_KEY_BY_ROW[row]].append(pg)
+            for key in {_final_table_key_for_heading(line, fiscal_year) for line in lines} - {None}:
+                hits[key].append(pg)
             for key, kws in patterns.items():
                 if any(kw in txt for kw in kws):
                     hits[key].append(pg)
+        if body_pages is not None:
+            _exclude_final_page_numbers(doc, body_pages, body_start)
     finally:
         doc.close()
     return hits
@@ -2842,6 +2914,8 @@ _FINAL_QUANTITY_LABELS = {
     20: r"(?:国内)?(?:公务)?接待(?:费)?(?:批次|人数|人次)",
 }
 _FINAL_COUNTS_OBLIGATION = "OBL-SG-COUNTS"
+_FINAL_AI_OBLIGATION = "OBL-AI-SEMANTIC-REVIEW"
+_FINAL_DIRECT_ROWS = frozenset({0, 1, 2, 3, 9, 11, 15, 16, 17, 21, 22, 23, 24, 25})
 _QUANTITY_ROW_FIELDS = {
     18: ("overseas_groups", "overseas_people"),
     19: ("vehicle_purchase", "vehicle_stock"),
@@ -2936,8 +3010,11 @@ _VEHICLE_STOCK_COUNT = re.compile(
     rf"(?:为|共|计)?(?P<count>{_COUNT_NUMBER})辆"
 )
 _VEHICLE_QUANTITY_LABELS = {"vehicle_purchase": r"购置数(?:量)?", "vehicle_stock": r"保有量"}
+_PURCHASE_VEHICLE_NOUN = rf"(?:{_VEHICLE_STOCK_NOUN}|[\u4e00-\u9fff]{{0,6}}(?:皮卡|执法车|巡逻车))"
 _VEHICLE_PURCHASE_COUNT = re.compile(
-    rf"(?:购置|新购|购车)(?:数(?:量)?)?(?:为|共|计)?(?:公务用车|车辆)?{_COUNT_NUMBER}辆"
+    rf"(?:(?:购置|购买|新购入?|购车)(?:数(?:量)?)?(?:为|共|计)?"
+    rf"(?:{_PURCHASE_VEHICLE_NOUN}{_COUNT_NUMBER}[辆台部]|{_COUNT_NUMBER}(?:辆|[台部]{_PURCHASE_VEHICLE_NOUN}))"
+    rf"|更新{_PURCHASE_VEHICLE_NOUN}{_COUNT_NUMBER}[辆台部])"
 )
 _LEGACY_ZERO_PURCHASE = re.compile(r"(?:公务用车)?购置费(?:为|共|计)?(?:0(?:\.0+)?|零)(?:万元|元)?[。.]?")
 # 只承认本年实际支出，预算为零、上年为零和同比减少为零均不能豁免数量。
@@ -3059,6 +3136,7 @@ def _quantity_annotation(match: re.Match[str]) -> str:
 
 def _quantity_text_fields(
     text: str, hints: set[str], *, fiscal_year: Optional[int] = None, scope_label: bool = False,
+    allow_review_confirmation: bool = True,
 ) -> _QuantityText:
     """识别有核实依据和明确待核的字段。人数随最近的出国或接待主体归属。"""
     original = text
@@ -3188,7 +3266,7 @@ def _quantity_text_fields(
             fields.update(vehicle_fields)
             counted.update(quantities)
             reference_only = _QUANTITY_REFERENCE_ONLY.search(clause)
-            if _QUANTITY_CONFIRMED.search(clause) and not reference_only:
+            if allow_review_confirmation and _QUANTITY_CONFIRMED.search(clause) and not reference_only:
                 fields.update(labels)
             else:
                 labels_only.update(labels)
@@ -3300,7 +3378,7 @@ def _final_checklist_evidence_rows(
         if sub_check and sub_check != f"{oid}:{rule}":
             return [26]
         return list(_FINAL_TABLE_ROWS)
-    if rule in {"V33-108", "V33-224"} and passed:
+    if rule in {"V33-108", "V33-224"} and passed and not sub_check.startswith("three_public:detail:"):
         return [14]  # 核对表文通过须以实际取到三公表数据为前提。
     if (oid == "OBL-STRUCT-EMPTY-STATEMENT" or rule == "CMM-026") and passed:
         return list(_REQUIRED_TABLE_ROWS)  # 只显示子项回执，见 _record_positive。
@@ -3319,21 +3397,28 @@ def _final_checklist_evidence_rows(
         return [20]
     if oid == "OBL-SG-COMPLETION" and sub_check.startswith("quantity:"):
         return []  # 同一数量回执已在 OBL-SG-COUNTS 处理。
-    if rule == "V33-244" and passed:
+    if rule == "V33-244":
+        # 算式回执可阻止存在冲突时结案，合计通过由各字段的披露证据判定。
         if sub_check == "three_public:决算:total_actual:sum":
             return [16]
         if sub_check == "three_public:决算:vehicle_purchase_operation:sum":
             return [17]
-    if oid == "OBL-SG-YOY" and status == "verified_ok":
-        return [15]  # 人工已核查变化方向及原因两部分。
+    if rule in {"V33-224", "CMM-001"} and sub_check.startswith("three_public:detail:"):
+        indicator = sub_check.split(":")[2]
+        if indicator in {"vehicle_purchase", "vehicle_operation"}:
+            return [17]
+        if indicator in {"overseas", "vehicle_purchase_operation", "reception"}:
+            return [16]
+    if oid == "OBL-SG-YOY":
+        return [15]
     if oid == "OBL-STRUCT-SECTIONS" or rule == "CMM-023":
         if status != "not_applicable" and (not t or t.startswith("报告结构与章节模板齐全")):
-            return [0, 1, 3, 23, 25, 26]
+            return [26]  # 整体结构尚待核验，不影响各独立行已有的正文证据。
     if oid == "OBL-DISCLOSURE-PROCUREMENT" and status == "verified_ok":
         return [23]
 
     # 已明确指出整个项目的历史复核记录仍可作为依据。
-    if not rule and status in {"verified_ok", "not_applicable", "completed"}:
+    if not rule:
         for row, label in _FINAL_SECTIONS_BY_ROW.items():
             if re.fullmatch(label + r"(?:介绍)?", t):
                 return [row]
@@ -3359,6 +3444,14 @@ def _final_finding_checklist_row(item: Mapping[str, Any]) -> int:
         return 26
     title = _compact_norm(item.get("title"))
     message = _compact_norm(item.get("message"))
+
+    if rule == "V33-245" or "OBL-SG-YOY" in oids:
+        return 15
+    if any(
+        re.search(rf"{_FINAL_MISSING}[^。；]{{0,16}}公务用车(?:购置|运行(?:维护)?)费", statement)
+        for statement in (title, message)
+    ):
+        return 17
 
     # 保留旧快照里的明确缺表结论。使用问题断言的表名，不从举例或证据引用推断。
     for statement in (title, message):
@@ -3732,11 +3825,25 @@ def _map_card_to_checklist_idx(card: Mapping[str, Any], *, report_kind: str = "f
     return 26
 
 
+def _checklist_receipts(status_payload: Mapping[str, Any]) -> list:
+    review = _mapping(status_payload.get("review_report"))
+    meta = _mapping(_mapping(status_payload.get("result")).get("meta"))
+    receipts = review.get("check_receipts")
+    if not isinstance(receipts, list):
+        receipts = meta.get("check_receipts")
+    return [receipt for receipt in receipts if isinstance(receipt, Mapping)] if isinstance(receipts, list) else []
+
+
 def _collect_checklist_row_evidence_state(
     status_payload: Mapping[str, Any],
     *,
     report_kind: str = "",
     fiscal_year: Optional[int] = None,
+    quantity_facts: Optional[Mapping[str, RowEvidence]] = None,
+    nonzero_quantity_expenses: frozenset[str] = frozenset(),
+    require_quantity_evidence: bool = False,
+    quantity_pdf_pages: int = 0,
+    source_mismatch: bool = False,
 ) -> Dict[int, Dict[str, Any]]:
     """汇总每行检查项的通过回执、未完成阻塞项与人工补核结论（verified_ok / not_applicable）。"""
     rr = status_payload.get("review_report") if isinstance(status_payload.get("review_report"), Mapping) else {}
@@ -3831,6 +3938,8 @@ def _collect_checklist_row_evidence_state(
     ) -> None:
         if row == 26:
             field = "partial_notes"
+        elif eff_kind == "final" and row in _FINAL_DIRECT_ROWS and not whole_obligation:
+            field = "partial_notes"  # 关系或规则通过只能作为该行的一部分依据。
         elif row in (_FINAL_TABLE_ROWS if eff_kind == "final" else _REQUIRED_TABLE_ROWS):
             # 空表说明和正文披露只证明各自的子项。三公表的表文核对和预算表内公式
             # 有通过回执时也能证明表存在，因为这些规则必须取到该表的数据。
@@ -3918,7 +4027,7 @@ def _collect_checklist_row_evidence_state(
                     ]
                     best_note = next((n for n in notes if n), "经人工复核判定不适用。")
                     for r_idx in target_rows:
-                        _record_positive(r_idx, "not_applicable_notes", best_note)
+                        _record_positive(r_idx, "not_applicable_notes", best_note, whole_obligation=True)
                 elif decision_values <= {"verified_ok", "not_applicable"}:
                     if req_scopes and decision_values == {"verified_ok"}:
                         compilation_verified_obligations.add(oid.upper())
@@ -3945,7 +4054,8 @@ def _collect_checklist_row_evidence_state(
             if top_dec == "not_applicable":
                 note_txt = str(ob_item.get("note") or ob_item.get("evidence_reference") or "").strip()
                 for r_idx in target_rows:
-                    _record_positive(r_idx, "not_applicable_notes", note_txt or "经人工复核判定不适用。")
+                    _record_positive(r_idx, "not_applicable_notes", note_txt or "经人工复核判定不适用。",
+                                     whole_obligation=True)
             elif top_dec == "verified_ok":
                 note_txt = str(ob_item.get("evidence_reference") or ob_item.get("note") or "").strip()
                 compilation_verified_obligations.add(oid.upper())
@@ -3983,15 +4093,13 @@ def _collect_checklist_row_evidence_state(
     manually_resolved_quantity_fields = set(quantity_proofs)
 
     # 采集显式 check_receipts（检查回执），严格按行汇总通过与阻塞状态（两遍扫描确保未排除 fail 不被覆盖）
-    receipts = rr.get("check_receipts")
-    if not isinstance(receipts, list):
-        receipts = res_meta.get("check_receipts")
-    receipts = receipts if isinstance(receipts, list) else []
+    receipts = _checklist_receipts(status_payload)
 
     blocked_or_failed_receipt_oids: set[str] = set()
     failed_receipt_rows: set[int] = set()
     parsed_receipts: List[Tuple[str, str, str, str, List[int], str, List[str]]] = []
-    quantity_receipts: List[Tuple[Tuple[str, ...], str, str, List[str]]] = []
+    quantity_receipts: List[Tuple[Tuple[str, ...], str, str, List[str], str, bool]] = []
+    quantity_source_pages: Dict[str, set[int]] = {}
     for rc in receipts:
         if not isinstance(rc, Mapping):
             continue
@@ -4000,17 +4108,31 @@ def _collect_checklist_row_evidence_state(
         rc_sub = str(rc.get("sub_check_id") or rc.get("table_name") or rc.get("subject") or "").strip()
         rc_title = str(rc.get("title") or rc.get("checklist_item") or "").strip()
         rc_st = str(rc.get("status") or "").strip().lower()
+        if eff_kind == "final" and rc_oid == _FINAL_AI_OBLIGATION and not (rc.get("blocking") or rc.get("blocks_gate")):
+            continue
         obligation = get_obligation(rc_oid)
         label = rc_title or (obligation.title if obligation else rc_oid) or rc_rule or "检查项"
         issue_refs = [str(ref) for ref in (rc.get("issue_refs") or []) if ref]
         if eff_kind == "final":
+            source_fields: Tuple[str, ...] = ()
             if rc_oid == _FINAL_COUNTS_OBLIGATION and rc_sub.startswith("quantity:"):
-                fields = _QUANTITY_SUBCHECK_FIELDS.get(rc_sub.partition(":")[2], ())
-                if fields:
-                    quantity_receipts.append((fields, rc_st, label, issue_refs))
-                continue
-            if rc_oid == "OBL-SG-DISCLOSURE" and rc_sub.startswith("three_public:reception_quantity:"):
-                quantity_receipts.append((_QUANTITY_ROW_FIELDS[20], rc_st, label, issue_refs))
+                source_fields = _QUANTITY_SUBCHECK_FIELDS.get(rc_sub.partition(":")[2], ())
+            elif rc_oid == "OBL-SG-DISCLOSURE" and rc_sub.startswith("three_public:reception_quantity:"):
+                source_fields = _QUANTITY_ROW_FIELDS[20]
+            if source_fields:
+                sources = [ref for ref in rc.get("disclosure_sources") or () if isinstance(ref, Mapping)]
+                pages = {
+                    ref["page"] for ref in sources if type(ref.get("page")) is int and ref["page"] > 0
+                    and ref.get("note") != "certified_blank_zero"
+                    and (not quantity_pdf_pages or ref["page"] <= quantity_pdf_pages)
+                    and (not ref.get("file_hash") or not status_payload.get("checksum")
+                         or ref["file_hash"] == status_payload["checksum"])
+                }
+                formula = str(rc.get("formula") or "").strip()
+                quantity_receipts.append((source_fields, rc_st, label, issue_refs, formula, bool(pages)))
+                if rc_st in {"pass", "passed", "not_applicable"}:
+                    for count_field in source_fields:
+                        quantity_source_pages.setdefault(count_field, set()).update(pages)
                 continue
         target_rows = _map_obligation_to_checklist_indices(
             rc_oid, rc_title, rule_id=rc_rule, sub_check_id=rc_sub, report_kind=eff_kind, status=rc_st
@@ -4025,7 +4147,9 @@ def _collect_checklist_row_evidence_state(
                 blocked_or_failed_receipt_oids.add(rc_oid)
             for r_idx in target_rows:
                 failed_receipt_rows.add(r_idx)
-                _append_unique(_bucket(r_idx)["unresolved_items"], label)
+                reason = str(rc.get("incomplete_reason") or "").strip()
+                note = f"{label}（{reason}）" if reason and eff_kind == "final" else label
+                _append_unique(_bucket(r_idx)["unresolved_items"], note)
         elif rc_st == "fail":
             all_dismissed = bool(issue_refs) and all(
                 str((decisions_map.get(ref) or {}).get("status") or "").strip().lower() == "no_issue"
@@ -4073,22 +4197,49 @@ def _collect_checklist_row_evidence_state(
                     _record_positive(r_idx, "passed_notes", f"相关预警已人工复核排除（{label}）")
 
     independently_resolved = set(manually_resolved_quantity_fields)
-    for fields, status, _, _ in quantity_receipts:
+    source_facts = quantity_facts or {}
+    for field, fact in source_facts.items():
+        if fact.passed and fact.pages and not source_mismatch:
+            quantity_proofs.setdefault(field, ("pass", fact.detail.rstrip("。")))
+            quantity_source_pages.setdefault(field, set()).update(fact.pages)
+            independently_resolved.add(field)
+
+    for fields, status, _, _, formula, cited in quantity_receipts:
+        if source_mismatch:
+            continue
         if status not in {"pass", "passed", "not_applicable"}:
             continue
         for field in fields:
             if field == "vehicle_stock" and status == "not_applicable":
                 continue
-            quantity_proofs.setdefault(field, ("pass", ""))
+            if field in source_facts:
+                continue
+            if status == "not_applicable":
+                # “不适用”只是回执状态。须写明该分项决算为零或引用对应原文。
+                zero_basis = re.search(
+                    r"(?:决算(?:数)?(?:为|=)|actual\s*==\s*)0(?:\.0+)?(?![\d.])|金额为0不要求数量披露",
+                    _compact_norm(formula), re.IGNORECASE,
+                )
+                if field in nonzero_quantity_expenses or require_quantity_evidence and not (zero_basis or cited):
+                    continue
+                quantity_proofs.setdefault(field, ("pass", formula.rstrip("。") if zero_basis else ""))
+            elif require_quantity_evidence and not cited:
+                continue
+            else:
+                quantity_proofs.setdefault(field, ("pass", ""))
             if len(fields) == 1:
                 independently_resolved.add(field)
 
-    for fields, status, label, refs in quantity_receipts:
+    for fields, status, label, refs, formula, cited in quantity_receipts:
         if status in {"pass", "passed"} or (status == "not_applicable" and "vehicle_stock" not in fields):
             continue
         if set(fields) <= manually_resolved_quantity_fields:
             continue
         if status != "fail" and len(fields) > 1 and set(fields) <= independently_resolved:
+            continue
+        if (status == "fail" and len(fields) == 1 and not refs and not cited
+                and "说明未披露" in formula and fields[0] in source_facts and fields[0] in independently_resolved):
+            # 原件定位到了历史回执漏读的字段。带问题引用的回执及已保存的人工决定仍按原结论处理。
             continue
         if status == "fail" and is_review_done and refs and all(
             (decisions_map.get(ref) or {}).get("status") == "no_issue" for ref in refs
@@ -4098,16 +4249,32 @@ def _collect_checklist_row_evidence_state(
 
     for row, fields in _QUANTITY_ROW_FIELDS.items():
         if not all(field in quantity_proofs for field in fields):
+            if eff_kind == "final" and require_quantity_evidence:
+                missing_labels = {
+                    "overseas_groups": "出国团组数", "overseas_people": "出国人数",
+                    "vehicle_purchase": "公务用车购置数量", "vehicle_stock": "车辆保有量",
+                    "reception_batches": "接待批次", "reception_people": "接待人数",
+                }
+                missing = [missing_labels[field] for field in fields if field not in quantity_proofs]
+                if missing:
+                    _append_unique(_bucket(row)["unresolved_items"], "缺少" + "、".join(missing) + "的本年披露或零发生额依据")
             continue
         proofs = [quantity_proofs[field] for field in fields]
         statuses = {status for status, _ in proofs}
         notes = "；".join(dict.fromkeys(note for _, note in proofs if note))
         if statuses == {"not_applicable"}:
             _record_positive(row, "not_applicable_notes", notes or "经人工复核判定不适用。")
-        elif "verified_ok" in statuses or notes:
+        elif statuses.intersection({"verified_ok", "not_applicable"}):
             _record_positive(row, "verified_ok_notes", notes or "经人工核对该项数量披露。")
         else:
-            _record_positive(row, "passed_notes", "已核对两项数量披露或对应的无发生依据。")
+            detail = "已核对两项数量披露或对应的无发生依据。"
+            _record_positive(row, "passed_notes", detail + (notes + "。" if notes else ""))
+        source_pages = [
+            quantity_source_pages.get(count_field) or (source_facts[count_field].pages if count_field in source_facts else ())
+            for count_field in fields
+        ]
+        if all(source_pages):
+            _bucket(row)["quantity_source_pages"] = sorted({page for pages in source_pages for page in pages or ()})
 
     done_cov_statuses = {"completed", "pass", "passed", "not_applicable", "fail"}
     passed_cov_statuses = {"completed", "pass", "passed"}
@@ -4123,13 +4290,17 @@ def _collect_checklist_row_evidence_state(
         st = str(inst.get("status") or "").strip().lower()
         is_blocking = bool(inst.get("blocking"))
         title = str(inst.get("title") or oid or "未完成检查项").strip()
+        if eff_kind == "final" and oid == _FINAL_AI_OBLIGATION and not (is_blocking or inst.get("blocks_gate")):
+            continue
         target_rows = _map_obligation_to_checklist_indices(
             oid, title, rule_id=inst_rule, report_kind=eff_kind, status=st
         )
 
         if is_blocking or (st and st not in done_cov_statuses):
             for r_idx in target_rows:
-                _append_unique(_bucket(r_idx)["unresolved_items"], title)
+                reason = str(inst.get("incomplete_reason") or inst.get("detail") or inst.get("reason") or "").strip()
+                note = f"{title}（{reason}）" if reason and eff_kind == "final" else title
+                _append_unique(_bucket(r_idx)["unresolved_items"], note)
         elif st == "not_applicable":
             na_reason = str(inst.get("reason") or inst.get("incomplete_reason") or "").strip()
             for r_idx in target_rows:
@@ -4149,15 +4320,18 @@ def _collect_checklist_row_evidence_state(
                     rule=inst_rule.upper() if st in {"pass", "passed"} else "",
                 )
 
+    compilation_missing = []
     for oid in _COMPILATION_OBLIGATIONS:
         if oid in compilation_verified_obligations:
             continue
         obligation = get_obligation(oid)
         checkers = obligation.checkers_for(eff_kind) if obligation else ()
         if not checkers or not compilation_passed_rules.issuperset(checkers):
-            break
-    else:
+            compilation_missing.append(obligation.title if obligation else oid)
+    if not compilation_missing:
         _bucket(26)["passed_notes"].append("已核对封面、目录、正文结构及文字数字规范。")
+    elif eff_kind == "final":
+        _bucket(26)["compilation_missing"] = compilation_missing
 
     return row_state
 
@@ -4174,6 +4348,19 @@ def _is_review_completed(status_payload: Mapping[str, Any]) -> bool:
     return ob_session_status == "completed" or top_review_completed
 
 
+def _final_ai_scope_note(status_payload: Mapping[str, Any]) -> str:
+    meta = _mapping(_mapping(status_payload.get("result")).get("meta"))
+    execution = _mapping(meta.get("ai_execution"))
+    state = execution.get("state")
+    if state == "not_requested" or execution.get("requested") is False or status_payload.get("use_ai_assist") is False:
+        return "本次未启用 AI 语义复核。"
+    if state in {"completed", "succeeded", "success"}:
+        return "本次已执行 AI 语义复核。"
+    if state:
+        return "AI 语义复核未完整执行。"
+    return "历史记录未注明 AI 语义复核执行状态。"
+
+
 def build_customer_xlsx_bytes(
     job_id: str,
     status_payload: Mapping[str, Any],
@@ -4183,6 +4370,7 @@ def build_customer_xlsx_bytes(
     published_at: Optional[str] = None,
     calendar_path: Optional[Path] = None,
     version_tag: Optional[str] = None,
+    prior_upload_root: Optional[Path] = None,
 ) -> Tuple[bytes, str, ExportContext, List[Dict[str, Any]]]:
     """生成 V4 单文件双 Sheet《公开检查报告》并返回 (xlsx_bytes, filename, ctx, cards)。"""
     ctx = resolve_export_context(
@@ -4193,6 +4381,16 @@ def build_customer_xlsx_bytes(
         calendar_path=calendar_path,
         version_tag=version_tag,
     )
+    source_mismatch = False
+    file_hash = ""
+    expected_hash = expected_export_pdf_sha256(status_payload)
+    final_report = ctx.report_kind == "final"
+    if (final_report or expected_hash) and source_pdf_path and source_pdf_path.is_file():
+        with source_pdf_path.open("rb") as original:
+            file_hash = hashlib.file_digest(original, "sha256").hexdigest()
+        source_mismatch = bool(expected_hash and expected_hash != file_hash)
+        if source_mismatch:
+            source_pdf_path = None  # 错版原件不得用于截图或任何达标页码。
     cards = collect_customer_cards(status_payload, ctx)
     populate_card_screenshots(cards, source_pdf_path, ctx)
 
@@ -4448,10 +4646,93 @@ def build_customer_xlsx_bytes(
         return serialize_xlsx_bytes([ws_s1, ws_s2], reg), ctx.filename_for("xlsx"), ctx, cards
 
     source_pdf_available = bool(source_pdf_path and source_pdf_path.exists())
-    pdf_hits = _scan_pdf_evidence_pages(source_pdf_path)
+    final_body_pages: List[str] = []
+    final_source = None
+    pdf_hits = _scan_pdf_evidence_pages(
+        source_pdf_path,
+        body_pages=final_body_pages if final_report else None,
+        fiscal_year=ctx.fiscal_year if final_report else None,
+    )
+    if final_body_pages:
+        prior_lookup: Optional[PriorLookup] = None
+        prior_amounts: Optional[ThreePublicAmounts] = None
+        prior_source_label = ""
+        prior_org_name = ""
+        upload_root = prior_upload_root or (
+            source_pdf_path.parent.parent
+            if source_pdf_path is not None and source_pdf_path.parent.name == job_id
+            else None
+        )
+        if upload_root is not None and ctx.fiscal_year is not None:
+            org_id = str(status_payload.get("organization_id") or "").strip()
+            if not org_id and source_pdf_path is not None:
+                job_meta_path = source_pdf_path.parent / "job_meta.json"
+                if job_meta_path.is_file():
+                    try:
+                        org_id = str(json.loads(job_meta_path.read_text(encoding="utf-8")).get("organization_id") or "").strip()
+                    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                        org_id = ""
+            prior_lookup = find_prior_final_source(
+                upload_root,
+                current_job_id=job_id,
+                organization_id=org_id,
+                organization_name=ctx.org_name,
+                fiscal_year=ctx.fiscal_year,
+                department=ctx.subject_level == "department",
+            )
+            if prior_lookup.source is not None:
+                prior_src = prior_lookup.source
+                prior_org_name = prior_src.organization_name
+                try:
+                    prior_pages: List[str] = []
+                    prior_hits = _scan_pdf_evidence_pages(
+                        prior_src.pdf_path,
+                        body_pages=prior_pages,
+                        fiscal_year=prior_src.fiscal_year,
+                    )
+                    with pymupdf.open(prior_src.pdf_path) as prior_doc:
+                        prior_amounts = collect_three_public_baseline(
+                            prior_doc,
+                            prior_pages,
+                            prior_hits,
+                            year=prior_src.fiscal_year,
+                            table_key=lambda title, fy=prior_src.fiscal_year: _final_table_key_for_heading(title, fy),
+                            any_table_key=_final_table_key_for_heading,
+                            source_label=f"上年原件《{prior_src.pdf_path.name}》",
+                        )
+                    pg = _fmt_page_range(list(prior_amounts.pages))
+                    prior_source_label = (
+                        f"上年原件《{prior_src.pdf_path.name}》{pg}" if pg else f"上年原件《{prior_src.pdf_path.name}》"
+                    )
+                except Exception as exc:
+                    logger.warning("Failed to collect prior-year three-public baseline from %s: %s", prior_src.pdf_path, exc)
+                    prior_amounts = None
+                    prior_org_name = ""
+                    prior_lookup = PriorLookup(None, "上年原件未能读取")
+
+        with pymupdf.open(source_pdf_path) as doc:
+            final_source = collect_final_source_evidence(
+                doc, final_body_pages, pdf_hits, _checklist_receipts(status_payload),
+                department=ctx.subject_level == "department", year=ctx.fiscal_year, file_hash=file_hash,
+                table_key=lambda title: _final_table_key_for_heading(title, ctx.fiscal_year),
+                any_table_key=_final_table_key_for_heading,
+                read_quantity_fields=lambda text: _quantity_text_fields(
+                    text, set(), fiscal_year=ctx.fiscal_year, allow_review_confirmation=False,
+                ).fields,
+                prior=prior_amounts,
+                prior_gap=prior_lookup.gap if prior_lookup else "",
+                prior_source_label=prior_source_label,
+                current_org_name=ctx.org_name,
+                prior_org_name=prior_org_name,
+            )
+    ai_scope_note = _final_ai_scope_note(status_payload) if final_report else ""
     template_rows, group_spans = _checklist_template(ctx)
     row_evidence = _collect_checklist_row_evidence_state(
         status_payload, report_kind=ctx.report_kind, fiscal_year=ctx.fiscal_year,
+        quantity_facts=final_source.quantity_fields if final_source else None,
+        nonzero_quantity_expenses=final_source.nonzero_quantity_expenses if final_source else frozenset(),
+        require_quantity_evidence=bool(final_source or source_mismatch),
+        quantity_pdf_pages=len(final_body_pages), source_mismatch=source_mismatch,
     )
 
     row_to_cards: Dict[int, List[Dict[str, Any]]] = {}
@@ -4472,8 +4753,15 @@ def build_customer_xlsx_bytes(
         not_applicable_notes = ev_state.get("not_applicable_notes") or []
         passed_notes = ev_state.get("passed_notes") or []
         partial_notes = ev_state.get("partial_notes") or []
+        original_evidence = final_source.rows.get(idx) if final_source else None
 
         pg_str = _fmt_page_range(pdf_hits.get(ev_key, [])) if ev_key else ""
+        quantity_page_note = _fmt_page_range(ev_state.get("quantity_source_pages") or [])
+        final_table = final_report and idx in _FINAL_TABLE_ROWS
+        if final_table:
+            # 只用同版原表的页码。目录或标题命中不作为表体位置。
+            table_pages = final_source.table_pages.get(ev_key, []) if final_source else []
+            pg_str = _fmt_page_range(table_pages)
 
         if idx == 27:  # 第 28 项：公开及时性
             st_txt = ctx.timeliness_status
@@ -4482,12 +4770,15 @@ def build_customer_xlsx_bytes(
         elif any(lc.get("kind") == "issue" for lc in linked_cards):
             fail_cnt += 1
             st_txt = "否"
+            relevant_cards = (
+                [lc for lc in linked_cards if lc.get("kind") == "issue"] if final_report else linked_cards
+            )
             summaries = []
-            for lc in linked_cards[:3]:
+            for lc in relevant_cards[:3]:
                 summaries.append(f"【{lc['id']}】{lc['title']}")
-            if len(linked_cards) > 3:
-                summaries.append(f"等共 {len(linked_cards)} 项问题")
-            first_cid = linked_cards[0]["id"]
+            if len(relevant_cards) > 3:
+                summaries.append(f"等共 {len(relevant_cards)} 项问题")
+            first_cid = relevant_cards[0]["id"]
             desc_txt = "；".join(summaries) + f"。→ 点击定位 {first_cid}"
             link_cid = first_cid
         elif linked_cards:
@@ -4512,6 +4803,37 @@ def build_customer_xlsx_bytes(
             else:
                 desc_txt = f"存在未完成自动核对且尚无人工结论的检查项：{summary}，待人工复核。"
             link_cid = None
+        elif final_report and idx in _FINAL_DIRECT_ROWS and not verified_ok_notes and not not_applicable_notes:
+            link_cid = None
+            if original_evidence and original_evidence.passed:
+                ok_cnt += 1
+                st_txt = "是"
+                desc_txt = f"{_fmt_page_range(original_evidence.pages)}，{original_evidence.detail}"
+            else:
+                pending_cnt += 1
+                st_txt = "待复核"
+                desc_txt = (
+                    original_evidence.detail if original_evidence else
+                    "原件与当前材料版本的哈希不一致，缺少同版本原文依据。" if source_mismatch else
+                    "缺少同版本原件 PDF，无法核对本项正文或原表。"
+                )
+                if original_evidence and original_evidence.pages:
+                    desc_txt = f"{_fmt_page_range(original_evidence.pages)}，{desc_txt}"
+        elif final_table and not verified_ok_notes:
+            link_cid = None
+            if pg_str:
+                ok_cnt += 1
+                st_txt = "是"
+                desc_txt = f"{pg_str}，{pass_fallback}"
+            else:
+                pending_cnt += 1
+                st_txt = "待复核"
+                if source_mismatch:
+                    desc_txt = "原件与当前材料版本的哈希不一致，缺少同版本原表。"
+                else:
+                    title_pages = _fmt_page_range(pdf_hits.get(ev_key, []))
+                    desc_txt = (f"{title_pages}仅定位到相应表名，" if title_pages else "")
+                    desc_txt += "缺少原件实际表体及可辨认的决算金额列或空表字段，待核对表格是否列示。"
         elif not_applicable_notes and not verified_ok_notes and not passed_notes:
             na_cnt += 1
             st_txt = "不适用"
@@ -4527,7 +4849,7 @@ def build_customer_xlsx_bytes(
             elif verified_ok_notes:
                 desc_txt = f"人工核对确认：{verified_ok_notes[0]}"
             elif ctx.report_kind == "final" and idx in (18, 19, 20):
-                desc_txt = passed_notes[0]
+                desc_txt = f"{quantity_page_note}，{passed_notes[0]}" if quantity_page_note else passed_notes[0]
             else:
                 desc_txt = f"{passed_notes[0]}（{pass_fallback}）" if pass_fallback else passed_notes[0]
             link_cid = None
@@ -4535,7 +4857,11 @@ def build_customer_xlsx_bytes(
             # 关键词/页码命中仅用于定位展示；缺少对应检查回执或人工确认时一律待复核
             pending_cnt += 1
             st_txt = "待复核"
-            if idx == 26 and partial_notes:
+            if idx == 26 and final_report and ev_state.get("compilation_missing"):
+                missing = ev_state["compilation_missing"]
+                desc_txt = "缺少必查项核验依据：" + "；".join(missing[:3])
+                desc_txt += f"等 {len(missing)} 项。" if len(missing) > 3 else "。"
+            elif idx == 26 and partial_notes:
                 desc_txt = "缺少封面、目录、正文结构或文字数字规范的完整核验依据，待人工复核。"
             elif idx in _REQUIRED_TABLE_ROWS and partial_notes:
                 desc_txt = "请人工核对原件是否包含该表。"
@@ -4551,12 +4877,20 @@ def build_customer_xlsx_bytes(
                 desc_txt = "缺少对应检查回执或人工复核结论，待人工复核。"
             link_cid = None
 
-        if partial_notes and (st_txt == "待复核" or idx in _REQUIRED_TABLE_ROWS and st_txt == "是"):
+        if partial_notes and (st_txt == "待复核" and not (final_report and idx in _FINAL_DIRECT_ROWS)
+                              or not final_report and idx in _REQUIRED_TABLE_ROWS and st_txt == "是"):
             desc_txt += " " + "；".join(partial_notes[:2])
             if len(partial_notes) > 2:
                 desc_txt += f"等 {len(partial_notes)} 项。"
-        if idx == 26:
+        if idx == 26 and final_report:
+            if st_txt == "是" and final_body_pages and final_body_pages[0]:
+                desc_txt = "封面见第 1 页。" + desc_txt
+            desc_txt += " " + ai_scope_note
+            ws_s2.row_heights[rr] = max(72, min(150, (len(desc_txt) // 37 + 1) * 15))
+        elif idx == 26:
             ws_s2.row_heights[rr] = 72
+        elif final_report and idx in _FINAL_DIRECT_ROWS and len(desc_txt) > 80:
+            ws_s2.row_heights[rr] = min(120, (len(desc_txt) // 37 + 1) * 15)
         elif st_txt in ("否", "待复核", "不适用", "") or len(desc_txt) > 40 or len(item_txt) > 28:
             ws_s2.row_heights[rr] = 42
         else:
@@ -4695,6 +5029,11 @@ def build_customer_clean_pdf_bytes(
     cards = collect_customer_cards(status_payload, ctx)
     if not source_pdf_path or not source_pdf_path.exists():
         raise FileNotFoundError(f"source pdf not found for job {job_id}")
+    expected_hash = expected_export_pdf_sha256(status_payload)
+    if expected_hash:
+        with source_pdf_path.open("rb") as original:
+            if hashlib.file_digest(original, "sha256").hexdigest() != expected_hash:
+                raise ValueError(f"original PDF checksum mismatch for job {job_id}")
 
     src = pymupdf.open(str(source_pdf_path))
     out = pymupdf.open()
@@ -4909,6 +5248,7 @@ def build_customer_dual_artifacts(
     published_at: Optional[str] = None,
     calendar_path: Optional[Path] = None,
     version_tag: Optional[str] = None,
+    prior_upload_root: Optional[Path] = None,
 ) -> Tuple[bytes, str, bytes, str, ExportContext]:
     """生成单份材料配套的 (xlsx_bytes, xlsx_name, pdf_bytes, pdf_name, ctx)。"""
     if not source_pdf_path or not source_pdf_path.exists():
@@ -4921,6 +5261,7 @@ def build_customer_dual_artifacts(
         published_at=published_at,
         calendar_path=calendar_path,
         version_tag=version_tag,
+        prior_upload_root=prior_upload_root,
     )
     pdf_bytes, pdf_name = build_customer_clean_pdf_bytes(
         job_id,
@@ -4945,6 +5286,7 @@ def build_customer_bundle_zip_bytes(
     published_at: Optional[str] = None,
     calendar_path: Optional[Path] = None,
     version_tag: Optional[str] = None,
+    prior_upload_root: Optional[Path] = None,
 ) -> Tuple[bytes, str]:
     """将单份材料的《公开检查报告.xlsx》与《_红框定位.pdf》打包为 .zip 字节流。"""
     xlsx_bytes, xlsx_name, pdf_bytes, pdf_name, ctx = build_customer_dual_artifacts(
@@ -4955,6 +5297,7 @@ def build_customer_bundle_zip_bytes(
         published_at=published_at,
         calendar_path=calendar_path,
         version_tag=version_tag,
+        prior_upload_root=prior_upload_root,
     )
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as archive:

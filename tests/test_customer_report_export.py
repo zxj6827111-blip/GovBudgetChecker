@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import zipfile
@@ -38,6 +39,16 @@ def _create_sample_pdf(path: Path, pages_lines: List[List[str]], *, fontname: st
         doc.save(path)
     finally:
         doc.close()
+
+
+def _draw_sample_table(page: Any, rows: list[list[str]], *, top: int = 140, column_width: int = 76) -> None:
+    fitz = pytest.importorskip("pymupdf")
+    for row_index, row in enumerate(rows):
+        for col_index, text in enumerate(row):
+            x, y = 30 + col_index * column_width, top + row_index * 23
+            page.draw_rect(fitz.Rect(x, y, x + column_width, y + 23), width=0.5)
+            fontsize = min(6.2, (column_width - 6) / max(len(text), 1))
+            page.insert_text((x + 3, y + 15), text, fontsize=fontsize, fontname="china-s")
 
 
 def _read_xlsx_sheets(xlsx_bytes: bytes) -> Dict[str, object]:
@@ -1303,9 +1314,9 @@ def test_checklist_marks_missing_evidence_or_uncovered_as_pending_and_na(tmp_pat
     parsed_mixed = _read_xlsx_sheets(mixed_xlsx)
     assert "<x:b/>" not in parsed_mixed["styles_xml"]
     s2_mixed = parsed_mixed["sheets"]["公开情况检查表"]
-    # 主要职责有直接完成回执。收支总表只有表文义务的完成状态，存在性待复核。
-    assert s2_mixed["cells"]["D6"] == "是"
-    assert "第 1 页" in s2_mixed["cells"]["E6"]
+    # 主要职责只有标题，收支总表只有相关表文义务的完成状态。
+    assert s2_mixed["cells"]["D6"] == "待复核"
+    assert "具体职责内容" in s2_mixed["cells"]["E6"]
     assert s2_mixed["cells"]["D10"] == "待复核"
     assert "第 2 页" in s2_mixed["cells"]["E10"]
     # Row 5 (D11 收入决算表): PDF hit exists, BUT OBL-TXT-T2 is unresolved blocking -> "待复核"
@@ -1465,7 +1476,7 @@ def test_toc_and_table_name_mention_never_pass_san_gong_checklist_rows(tmp_path:
         assert s2["cells"][f"D{row_num}"] == "待复核", (row_num, s2["cells"][f"D{row_num}"], s2["cells"][f"E{row_num}"])
         assert "第 1 页" not in s2["cells"][f"E{row_num}"]
 
-    # 仅给 OBL-TXT-T7 通过回执时：只有第 20 行（是否有三公表）为“是”，第 21–26 行仍为“待复核”
+    # OBL-TXT-T7 整体通过回执也不能用目录内容证明表格是否列示。
     with_t7_receipt = {
         **base_payload,
         "review_report": {
@@ -1484,8 +1495,8 @@ def test_toc_and_table_name_mention_never_pass_san_gong_checklist_rows(tmp_path:
         "job-toc-sangong", with_t7_receipt, source_pdf_path=toc_pdf
     )
     s2_t7 = _read_xlsx_sheets(xlsx_t7)["sheets"]["公开情况检查表"]
-    assert s2_t7["cells"]["D20"] == "是"
-    for row_num in range(21, 27):
+    assert "实际表体" in s2_t7["cells"]["E20"]
+    for row_num in range(20, 27):
         assert s2_t7["cells"][f"D{row_num}"] == "待复核", (row_num, s2_t7["cells"][f"D{row_num}"])
 
 
@@ -1610,11 +1621,28 @@ def test_final_checklist_answers_each_disclosure_question(tmp_path: Path) -> Non
     pdf_path = tmp_path / "disclosure.pdf"
     _create_sample_pdf(pdf_path, [
         ["一、收入支出决算总表", "三、支出决算表", "四、财政拨款收入支出决算总表"],
-        ["支出决算表", "本年支出 11.54 万元"],
-        ["财政拨款收入支出决算总表", "本年支出 11.54 万元"],
-        ["财政拨款“三公”经费支出决算表", "公务用车运行维护费 11.54 万元"],
+        ["支出决算表"],
+        ["财政拨款收入支出决算总表"],
+        ["财政拨款“三公”经费支出决算表"],
         ["三公经费情况说明", "公务用车运行维护费 12.77 万元。公务接待0批次、0人次。"],
     ], fontname="china-s")
+    fitz = pytest.importorskip("pymupdf")
+    with fitz.open(pdf_path) as doc:
+        _draw_sample_table(doc[1], [
+            ["科目编码", "科目名称", "本年支出合计", "基本支出", "项目支出"],
+            ["合计", "", "11.54", "11.54", ""],
+            ["201", "一般公共服务支出", "11.54", "11.54", ""],
+        ])
+        _draw_sample_table(doc[2], [
+            ["收入", "", "支出", "", "", "", ""],
+            ["项目", "决算数", "项目", "合计", "一般公共预算财政拨款", "政府性基金预算财政拨款", "国有资本经营预算财政拨款"],
+            ["财政拨款收入", "11.54", "本年支出", "11.54", "11.54", "", ""],
+        ])
+        _draw_sample_table(doc[3], [
+            ["因公出国", "公务用车运行维护费", "公务接待费", "预算数", "决算数"],
+            ["0.00", "11.54", "0.00", "11.54", "11.54"],
+        ])
+        doc.saveIncr()
     issues: list[dict[str, Any]] = [
         {"id": "amount", "rule_id": "V33-224", "title": "公务用车运行维护费表文不一致",
          "obligation_ids": ["OBL-TXT-T7", "OBL-SG-TABLE-TEXT"]},
@@ -1663,7 +1691,8 @@ def test_final_checklist_answers_each_disclosure_question(tmp_path: Path) -> Non
         return parsed["sheets"]["公开情况检查表"]["cells"]
 
     cells = read_cells()
-    assert cells["D18"] == cells["D20"] == cells["D26"] == "是"
+    assert cells["D18"] == "待复核"
+    assert cells["D20"] == cells["D26"] == "是"
     assert cells["D21"] == cells["D23"] == cells["D24"] == cells["D25"] == cells["D29"] == "待复核"
     assert cells["D32"] == "否"
     assert "第 2 页" in cells["E12"] and "第 1 页" not in cells["E12"] and "第 3 页" not in cells["E12"]
@@ -2410,10 +2439,11 @@ def test_amount_search_rejects_partial_substring_of_larger_number(tmp_path: Path
         assert _collect_item_anchors(check_doc, item) == []
 
 
-def test_historical_export_preserves_frozen_confirmed_findings_after_later_redecision(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("export_case", ["historical", "current", "current_without_workflow", "current_no_confirmed"])
+def test_final_export_uses_completed_findings_without_a_grouping_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, export_case: str,
 ) -> None:
-    """[P1-3] 历史会话导出必须按完成时点冻结的 confirmed_findings 恢复问题集合，不受后续重判 no_issue 影响。"""
+    """旧决算办结会话的确认清单应同时覆盖当前及历史下载，并允许恢复缺少工作流镜像的报告。"""
     import asyncio
     from api import material_access
     from api.routes import reports as reports_route
@@ -2422,6 +2452,7 @@ def test_historical_export_preserves_frozen_confirmed_findings_after_later_redec
         issue_workflow_store,
         review_lifecycle_service,
         review_obligation_store,
+        review_session_store,
     )
     from src.services.material_detail_query_service import MaterialDetailQueryService
 
@@ -2490,7 +2521,26 @@ def test_historical_export_preserves_frozen_confirmed_findings_after_later_redec
                 "revision": 2,
             },
         ]
+        if export_case == "current_without_workflow":
+            st["decision_events"] = []
         issue_workflow_store._write_state(st)
+
+    session = {
+        "review_session_id": "sess-hist-1",
+        "slot_id": "slot-hist",
+        "document_version_id": 201,
+        "analysis_job_uuid": "job-hist-freeze",
+        "analysis_basis_token": "job-hist-freeze:1",
+        "status": "invalidated" if export_case == "historical" else "completed",
+        "completed_by": "reviewer1",
+        "completed_at": "2026-11-01T10:30:00Z",
+        "review_result": {
+            "confirmed_findings": [] if export_case == "current_no_confirmed" else [
+                {"issue_id": "f-hist-1", "title": "表间支出合计不一致", "severity": "high", "source": "rule"},
+            ],
+            "material_source": {"source_url": "https://example.org/v1.pdf", "published_at": "2026-08-10"},
+        },
+    }
 
     async def fake_read_db(job_uuid: str, revision_id=None):
         return dict(base_result)
@@ -2512,30 +2562,7 @@ def test_historical_export_preserves_frozen_confirmed_findings_after_later_redec
             if "FROM fiscal_document_versions" in sql:
                 return {"id": 201, "version_number": 1, "slot_id": "slot-multi"}
             if "FROM review_sessions" in sql:
-                return {
-                    "review_session_id": "sess-hist-1",
-                    "slot_id": "slot-hist",
-                    "document_version_id": 201,
-                    "analysis_job_uuid": "job-hist-freeze",
-                    "analysis_basis_token": "job-hist-freeze:1",
-                    "status": "invalidated",
-                    "completed_by": "reviewer1",
-                    "completed_at": "2026-11-01T10:30:00Z",
-                    "review_result": {
-                        "confirmed_findings": [
-                            {
-                                "issue_id": "f-hist-1",
-                                "title": "表间支出合计不一致",
-                                "severity": "high",
-                                "source": "rule",
-                            }
-                        ],
-                        "material_source": {
-                            "source_url": "https://example.org/v1.pdf",
-                            "published_at": "2026-08-10",
-                        },
-                    },
-                }
+                return session
             return None
 
     async def fake_with_conn(cb):
@@ -2544,18 +2571,19 @@ def test_historical_export_preserves_frozen_confirmed_findings_after_later_redec
     async def fake_load_review_by_job(_conn, _job_uuid):
         from types import SimpleNamespace
 
+        current = export_case != "historical"
         return SimpleNamespace(
             review_context=SimpleNamespace(available=True),
             review=SimpleNamespace(
                 model_dump=lambda **_kw: {
                     "slot_id": "slot-hist",
                     "current_analysis": {
-                        "job_uuid": "job-hist-other",
-                        "analysis_revision": 2,
-                        "document_version_id": 202,
-                        "analysis_basis_token": "job-hist-other:2",
+                        "job_uuid": "job-hist-freeze" if current else "job-hist-other",
+                        "analysis_revision": 1 if current else 2,
+                        "document_version_id": 201 if current else 202,
+                        "analysis_basis_token": "job-hist-freeze:1" if current else "job-hist-other:2",
                     },
-                    "current_session": None,
+                    "current_session": session if current else None,
                     "history": [],
                     "obligation_review": {"available": True, "items": []},
                 }
@@ -2574,6 +2602,11 @@ def test_historical_export_preserves_frozen_confirmed_findings_after_later_redec
     monkeypatch.setattr(MaterialDetailQueryService, "load_slot_row", fake_load_slot_row)
     monkeypatch.setattr(review_obligation_store, "list_session_decisions", fake_list_decisions)
 
+    async def fake_get_session(_conn, _session_id):
+        return session
+
+    monkeypatch.setattr(review_session_store, "get_session_by_id", fake_get_session)
+
     hydrated = asyncio.run(
         reports_route._load_customer_export_payload("job-hist-freeze", {"username": "admin", "is_admin": True})
     )
@@ -2586,10 +2619,16 @@ def test_historical_export_preserves_frozen_confirmed_findings_after_later_redec
         "job-hist-freeze", hydrated, source_pdf_path=jdir / "source.pdf", calendar_path=cal_file,
         source_url="https://example.org/v2.pdf", published_at="2026-08-31",
     )
-    assert len(cards) == 1
-    assert cards[0]["title"] == "表间支出合计不一致"
-    assert "T1历史确认意见" in cards[0]["advice"]
-    cells = _read_xlsx_sheets(xlsx)["sheets"]["公开情况检查表"]["cells"]
+    sheet = _read_xlsx_sheets(xlsx)["sheets"]["公开情况检查表"]
+    cells = sheet["cells"]
+    if export_case == "current_no_confirmed":
+        assert not cards and cells["D32"] != "否"
+    else:
+        assert len(cards) == 1 and cards[0]["title"] == "表间支出合计不一致"
+        assert cells["D32"] == "否" and "表间支出合计不一致" in cells["E32"]
+        assert any(link["ref"] == "E32" for link in sheet["hyperlinks"])
+        if export_case != "current_without_workflow":
+            assert "T1历史确认意见" in cards[0]["advice"]
     assert "2026年8月10日" in cells["A2"]
     assert "https://example.org/v1.pdf" in cells["A3"]
     assert cells["D33"] == "是"
@@ -2772,6 +2811,22 @@ def test_compilation_row_accepts_complete_receipts_with_human_followup(tmp_path:
         "evidence_reference": "逐项核对目录与正文标题",
     }]}
     assert cells()["D32"] == "是"
+    if kind == "final":
+        payload["use_ai_assist"] = False
+        instance = {
+            "obligation_id": "OBL-AI-SEMANTIC-REVIEW",
+            "status": "ai_not_run",
+            "detail": "本次未运行",
+            "blocks_gate": False,
+        }
+        review["obligation_coverage"] = {"instances": [instance]}
+        assert cells()["D32"] == "是"
+        assert "未启用 AI 语义复核" in cells()["E32"]
+        instance["blocks_gate"] = True
+        payload["use_ai_assist"] = True
+        assert cells()["D32"] == "待复核"
+        assert "本次未运行" in cells()["E32"]
+        review.pop("obligation_coverage")
 
     oid = "OBL-STRUCT-TOC-ALIGN"
     scoped = {"grp:contents-2": {"decision": "verified_ok", "evidence_reference": "第2页目录逐项核对通过"}}
@@ -2785,6 +2840,958 @@ def test_compilation_row_accepts_complete_receipts_with_human_followup(tmp_path:
     assert cells()["D32"] == "待复核"
     scoped["grp:contents-3"] = {"decision": "verified_ok", "evidence_reference": "第3页目录逐项核对通过"}
     assert cells()["D32"] == "是"
+
+
+def test_final_disclosure_distinguishes_comparison_basis_and_certified_blank_cells(tmp_path: Path) -> None:
+    import hashlib
+
+    pdf = tmp_path / "declared_zero.pdf"
+    _create_sample_pdf(pdf, [
+        ["财政拨款“三公”经费支出决算表", "单位：万元"],
+        ["七、财政拨款“三公”经费支出决算情况说明",
+         "2025年度“三公”经费支出决算数与本年预算数持平。",
+         "2025年度“三公”经费支出决算数与2023年度持平。",
+         "本单位2025年度无“三公”经费财政拨款支出。"],
+    ], fontname="china-s")
+    fitz = pytest.importorskip("pymupdf")
+    with fitz.open(pdf) as doc:
+        page = doc[0]
+        _draw_sample_table(page, [
+            ["合计", "", "因公出国（境）费", "", "公务用车", "", "", "", "", "", "公务接待费", ""],
+            ["", "", "", "", "小计", "", "公务用车购置费", "", "公务用车运行维护费", "", "", ""],
+            ["预算数", "决算数"] * 6,
+            [""] * 12,
+        ], column_width=45)
+        page.insert_text((30, 254), "说明：本表无数据。", fontname="china-s")
+        doc.saveIncr()
+    file_hash = hashlib.sha256(pdf.read_bytes()).hexdigest()
+    observations = [
+        {
+            "indicator": field, "budget_stage": "决算", "physical_page": 1,
+            "file_hash": file_hash, "presence": "blank", "raw_text": "",
+            "table_code": "FIN_07_three_public", "subject_code": "total",
+            "basis": "verified_native_grid_blank_with_scoped_convention",
+            "convention": {"approved": True},
+        }
+        for field in ("vehicle_purchase", "vehicle_operation")
+    ]
+    payload = {
+        "status": "done", "review_status": "completed", "report_kind": "final", "fiscal_year": 2025,
+        "checksum": file_hash,
+        "review_report": {"check_receipts": [
+            {"obligation_id": "OBL-SG-YOY", "rule_id": "V33-245", "status": "pass"},
+            {"obligation_id": "OBL-SG-TABLE-TEXT", "rule_id": "V33-108", "status": "not_applicable",
+             "sub_check_id": "three_public:explicit_empty", "cell_observations": observations},
+        ]},
+    }
+
+    def cells():
+        xlsx, *_ = build_customer_xlsx_bytes("declared-zero", payload, source_pdf_path=pdf)
+        return _read_xlsx_sheets(xlsx)["sheets"]["公开情况检查表"]["cells"]
+
+    checked = cells()
+    assert checked["D21"] == "待复核"
+    assert "本年预算" in checked["E21"] and "上年决算" in checked["E21"]
+    assert checked["D23"] == "是"
+    assert "第 1–2 页" in checked["E23"] and "无发生额" in checked["E23"]
+
+    observations[1]["presence"] = "unobserved"
+    checked = cells()
+    assert checked["D23"] == "待复核"
+    assert "运行维护费原表金额格未能确认" in checked["E23"]
+
+    payload["checksum"] = "0" * 64
+    checked = cells()
+    assert checked["D23"] == "待复核"
+    assert "版本的哈希不一致" in checked["E23"]
+
+
+def test_final_checklist_requires_table_body_and_current_actual_evidence(tmp_path: Path) -> None:
+    pdf = tmp_path / "2025年度部门决算.pdf"
+    _create_sample_pdf(pdf, [
+        ["二、部门决算单位构成", "部门决算包括本级，但不包括所属单位决算。"],
+        ["收入决算表", "说明中使用决算数与预算数进行比较。"],
+        ["十、预算绩效管理情况", "编报绩效目标的2024年度项目3个，涉及预算金额20.00万元。",
+         "十一、其他重要事项的情况说明",
+         "（一）机关运行经费支出情况", "上年度无机关运行经费支出。本年度数据尚未核实。",
+         "（二）政府采购支出情况", "本年政府采购支出预算为20.00万元，实际执行数据待核。",
+         "（三）国有资产占有使用情况说明", "截至2024年12月31日，本单位共有车辆3辆。"],
+    ], fontname="china-s")
+    payload = {
+        "status": "done", "report_kind": "final", "fiscal_year": 2025, "review_status": "completed",
+        "review_report": {"check_receipts": [
+            {"obligation_id": "OBL-STRUCT-NINE-TABLES", "rule_id": "V33-002", "status": "pass"},
+        ]},
+    }
+    xlsx, *_ = build_customer_xlsx_bytes("current-actual", payload, source_pdf_path=pdf)
+    cells = _read_xlsx_sheets(xlsx)["sheets"]["公开情况检查表"]["cells"]
+    assert all(cells[f"D{row}"] == "待复核" for row in (8, 11, 28, 29, 30, 31))
+    assert "实际表体" in cells["E11"]
+
+    # 早期快照可能留有文字占位，须仍可输出并说明缺少核验回执。
+    xlsx, *_ = build_customer_xlsx_bytes(
+        "legacy-scalar", {**payload, "review_report": "旧版未记录", "result": {"meta": "旧版未记录"}},
+        source_pdf_path=pdf,
+    )
+    cells = _read_xlsx_sheets(xlsx)["sheets"]["公开情况检查表"]["cells"]
+    assert cells["D32"] == "待复核"
+
+
+@pytest.mark.parametrize(("row", "heading", "lines", "state", "evidence", "exclude"), [
+    (8, "二、部门决算单位构成", [
+        "从单位构成看，部门决算包括测试局本级决算。",
+        "纳入测试局2025年度部门决算编制范围的单位包括：",
+        "序号 单位名称 备注", "1 测试局（本级）", "2 测试局执法大队 决算不单列，并入本级。",
+    ], "是", "所属单位", ""),
+    (8, "二、部门决算单位构成", [
+        "本部门无所属单位，2025年度部门决算仅包括本级决算。",
+    ], "是", "仅含本级", ""),
+    (8, "二、部门决算单位构成", [
+        "未纳入测试局2025年度部门决算编制范围的单位包括：",
+        "序号 单位名称 备注", "1 测试局（本级）", "2 执法大队",
+    ], "待复核", "缺少", ""),
+    (21, "七、财政拨款“三公”经费支出决算情况说明", [
+        "2025年度“三公”经费财政拨款支出决算数比2024年度减少0.13万元，其中：",
+        "因公出国（境）费决算减少0万元；公务用车购置及运行维护费支出决算减少0.13万元。",
+        "因公出国（境）费减少的主要原因是区外办统筹。",
+        "公务用车购置及运行维护费支出减少的主要原因是减少车辆维修支出。",
+    ], "是", "减少车辆维修支出", "区外办"),
+    (21, "七、财政拨款“三公”经费支出决算情况说明", [
+        "2025年度“三公”经费支出决算数比2024年度减少0.13万元。",
+        "本年“三公”经费支出决算数小于年初预算数的主要原因是压减了车辆支出。",
+    ], "待复核", "缺少", "压减了车辆支出"),
+    (21, "七、财政拨款“三公”经费支出决算情况说明", [
+        "2025年度“三公”经费支出决算数比2024年度减少0.13万元。",
+        "与2023年度相比，公务用车购置及运行维护费支出决算减少0.13万元。",
+        "公务用车购置及运行维护费支出减少的主要原因是减少车辆维修支出。",
+    ], "待复核", "缺少", "减少车辆维修支出"),
+    (27, "一、收入支出决算总体情况说明", [
+        "2025年度收入支出总计1,421.19万元。",
+        "与2024年度（1,368.37万元）相比，收入支出总计增加52.82万元，增长3.86%。",
+        "主要原因：人员经费调整。",
+    ], "是", "1,368.37", ""),
+    (27, "一、收入支出决算总体情况说明", [
+        "2025年度收入总计120.00万元，支出总计119.00万元。",
+        "与2024年度相比，收入总计减少5.00万元，下降4.00%，支出总计减少1.00万元。",
+        "主要原因：预算经费减少。",
+    ], "是", "支出总计 119.00万元，较上年决算减少1.00万元", ""),
+    (27, "一、收入支出决算总体情况说明", [
+        "2025年度收入支出总计120万元。",
+        "与2024年度相比，政府采购支出增加20万元。主要原因是购置设备。",
+    ], "待复核", "收入支出总计", "购置设备"),
+    (8, "二、部门决算单位构成", [
+        "2025年度部门决算仅包括本级，本部门无所属单位。",
+    ], "是", "仅含本级", "涵盖本级及所属单位"),
+    (8, "二、部门决算单位构成", [
+        "2024年度部门决算仅包括本级，本部门无所属单位。",
+        "2025年度新增一家所属单位，本年度决算汇总范围待核实。",
+    ], "待复核", "本年度决算编制范围尚待核实", ""),
+    (8, "二、部门决算单位构成", [
+        "部门决算包括：测试办公室本级决算。",
+        "纳入测试办公室2025年度部门决算编制范围的单位包括：",
+        "序号 单位名称 备注", "1 测试办公室",
+    ], "是", "只有本级", "涵盖本级及所属单位"),
+    (8, "二、部门决算单位构成", [
+        "纳入测试办公室2024年度部门决算编制范围的单位包括：",
+        "序号 单位名称 备注", "1 测试办公室（本级）", "2 测试局执法大队",
+    ], "待复核", "缺少", ""),
+    (21, "七、财政拨款“三公”经费支出决算情况说明", [
+        "2025年度“三公”经费支出决算数比2024年度减少10万元。",
+        "公务用车购置及运行维护费比2024年度支出决算减少2万元。",
+        "公务用车购置及运行维护费减少的主要原因是压减车辆维修费。",
+    ], "待复核", "剩余 8 万元变动缺少对应原因", ""),
+    (21, "七、财政拨款“三公”经费支出决算情况说明", [
+        "2025年度“三公”经费支出决算数比2024年度减少10万元。",
+        "公务用车购置及运行维护费比2024年度支出决算减少12万元；",
+        "公务接待费支出决算增加2万元。",
+        "公务用车购置及运行维护费减少的主要原因是压减车辆维修费。",
+        "公务接待费增加的主要原因是新增考察接待。",
+    ], "是", "新增考察接待", ""),
+    (21, "七、财政拨款“三公”经费支出决算情况说明", [
+        "2025年度“三公”经费支出决算数比2024年度增加2万元。",
+        "主要原因尚待核实。",
+    ], "待复核", "原文明示总额变动原因尚待核实", "原因：尚待核实"),
+    (21, "七、财政拨款“三公”经费支出决算情况说明", [
+        "2025年度“三公”经费支出决算数比2024年度减少10万元。",
+        "主要原因是维修费减少。剩余8万元减支原因尚待核实。",
+    ], "待复核", "缺少余下变动的原因", ""),
+    (27, "一、收入支出决算总体情况说明", [
+        "2025年度收入支出总计120万元。",
+        "与2024年度相比，收入支出总计增加20万元。主要原因尚待核实。",
+    ], "待复核", "原文明示原因尚待核实", "原因：尚待核实"),
+    (27, "一、收入支出决算总体情况说明", [
+        "2025年度收入支出总计120万元。",
+        "2024年度情况：本单位上年支出120万元。",
+        "收入支出总计同比增加20万元。主要原因是续建工程支出。",
+    ], "待复核", "本年度与上年决算", "续建工程支出"),
+    (27, "一、收入支出决算总体情况说明", [
+        "2025年度收入支出总计120万元。2024年度收支总计100万元，",
+        "2025年较上年增加20万元，增幅为20%。主要原因：增加项目经费。",
+    ], "是", "2024年度收入支出总计 100万元", ""),
+    (27, "一、收入支出决算总体情况说明", [
+        "2025年度收入支出总计120万元。2024年度政府采购支出100万元，",
+        "2025年较上年增加20万元，增幅为20%。主要原因：增加项目经费。",
+    ], "待复核", "本年度与上年决算", "增加项目经费"),
+    (27, "一、收入支出决算总体情况说明", [
+        "2025年度收入总计为120万元、支出总计为119万元。",
+        "与2024年度相比，收入、支出总计各增加20万元。主要原因是增拨项目经费。",
+    ], "是", "支出总计 119万元，较上年决算增加20万元", ""),
+    (27, "一、收入支出决算总体情况说明", [
+        "2025年度收入总计为120万元、支出总计为119万元。",
+        "与2024年度相比，收入总计减少了20万元，降幅为14%；",
+        "支出总计减少了20万元。主要原因是减少了项目经费。",
+    ], "是", "收入总计 120万元，较上年决算减少20万元", ""),
+    (8, "二、部门决算单位构成", [
+        "2025年度部门决算仅包括本级。",
+        "纳入2025年度部门决算编制范围的单位包括：",
+        "1 测试局（本级）", "2 测试局执法大队。",
+    ], "待复核", "编制范围清单另列所属单位", ""),
+    (8, "二、部门决算单位构成", [
+        "本年度纳入部门决算编制范围的单位包括：测试局本级、直属信息中心。",
+    ], "是", "本级和所属单位", ""),
+    (8, "二、部门决算单位构成", [
+        "本年度拟纳入部门决算编制范围的单位包括：测试局本级、直属信息中心。",
+    ], "待复核", "缺少", ""),
+    (21, "七、财政拨款“三公”经费支出决算情况说明", [
+        "2025年度“三公”经费支出决算数比2024年度减少10万元。",
+        "公务用车购置及运行维护费支出决算减少10万元。",
+        "公务用车购置及运行维护费支出决算减少2万元。",
+        "公务用车购置及运行维护费支出减少的主要原因是降低维修成本。",
+    ], "待复核", "互相矛盾的同比变动", ""),
+    (21, "七、财政拨款“三公”经费支出决算情况说明", [
+        "2025年度“三公”经费支出决算数比2024年度减少10万元。主要原因是降低维修成本。",
+        "因公出国（境）费决算与上年持平；公务用车购置及运行维护费决算减少2万元；",
+        "公务接待费决算与上年持平。",
+    ], "待复核", "净变动相差 8 万元", ""),
+    (21, "七、财政拨款“三公”经费支出决算情况说明", [
+        "2025年度“三公”经费支出决算数比2024年度减少10万元，增长20%。",
+        "主要原因是压减车辆维护费用。",
+    ], "待复核", "变动方向不一致", ""),
+    (27, "一、收入支出决算总体情况说明", [
+        "2025年度收入支出总计120万元。",
+        "与2024年度（100万元）相比，收入支出总计增加70万元。主要原因是新增专项支出。",
+    ], "待复核", "所列同比增减额不一致", ""),
+    (27, "一、收入支出决算总体情况说明", [
+        "2024年度收入支出总计100万元。",
+        "2025年度收入支出总计120万元，同比增加20万元，增长70%。主要原因是新增专项支出。",
+    ], "待复核", "所列同比增减比例不一致", ""),
+    (28, "（一）机关运行经费支出情况", [
+        "机关运行经费支出70.11万元。",
+        "2024年机关运行经费68.38万元，2025年增加1.73万元，小幅增长2.53%。",
+        "主要原因是办公设备维修支出增加。",
+    ], "是", "增加1.73万元", ""),
+    (28, "（一）机关运行经费支出情况", [
+        "机关运行经费支出70.11万元。",
+        "2024年机关运行经费2,268.38万元，2025年增加1.73万元，小幅增长2.53%。",
+        "主要原因是办公设备维修支出增加。",
+    ], "待复核", "所列同比增减额不一致", ""),
+    (30, "十、预算绩效管理情况", [
+        "2025年度无项目预算，故未开展项目绩效管理工作。",
+    ], "是", "本年度无纳入预算绩效管理的项目", ""),
+    (30, "十、预算绩效管理情况", [
+        "2024年度无项目预算，故未开展项目绩效管理工作。2025年情况待核实。",
+    ], "待复核", "缺少", ""),
+    (8, "二、部门机构设置", [
+        "测试局部门决算包括：测试局本级决算。",
+        "纳入测试局2025年度部门决算编制范围的单位包括：", "序号 单位名称 备注", "1 测试局（本级）",
+    ], "是", "只有本级", ""),
+    (8, "二、部门决算单位构成（仅有一个单位的部门，本部分内容为“机", [
+        "构设置”）", "纳入2025年度部门决算编制范围的单位包括：", "1 测试局（本级）", "2 测试局执法大队。",
+    ], "是", "本级和所属单位", ""),
+    (8, "二、部门机构设置", [
+        "测试局设3个内设科室，包括办公室、财务科、档案科。",
+    ], "待复核", "缺少本级决算与所属单位", ""),
+    (21, "七、一般公共预算财政拨款“三公”经费支出决算情况说明", [
+        "2025年度“三公”经费支出决算数比2024年度减少10万元。主要原因是压减车辆维修费用。",
+    ], "是", "压减车辆维修费用", ""),
+    (21, "七、财政拨款“三公”经费支出决算情况说明", [
+        "2025年度“三公”经费支出决算数比2024年度减少10万元。主要原因是车辆维修费减少2万元。",
+    ], "待复核", "剩余 8 万元", ""),
+    (21, "七、财政拨款“三公”经费支出决算情况说明", [
+        "2025年度“三公”经费支出决算数比2024年度减少10万元。主要原因是车辆维修费减少10万元。",
+    ], "是", "车辆维修费减少10万元", ""),
+    (27, "第三部分 测试局2025年度决算情", [
+        "况说明", "2025年度收入支出总计120万元。与2024年度相比，收入支出总计增加20万元。",
+        "主要原因是新增专项支出。", "二、收入决算情况说明", "本年收入合计100万元。",
+    ], "是", "收入支出总计 120万元", ""),
+    (27, "第三部分 测试局2025年度决算情况说明", [
+        "2025年度政府采购支出120万元。与2024年度相比增加20万元。主要原因是购置设备。",
+        "二、收入决算情况说明", "本年收入合计100万元。",
+    ], "待复核", "缺少本年度收入支出总计", ""),
+    (27, "一、收入支出决算总体情况说明", [
+        "2025年度收入支出总计120万元，同比增加20万元。主要原因：按实际发生数列支。",
+    ], "待复核", "缺少具体变动原因", ""),
+    (28, "十一、其他重要事项的情况说明", [
+        "测试局2025年度无机关运行经费支出。", "（二）政府采购支出情况", "政府采购支出100万元。",
+    ], "是", "全年无机关运行经费支出", ""),
+    (28, "十一、其他重要事项的情况说明", [
+        "测试局2024年度无机关运行经费支出。", "（二）政府采购支出情况", "政府采购支出100万元。",
+    ], "待复核", "缺少本年度", ""),
+    (28, "（一）机关运行经费支出情况", [
+        "机关运行经费支出70.11万元，比2024年增加1.73万元。主要原因：按实际情况支付。",
+    ], "待复核", "缺少具体变动原因", ""),
+])
+def test_final_checklist_binds_disclosure_evidence_to_the_metric(
+    tmp_path: Path, row: int, heading: str, lines: list[str], state: str, evidence: str, exclude: str,
+) -> None:
+    pdf = tmp_path / "2025年度部门决算.pdf"
+    _create_sample_pdf(pdf, [[heading, *lines]], fontname="china-s")
+    payload = {"status": "done", "report_kind": "final", "fiscal_year": 2025, "doc_type": "dept_final"}
+    xlsx, *_ = build_customer_xlsx_bytes("matched-disclosure", payload, source_pdf_path=pdf)
+    cells = _read_xlsx_sheets(xlsx)["sheets"]["公开情况检查表"]["cells"]
+    assert cells[f"D{row}"] == state
+    assert evidence in cells[f"E{row}"]
+    if exclude:
+        assert exclude not in cells[f"E{row}"]
+
+
+@pytest.mark.parametrize(("reason", "expected", "evidence"), [
+    ("按实际情况支付", "待复核", "未说明导致该分项变动的具体业务变化"),
+    ("按实际业务开展情况发生", "待复核", "未说明导致该分项变动的具体业务变化"),
+    ("根据工作需要", "待复核", "未说明导致该分项变动的具体业务变化"),
+    ("据实列支", "待复核", "未说明导致该分项变动的具体业务变化"),
+    ("公务车运行维护费减少", "待复核", "未说明导致该分项变动的具体业务变化"),
+    ("本年公务车辆维修次数较上年减少", "是", "本年公务车辆维修次数较上年减少"),
+    ("按实际报销，本年公务车辆维修次数较上年减少", "是", "本年公务车辆维修次数较上年减少"),
+    ("按实际报销。具体而言，本年公务车辆维修次数较上年减少", "是", "本年公务车辆维修次数较上年减少"),
+    ("原因尚待核实", "待复核", "原文明示原因尚待核实"),
+    ("本年公务车辆维修次数比2021年减少", "待复核", "未说明导致该分项变动的具体业务变化"),
+    ("本年公务车辆维修次数比本年预算减少", "待复核", "未说明导致该分项变动的具体业务变化"),
+    ("本年因公出访任务较上年减少", "待复核", "未说明导致该分项变动的具体业务变化"),
+    ("本年公务车辆维修次数较上年增加", "待复核", "未说明导致该分项变动的具体业务变化"),
+    ("本年公务车辆维修费减少1万元", "待复核", "已说明的金额与分项变动相差 1.32 万元"),
+    ("本年公务车辆维修费减少1万元，燃油消耗也较上年下降", "是", "燃油消耗也较上年下降"),
+    ("本年公务车辆维修费减少2.32万元", "是", "公务车辆维修费减少2.32万元"),
+])
+@pytest.mark.parametrize("reverse_parts", [False, True])
+def test_d21_requires_a_reason_for_each_changed_part_across_pages(
+    tmp_path: Path, reason: str, expected: str, evidence: str, reverse_parts: bool,
+) -> None:
+    # 金额及接待原因取自区卫健委原文。改变比较年度、分项顺序或单一原因，验证证据绑定。
+    pdf = tmp_path / "部门决算.pdf"
+    changes = [
+        "公务用车购置及运行维护费支出决算减少2.32万元",
+        "公务接待费支出决算减少0.32万元",
+    ]
+    if reverse_parts:
+        changes.reverse()
+    _create_sample_pdf(pdf, [
+        ["七、财政拨款“三公”经费支出决算情况说明",
+         "2023年度“三公”经费支出决算数比2022年度减少2.64万元，其中：",
+         *(line + "；" for line in changes), "因公出国（境）费支出决算与上年度持平。",
+         "公务用车购置及运行维护费支出减少的主要原因是"],
+        [reason + "。", "公务接待费支出减少的主要原因是贯彻落实过“紧日子”有关要求，严格控制公务接待费支出。"],
+    ], fontname="china-s")
+    payload = {"status": "done", "report_kind": "final", "fiscal_year": 2023, "doc_type": "dept_final"}
+    xlsx, *_ = build_customer_xlsx_bytes("d21-paired-dept", payload, source_pdf_path=pdf)
+    cells = _read_xlsx_sheets(xlsx)["sheets"]["公开情况检查表"]["cells"]
+    assert cells["D21"] == expected
+    assert evidence in cells["E21"]
+    assert "第 1–2 页" in cells["E21"]
+    assert "公务用车购置及运行费同比减少2.32万元" in cells["E21"]
+    assert "公务接待费同比减少0.32万元，原因：贯彻落实过“紧日子”" in cells["E21"]
+
+
+@pytest.mark.parametrize(("line", "reason", "expected"), [
+    ("因公出国（境）费", "对外交流、考察学习等出访任务较去年有所增加", "是"),
+    ("公务接待费", "对外交流、考察学习等出访任务较去年有所增加", "待复核"),
+    ("因公出国（境）费", "2024年因公出访任务增加", "待复核"),
+    ("公务接待费", "本年新增对口协作考察接待", "是"),
+    ("公务用车购置费", "本年新增对口协作考察接待", "待复核"),
+    ("公务用车购置费", "本年新购置一部公务车", "是"),
+    ("公务用车运行维护费", "本年新购置一部公务车", "待复核"),
+    ("公务用车运行维护费", "本年新购置公务车。购车比年初预算减少", "待复核"),
+])
+def test_d21_binds_activities_to_unit_comparison_and_metric(
+    tmp_path: Path, line: str, reason: str, expected: str,
+) -> None:
+    # 出访措辞取自区政府办。新增购车的措辞取自区疾控中心单位决算。
+    pdf = tmp_path / "单位决算.pdf"
+    _create_sample_pdf(pdf, [[
+        "七、财政拨款“三公”经费支出决算情况说明",
+        "2026年度“三公”经费支出决算数高于本年预算，主要原因是本年接待批次增加。",
+        "2026年度“三公”经费支出决算数比2025年度增加5万元。",
+        f"{line}支出决算同比增加5万元。",
+        f"{line}支出增加的主要原因是",
+        reason + "。",
+    ]], fontname="china-s")
+    payload = {"status": "done", "report_kind": "final", "fiscal_year": 2026, "doc_type": "unit_final"}
+    xlsx, *_ = build_customer_xlsx_bytes("d21-paired-unit", payload, source_pdf_path=pdf)
+    cells = _read_xlsx_sheets(xlsx)["sheets"]["公开情况检查表"]["cells"]
+    assert cells["D21"] == expected
+    assert f"{line}同比增加5万元" in cells["E21"]
+    assert "本年接待批次增加" not in cells["E21"]
+
+
+@pytest.mark.parametrize(("reception", "expected"), [
+    ("本年跨区公务考察接待批次有所增加", "是"),
+    ("按实际业务开展情况发生", "待复核"),
+])
+def test_d21_flat_total_checks_changes_that_cancel_out(
+    tmp_path: Path, reception: str, expected: str,
+) -> None:
+    pdf = tmp_path / "单位决算.pdf"
+    _create_sample_pdf(pdf, [[
+        "七、财政拨款“三公”经费支出决算情况说明",
+        "2024年度“三公”经费支出决算数与2023年度持平。",
+        "公务接待费决算增加2万元；公务用车购置费决算减少2万元。",
+        "公务用车购置费减少的主要原因是上年购车而本年未购置。",
+        f"公务接待费增加的主要原因是{reception}。",
+    ]], fontname="china-s")
+    payload = {"status": "done", "report_kind": "final", "fiscal_year": 2024, "doc_type": "unit_final"}
+    xlsx, *_ = build_customer_xlsx_bytes("d21-cancelled-total", payload, source_pdf_path=pdf)
+    cells = _read_xlsx_sheets(xlsx)["sheets"]["公开情况检查表"]["cells"]
+    assert cells["D21"] == expected
+    assert "公务接待费同比增加2万元" in cells["E21"]
+    assert "公务用车购置费同比减少2万元" in cells["E21"]
+
+
+@pytest.mark.parametrize(("actual", "reason_year", "expected"), [
+    ("0.76", 2026, "是"),
+    ("0.85", 2026, "待复核"),
+    ("0.76", 2025, "待复核"),
+])
+def test_d21_checks_prior_base_when_reception_is_reported_without_changed_activity(
+    tmp_path: Path, actual: str, reason_year: int, expected: str,
+) -> None:
+    # 区体育局本级只写当年发生接待，且 0.85 万元的决算比上年增加 0.76 万元。
+    pdf = tmp_path / "单位决算.pdf"
+    _create_sample_pdf(pdf, [[
+        "七、财政拨款“三公”经费支出决算情况说明",
+        f"公务接待费支出决算为{actual}万元。",
+        "2026年度“三公”经费支出决算数比2025年度增加0.76万元。",
+        "公务接待费支出决算增加0.76万元。",
+        f"公务接待费支出增加的主要原因是{reason_year}年有公务接待事务发生。",
+    ]], fontname="china-s")
+    payload = {"status": "done", "report_kind": "final", "fiscal_year": 2026, "doc_type": "unit_final"}
+    xlsx, *_ = build_customer_xlsx_bytes("d21-reception-base", payload, source_pdf_path=pdf)
+    cells = _read_xlsx_sheets(xlsx)["sheets"]["公开情况检查表"]["cells"]
+    assert cells["D21"] == expected
+    assert ("上年无此项支出" in cells["E21"]) == (expected == "是")
+
+
+@pytest.mark.parametrize(("budget", "car_reason", "expected"), [
+    ("", "据实列支", "待复核"),
+    ("“三公”经费支出决算数低于年初预算，主要原因是控制车辆支出。", "据实列支", "待复核"),
+    ("“三公”经费支出决算数低于年初预算，主要原因是控制车辆支出。", "本年车辆维修次数减少", "是"),
+])
+def test_d21_preserves_explicit_yoy_comparisons_after_a_budget_clause(
+    tmp_path: Path, budget: str, car_reason: str, expected: str,
+) -> None:
+    pdf = tmp_path / "决算.pdf"
+    _create_sample_pdf(pdf, [[
+        "七、财政拨款“三公”经费支出决算情况说明",
+        "2026年度“三公”经费支出决算数与2025年度持平。",
+        budget,
+        "公务用车购置及运行维护费支出决算同比减少2万元。",
+        f"公务用车购置及运行维护费支出减少的主要原因是{car_reason}。",
+        "公务接待费支出决算同比增加2万元。主要原因是新增考察接待。",
+    ]], fontname="china-s")
+    payload = {"status": "done", "report_kind": "final", "fiscal_year": 2026, "doc_type": "unit_final"}
+    xlsx, *_ = build_customer_xlsx_bytes("d21-interleaved", payload, source_pdf_path=pdf)
+    cells = _read_xlsx_sheets(xlsx)["sheets"]["公开情况检查表"]["cells"]
+    assert cells["D21"] == expected
+    assert "公务用车购置及运行费同比减少2万元" in cells["E21"]
+    assert "公务接待费同比增加2万元" in cells["E21"]
+    assert "控制车辆支出" not in cells["E21"]
+
+
+@pytest.mark.parametrize(("move", "state"), [("2", "待复核"), ("10", "是")])
+def test_d21_total_reason_cannot_cover_more_than_its_known_part(
+    tmp_path: Path, move: str, state: str,
+) -> None:
+    pdf = tmp_path / "决算.pdf"
+    _create_sample_pdf(pdf, [[
+        "七、财政拨款“三公”经费支出决算情况说明",
+        "2025年度“三公”经费支出决算数比2024年度减少10万元。",
+        "主要原因是公务接待批次较上年减少。",
+        f"公务接待费支出决算同比减少{move}万元。",
+    ]], fontname="china-s")
+    payload = {"status": "done", "report_kind": "final", "fiscal_year": 2025, "doc_type": "dept_final"}
+    xlsx, *_ = build_customer_xlsx_bytes("d21-total-coverage", payload, source_pdf_path=pdf)
+    cells = _read_xlsx_sheets(xlsx)["sheets"]["公开情况检查表"]["cells"]
+    assert cells["D21"] == state
+    assert "公务接待批次较上年减少" in cells["E21"]
+    assert ("剩余 8 万元" in cells["E21"]) == (state == "待复核")
+
+
+@pytest.mark.parametrize(("actual", "batches", "state"), [
+    ("0.07", "2", "是"),
+    ("0.09", "2", "待复核"),
+    ("0.07", "0", "待复核"),
+])
+def test_d21_binds_reception_activity_across_disclosure_subsections(
+    tmp_path: Path, actual: str, batches: str, state: str,
+) -> None:
+    pdf = tmp_path / "决算.pdf"
+    _create_sample_pdf(pdf, [[
+        "七、财政拨款“三公”经费支出决算情况说明",
+        f"公务接待费支出决算为{actual}万元。",
+        "2025年度“三公”经费支出决算数比2024年度增加0.07万元。",
+        "公务接待费支出决算增加0.07万元。主要原因是根据工作需要支出。",
+    ], [
+        "（二）“三公”经费财政拨款支出决算具体情况说明。",
+        f"3、公务接待费支出{actual}万元。其中：",
+        f"主要用于公务接待批次{batches}次。",
+    ]], fontname="china-s")
+    payload = {"status": "done", "report_kind": "final", "fiscal_year": 2025, "doc_type": "dept_final"}
+    xlsx, *_ = build_customer_xlsx_bytes("d21-reception-activity", payload, source_pdf_path=pdf)
+    cells = _read_xlsx_sheets(xlsx)["sheets"]["公开情况检查表"]["cells"]
+    assert cells["D21"] == state
+    if state == "是":
+        assert "第 1–2 页" in cells["E21"]
+        assert "公务接待批次2次" in cells["E21"]
+        assert "上年无此项支出" in cells["E21"]
+
+
+@pytest.mark.parametrize(("cause", "expected", "citation"), [
+    ("维护费减少", "待复核", "原文未说明"),
+    ("按实支付。本年车辆维护次数较上年减少", "是", "维护次数较上年减少"),
+    ("本年度未新购入公务用车，维护费用按实际发生数列支", "待复核", "本年未购置已有依据"),
+])
+def test_d21_vehicle_reason_distinguishes_a_repeat_from_an_activity_or_partial_proof(
+    tmp_path: Path, cause: str, expected: str, citation: str,
+) -> None:
+    pdf = tmp_path / "决算.pdf"
+    _create_sample_pdf(pdf, [[
+        "七、财政拨款“三公”经费支出决算情况说明",
+        "2025年度“三公”经费支出决算数比2024年度减少2万元。",
+        "公务用车购置及运行维护费支出决算减少2万元。",
+        "公务用车购置及运行维护费支出减少的主要原因是",
+        cause + "。",
+    ], [
+        "（二）“三公”经费财政拨款支出决算具体情况说明。",
+        "2、公务用车购置及运行维护费支出3万元。其中：",
+        "公务用车购置支出为0万元。公务用车运行维护支出3万元。",
+    ]], fontname="china-s")
+    payload = {"status": "done", "report_kind": "final", "fiscal_year": 2025, "doc_type": "unit_final"}
+    xlsx, *_ = build_customer_xlsx_bytes("d21-vehicle-specific", payload, source_pdf_path=pdf)
+    cells = _read_xlsx_sheets(xlsx)["sheets"]["公开情况检查表"]["cells"]
+    assert cells["D21"] == expected
+    assert citation in cells["E21"]
+    if "本年未购置" in citation:
+        assert "运行维护费仍缺少具体同比原因" in cells["E21"]
+        assert "第 1–2 页" in cells["E21"]
+
+
+@pytest.mark.parametrize(("total", "reception", "state", "evidence"), [
+    ("与2024年度持平", "公务接待费支出决算持平。", "是", "同比持平"),
+    ("不2024年度持平", "公务接待费支出决算减少0万元。", "待复核", "三个分项均列示为持平或零变动"),
+    ("比2024年度减少0.03万元", "公务接待费支出决算增少0.03万元。", "待复核", "未发生正常公务接待"),
+])
+def test_d21_preserves_the_original_proof_when_movement_text_is_ambiguous(
+    tmp_path: Path, total: str, reception: str, state: str, evidence: str,
+) -> None:
+    pdf = tmp_path / "决算.pdf"
+    _create_sample_pdf(pdf, [[
+        "七、财政拨款“三公”经费支出决算情况说明",
+        f"2025年度“三公”经费支出决算数{total}。",
+        "因公出国（境）费支出决算持平；公务用车购置及运行维护费支出决算持平；",
+        reception,
+        "公务接待费支出减少的主要原因是未发生正常公务接待。",
+    ]], fontname="china-s")
+    payload = {"status": "done", "report_kind": "final", "fiscal_year": 2025, "doc_type": "dept_final"}
+    xlsx, *_ = build_customer_xlsx_bytes("d21-ambiguous-source", payload, source_pdf_path=pdf)
+    cells = _read_xlsx_sheets(xlsx)["sheets"]["公开情况检查表"]["cells"]
+    assert cells["D21"] == state
+    assert evidence in cells["E21"]
+    assert "第 1 页" in cells["E21"]
+
+
+@pytest.mark.parametrize(("description", "expected"), [
+    ("本单位未设立内设机构。", "是"),
+    ("本单位内设机构有办公室、业务一科和业务二科。", "是"),
+    ("本单位设有三个执业点，分别位于长寿路、武宁路、石泉路。", "是"),
+    ("本单位设3个参照公务员法管理的科室，即办公室、财务科和档案科。", "是"),
+    ("无。", "是"),
+    ("2024年度本单位未设立内设机构。2025年度设置情况待核实。", "待复核"),
+])
+def test_unit_final_scope_uses_current_organization_description(
+    tmp_path: Path, description: str, expected: str,
+) -> None:
+    pdf = tmp_path / "2025年度决算.pdf"
+    _create_sample_pdf(pdf, [["二、机构设置", description]], fontname="china-s")
+    payload = {"status": "done", "report_kind": "final", "fiscal_year": 2025, "doc_type": "unit_final"}
+    xlsx, *_ = build_customer_xlsx_bytes("unit-scope", payload, source_pdf_path=pdf)
+    cells = _read_xlsx_sheets(xlsx)["sheets"]["公开情况检查表"]["cells"]
+    assert cells["D8"] == expected
+    if expected == "是":
+        assert "第 1 页" in cells["E8"]
+
+
+@pytest.mark.parametrize("printed_start", [1, 21])
+def test_final_continuation_ignores_positioned_page_numbers(tmp_path: Path, printed_start: int) -> None:
+    fitz = pytest.importorskip("pymupdf")
+    path = tmp_path / "2025年度部门决算.pdf"
+    with fitz.open() as doc:
+        first = doc.new_page()
+        first.insert_text((40, 70), "（一）机关运行经费支出情况", fontname="china-s")
+        first.insert_text((40, 97), "机关运行经费支出70.11万元。2024年机关运行经费", fontname="china-s")
+        first.insert_text((first.rect.width / 2, first.rect.height - 25), str(printed_start))
+        second = doc.new_page()
+        # 有的 PDF 文本层先返回页脚，随后才返回页顶的金额。
+        second.insert_text((second.rect.width / 2, second.rect.height - 25), str(printed_start + 1))
+        second.insert_text((40, 70), "68.38万元，2025年增加1.73万元，小幅增长2.53%。", fontname="china-s")
+        second.insert_text((40, 97), "主要原因是办公设备维修支出增加。", fontname="china-s")
+        doc.save(path)
+    payload = {"status": "done", "report_kind": "final", "fiscal_year": 2025, "doc_type": "dept_final"}
+    xlsx, *_ = build_customer_xlsx_bytes("printed-pages", payload, source_pdf_path=path)
+    cells = _read_xlsx_sheets(xlsx)["sheets"]["公开情况检查表"]["cells"]
+    assert cells["D28"] == "是"
+    assert "第 1–2 页" in cells["E28"]
+    assert "增加1.73万元" in cells["E28"]
+
+
+def test_final_checklist_requires_income_rows_under_the_income_heading(tmp_path: Path) -> None:
+    pdf = tmp_path / "2025年度部门决算.pdf"
+    _create_sample_pdf(pdf, [["收入决算表", "本年支出 12.00 万元"]], fontname="china-s")
+    payload = {
+        "status": "done", "report_kind": "final", "fiscal_year": 2025, "doc_type": "dept_final",
+        "review_report": {"check_receipts": [
+            {"obligation_id": "OBL-STRUCT-NINE-TABLES", "rule_id": "V33-002", "status": "pass"},
+        ]},
+    }
+
+    def status() -> str:
+        xlsx, *_ = build_customer_xlsx_bytes("income-grid", payload, source_pdf_path=pdf)
+        return _read_xlsx_sheets(xlsx)["sheets"]["公开情况检查表"]["cells"]["D11"]
+
+    assert status() == "待复核"
+    fitz = pytest.importorskip("pymupdf")
+    with fitz.open(pdf) as doc:
+        _draw_sample_table(doc[0], [
+            ["科目编码", "科目名称", "本年支出合计", "基本支出", "项目支出"],
+            ["201", "一般公共服务支出", "12.00", "12.00", ""],
+        ])
+        doc.saveIncr()
+    assert status() == "待复核"
+    with fitz.open(pdf) as doc:
+        _draw_sample_table(doc[0], [
+            ["科目编码", "科目名称", "本年收入合计", "财政拨款收入", "其他收入"],
+            ["合计", "", "12.00", "12.00", ""],
+            ["201", "一般公共服务支出", "12.00", "12.00", ""],
+        ], top=260)
+        doc.saveIncr()
+    assert status() == "是"
+    payload["review_report"]["check_receipts"].clear()
+    assert status() == "是"
+
+
+@pytest.mark.parametrize("conflicting_detail", [False, True])
+def test_vehicle_disclosure_cites_where_the_amount_was_read(tmp_path: Path, conflicting_detail: bool) -> None:
+    pdf = tmp_path / "2025年度部门决算.pdf"
+    _create_sample_pdf(pdf, [
+        ["财政拨款“三公”经费支出决算表", "单位：万元"],
+        ["七、财政拨款“三公”经费支出决算情况说明",
+         "公务用车购置费决算为2.00万元。公务用车运行维护费决算为1.00万元。"],
+        ["（二）三公经费财政拨款支出决算具体情况说明",
+         "公务用车购置支出为3.00万元。" if conflicting_detail else "用于办理公务等实际支出。"],
+    ], fontname="china-s")
+    fitz = pytest.importorskip("pymupdf")
+    with fitz.open(pdf) as doc:
+        _draw_sample_table(doc[0], [
+            ["合计", "", "因公出国（境）费", "", "公务用车", "", "", "", "", "", "公务接待费", ""],
+            ["", "", "", "", "小计", "", "公务用车购置费", "", "公务用车运行维护费", "", "", ""],
+            ["预算数", "决算数"] * 6,
+            ["3.00", "3.00", "", "", "3.00", "3.00", "2.00", "2.00", "1.00", "1.00", "", ""],
+        ], column_width=45)
+        doc.saveIncr()
+    payload = {"status": "done", "report_kind": "final", "fiscal_year": 2025, "doc_type": "dept_final"}
+    xlsx, *_ = build_customer_xlsx_bytes("vehicle-source-location", payload, source_pdf_path=pdf)
+    cells = _read_xlsx_sheets(xlsx)["sheets"]["公开情况检查表"]["cells"]
+    if conflicting_detail:
+        assert cells["D23"] == "待复核"
+        assert "冲突" in cells["E23"]
+    else:
+        assert cells["D23"] == "是"
+        assert "第 1–2 页" in cells["E23"]
+
+
+@pytest.mark.parametrize(("reception", "expected"), [
+    ("公务接待费支出决算为0.00万元。", "是"),
+    ("公务接待费支出决算为3.00万元。", "待复核"),
+    ("公务接待的批次及人数尚待核实。", "待复核"),
+])
+def test_quantity_exemption_requires_support_from_the_same_material(
+    tmp_path: Path, reception: str, expected: str,
+) -> None:
+    pdf = tmp_path / "2025年度部门决算.pdf"
+    _create_sample_pdf(pdf, [["七、财政拨款“三公”经费支出决算情况说明", reception]], fontname="china-s")
+    payload = {
+        "status": "done", "report_kind": "final", "fiscal_year": 2025, "doc_type": "dept_final",
+        "review_report": {"check_receipts": [{
+            "obligation_id": "OBL-SG-COUNTS", "rule_id": "V33-SG-COMPLETION",
+            "sub_check_id": "quantity:reception", "status": "not_applicable",
+        }]},
+    }
+    xlsx, *_ = build_customer_xlsx_bytes("quantity-applicability-proof", payload, source_pdf_path=pdf)
+    cells = _read_xlsx_sheets(xlsx)["sheets"]["公开情况检查表"]["cells"]
+    assert cells["D26"] == expected
+    if expected == "是":
+        assert "第 1 页" in cells["E26"] and "公务接待费支出决算为0.00万元" in cells["E26"]
+    else:
+        assert "接待批次、接待人数" in cells["E26"]
+
+
+@pytest.mark.parametrize(("statement", "expected"), [
+    ("主要用于公务接待，共13批次、176人次，其中接待外宾0人次。", "是"),
+    ("主要用于公务接待，共13批次，接待人数尚待核实。", "待复核"),
+])
+def test_final_quantity_receipt_requires_both_fields_and_reports_actual_counts(
+    tmp_path: Path, statement: str, expected: str,
+) -> None:
+    pdf = tmp_path / "2025年度部门决算.pdf"
+    _create_sample_pdf(pdf, [["七、财政拨款“三公”经费支出决算情况说明", statement]], fontname="china-s")
+    payload = {
+        "status": "done", "report_kind": "final", "fiscal_year": 2025, "doc_type": "dept_final",
+        "review_report": {"check_receipts": [{
+            "obligation_id": "OBL-SG-COUNTS", "rule_id": "V33-SG-COMPLETION",
+            "sub_check_id": "quantity:reception", "status": "pass",
+        }]},
+    }
+    xlsx, *_ = build_customer_xlsx_bytes("reception-source-proof", payload, source_pdf_path=pdf)
+    cells = _read_xlsx_sheets(xlsx)["sheets"]["公开情况检查表"]["cells"]
+    assert cells["D26"] == expected
+    if expected == "是":
+        assert "第 1 页" in cells["E26"] and "13批次、176人次" in cells["E26"]
+    else:
+        assert "接待人数" in cells["E26"]
+
+
+@pytest.mark.parametrize(("disclosure", "expected"), [
+    ("主要用于购买公务用车一辆。", "是"),
+    ("主要用于购置公务车一辆。", "是"),
+    ("主要用于购置大通皮卡1辆。", "是"),
+    ("主要用于2025年新购置公车一台。", "是"),
+    ("主要用于更新购置一部公务车。", "是"),
+    ("主要用于更新公务用车4辆。", "是"),
+    ("计划购买公务用车一辆。", "待复核"),
+    ("计划更新购置一部公务车。", "待复核"),
+])
+def test_final_vehicle_quantity_reads_actual_purchase_wording(tmp_path: Path, disclosure: str, expected: str) -> None:
+    pdf = tmp_path / "2025年度部门决算.pdf"
+    _create_sample_pdf(pdf, [[
+        "七、财政拨款“三公”经费支出决算情况说明",
+        "公务用车购置支出为11.18万元。", disclosure, "本年度公务用车保有量为4辆。",
+    ]], fontname="china-s")
+    payload = {
+        "status": "done", "report_kind": "final", "fiscal_year": 2025, "doc_type": "dept_final",
+        "review_report": {"check_receipts": [
+            {"obligation_id": "OBL-SG-COUNTS", "rule_id": "V33-SG-COMPLETION",
+             "sub_check_id": f"quantity:{field}", "status": "pass"}
+            for field in ("vehicle_purchase", "vehicle_stock")
+        ]},
+    }
+    xlsx, *_ = build_customer_xlsx_bytes("vehicle-count-proof", payload, source_pdf_path=pdf)
+    cells = _read_xlsx_sheets(xlsx)["sheets"]["公开情况检查表"]["cells"]
+    assert cells["D25"] == expected
+    if expected == "是":
+        assert "第 1 页" in cells["E25"] and disclosure.rstrip("。") in cells["E25"] and "4辆" in cells["E25"]
+
+
+@pytest.mark.parametrize(("issue_refs", "formula", "expected"), [
+    ([], "公务用车购置费决算数=11.18 > 0 且说明未披露 公务用车购置数量", "是"),
+    (["prior-confirmed-finding"], "公务用车购置费决算数=11.18 > 0 且说明未披露 公务用车购置数量", "待复核"),
+    ([], "本年购置数量与车辆交付清单不一致", "待复核"),
+])
+def test_final_vehicle_quantity_source_can_resolve_a_specific_machine_omission(
+    tmp_path: Path, issue_refs: list[str], formula: str, expected: str,
+) -> None:
+    pdf = tmp_path / "2025年度部门决算.pdf"
+    _create_sample_pdf(pdf, [[
+        "七、财政拨款“三公”经费支出决算情况说明",
+        "公务用车购置支出为11.18万元。主要用于更新购置一部公务车。公务用车保有量为4辆。",
+    ]], fontname="china-s")
+    payload = {
+        "status": "done", "report_kind": "final", "fiscal_year": 2025, "doc_type": "dept_final",
+        "review_report": {"check_receipts": [{
+            "obligation_id": "OBL-SG-COUNTS", "rule_id": "V33-SG-COMPLETION", "sub_check_id": "quantity:vehicle_purchase",
+            "status": "fail", "issue_refs": issue_refs, "formula": formula,
+        }]},
+    }
+    xlsx, *_ = build_customer_xlsx_bytes("vehicle-count-missing-receipt", payload, source_pdf_path=pdf)
+    cells = _read_xlsx_sheets(xlsx)["sheets"]["公开情况检查表"]["cells"]
+    assert cells["D25"] == expected
+    if expected == "是":
+        assert "第 1 页" in cells["E25"] and "购置一部公务车" in cells["E25"] and "4辆" in cells["E25"]
+
+
+@pytest.mark.parametrize(("actual", "expected"), [("0.00", "是"), ("", "待复核"), ("2.00", "待复核")])
+def test_three_public_no_activity_needs_original_total_and_subitems(
+    tmp_path: Path, actual: str, expected: str,
+) -> None:
+    pdf = tmp_path / "2025年度部门决算.pdf"
+    _create_sample_pdf(pdf, [
+        ["财政拨款“三公”经费支出决算表", "单位：万元"],
+        ["七、财政拨款“三公”经费支出决算情况说明", "2025年度无财政拨款“三公”经费支出。"],
+    ], fontname="china-s")
+    fitz = pytest.importorskip("pymupdf")
+    with fitz.open(pdf) as doc:
+        _draw_sample_table(doc[0], [
+            ["合计", "", "因公出国（境）费", "", "公务用车购置及运行费", "", "", "", "", "", "公务接待费", ""],
+            ["", "", "", "", "小计", "", "公务用车购置费", "", "公务用车运行维护费", "", "", ""],
+            ["预算数", "决算数"] * 6,
+            ["", "0.00", "", "0.00", "", "0.00", "", "0.00", "", "0.00", "", actual],
+        ], column_width=45)
+        doc.saveIncr()
+    payload = {"status": "done", "report_kind": "final", "fiscal_year": 2025, "doc_type": "dept_final"}
+    xlsx, *_ = build_customer_xlsx_bytes("zero-three-public", payload, source_pdf_path=pdf)
+    cells = _read_xlsx_sheets(xlsx)["sheets"]["公开情况检查表"]["cells"]
+    assert cells["D22"] == expected
+    assert cells["D21"] == "待复核" and "上年决算" in cells["E21"]
+    if expected == "是":
+        assert "第 1–2 页" in cells["E22"]
+        assert "公务接待费列为零" in cells["E22"]
+    else:
+        assert "公务接待费" in cells["E22"]
+
+
+@pytest.mark.parametrize("budget_amount", ["--", "21.00"])
+def test_final_three_public_dashes_prove_table_presence_only(tmp_path: Path, budget_amount: str) -> None:
+    pdf = tmp_path / "2025年度部门决算.pdf"
+    _create_sample_pdf(pdf, [
+        ["财政拨款“三公”经费支出决算表", "单位：万元"],
+        ["七、财政拨款“三公”经费支出决算情况说明", "2025年度无财政拨款“三公”经费支出。"],
+    ], fontname="china-s")
+    fitz = pytest.importorskip("pymupdf")
+    with fitz.open(pdf) as doc:
+        _draw_sample_table(doc[0], [
+            ["合计", "", "因公出国（境）费", "", "公务用车购置及运行费", "", "", "", "", "", "公务接待费", ""],
+            ["", "", "", "", "小计", "", "公务用车购置费", "", "公务用车运行维护费", "", "", ""],
+            ["预算数", "决算数"] * 6,
+            [budget_amount, "--"] * 6,
+        ], column_width=45)
+        doc.saveIncr()
+    payload = {"status": "done", "report_kind": "final", "fiscal_year": 2025, "doc_type": "dept_final"}
+    xlsx, *_ = build_customer_xlsx_bytes("dashed-three-public-table", payload, source_pdf_path=pdf)
+    cells = _read_xlsx_sheets(xlsx)["sheets"]["公开情况检查表"]["cells"]
+    assert cells["D20"] == "是" and "第 1 页" in cells["E20"]
+    assert cells["D22"] == "待复核" and "公务接待费" in cells["E22"]
+    assert cells["D23"] == "待复核"
+    assert cells["D24"] == cells["D26"] == "是"
+    assert "第 2 页" in cells["E24"] and "正文明确本年无三公经费支出" in cells["E24"]
+    assert "第 2 页" in cells["E26"] and "正文明确本年无三公经费支出" in cells["E26"]
+
+
+@pytest.mark.parametrize(("actual_amount", "expected"), [("18.00", "是"), ("", "待复核")])
+def test_final_appropriation_table_requires_amount_in_an_actual_column(
+    tmp_path: Path, actual_amount: str, expected: str,
+) -> None:
+    pdf = tmp_path / "2025年度部门决算.pdf"
+    _create_sample_pdf(pdf, [["财政拨款收入支出决算总表"]], fontname="china-s")
+    fitz = pytest.importorskip("pymupdf")
+    with fitz.open(pdf) as doc:
+        _draw_sample_table(doc[0], [
+            ["收入决算数", "", "支出决算数", "", "", "", ""],
+            ["项目", "决算数", "项目", "合计", "一般公共预算财政拨款", "政府性基金预算财政拨款", "国有资本经营预算财政拨款"],
+            ["一般公共预算财政拨款", actual_amount, "205", actual_amount, actual_amount, "", ""],
+        ], column_width=63)
+        doc.saveIncr()
+    payload = {"status": "done", "report_kind": "final", "fiscal_year": 2025, "doc_type": "dept_final"}
+    xlsx, *_ = build_customer_xlsx_bytes("appropriation-columns", payload, source_pdf_path=pdf)
+    cells = _read_xlsx_sheets(xlsx)["sheets"]["公开情况检查表"]["cells"]
+    assert cells["D13"] == expected
+
+
+def test_final_sections_use_row_evidence_despite_incomplete_overall_structure(tmp_path: Path) -> None:
+    pdf = tmp_path / "2025年度部门决算.pdf"
+    _create_sample_pdf(pdf, [
+        ["一、主要职能", "测试部门主要职能包括：校际体育竞赛交流。",
+         "二、部门决算单位构成（仅有一个单位的部门，本部分内容",
+         "为“机构设置”）",
+         "本年度部门决算仅包括本级。"],
+    ], fontname="china-s")
+    payload = {
+        "status": "done", "report_kind": "final", "fiscal_year": 2025, "doc_type": "dept_final",
+        "review_report": {"check_receipts": [{
+            "obligation_id": "OBL-STRUCT-SECTIONS", "rule_id": "CMM-023", "status": "insufficient_data",
+            "title": "报告结构与章节模板齐全",
+        }]},
+    }
+    xlsx, *_ = build_customer_xlsx_bytes("per-row-structure", payload, source_pdf_path=pdf)
+    cells = _read_xlsx_sheets(xlsx)["sheets"]["公开情况检查表"]["cells"]
+    assert cells["D6"] == cells["D8"] == "是"
+    assert "仅含本级" in cells["E8"]
+    assert cells["D32"] == "待复核"
+
+
+def test_final_classes_accept_full_codes_below_hierarchical_column_labels(tmp_path: Path) -> None:
+    pdf = tmp_path / "2025年度部门决算.pdf"
+    _create_sample_pdf(pdf, [["一般公共预算财政拨款支出决算表"]], fontname="china-s")
+    fitz = pytest.importorskip("pymupdf")
+    with fitz.open(pdf) as doc:
+        _draw_sample_table(doc[0], [
+            ["功能分类科目编码", "", "", "科目名称", "本年支出合计", "基本支出", "项目支出"],
+            ["类", "款", "项", "", "", "", ""],
+            ["201", "", "", "一般公共服务支出", "20.00", "20.00", ""],
+            ["20101", "", "", "人大事务", "20.00", "20.00", ""],
+            ["2010101", "", "", "行政运行", "20.00", "20.00", ""],
+        ])
+        doc.saveIncr()
+    payload = {"status": "done", "report_kind": "final", "fiscal_year": 2025, "doc_type": "dept_final"}
+    xlsx, *_ = build_customer_xlsx_bytes("full-hierarchy-code", payload, source_pdf_path=pdf)
+    cells = _read_xlsx_sheets(xlsx)["sheets"]["公开情况检查表"]["cells"]
+    assert cells["D14"] == cells["D15"] == "是"
+    assert "2010101 行政运行" in cells["E15"]
+
+
+@pytest.mark.parametrize(("heading", "expected"), [
+    ("2025年度一般公共预算财政拨款基本支出决算表", "是"),
+    ("2024年度一般公共预算财政拨款基本支出决算表", "待复核"),
+])
+def test_final_table_with_an_annual_heading_must_match_the_report_year(
+    tmp_path: Path, heading: str, expected: str,
+) -> None:
+    pdf = tmp_path / "2025年度部门决算.pdf"
+    # 本年表名可以出现在同页较靠前的位置。下方表体属于它自己的标题。
+    _create_sample_pdf(pdf, [["一般公共预算财政拨款基本支出决算表", heading]], fontname="china-s")
+    fitz = pytest.importorskip("pymupdf")
+    with fitz.open(pdf) as doc:
+        _draw_sample_table(doc[0], [
+            ["经济分类科目编码", "科目名称", "决算数"],
+            ["301", "工资福利支出", "20.00"],
+            ["30101", "基本工资", "20.00"],
+        ])
+        doc.saveIncr()
+    payload = {"status": "done", "report_kind": "final", "fiscal_year": 2025, "doc_type": "dept_final"}
+    xlsx, *_ = build_customer_xlsx_bytes("annual-table-title", payload, source_pdf_path=pdf)
+    cells = _read_xlsx_sheets(xlsx)["sheets"]["公开情况检查表"]["cells"]
+    assert cells["D16"] == cells["D17"] == expected
+
+
+def test_current_final_download_rejects_a_pdf_from_another_version(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import hashlib
+
+    monkeypatch.setattr(runtime, "UPLOAD_ROOT", tmp_path)
+    job_id = "current-final-source-test"
+    folder = tmp_path / job_id
+    folder.mkdir()
+    original = folder / "original.pdf"
+    _create_sample_pdf(original, [["2025年度部门决算"]], fontname="china-s")
+    checksum = hashlib.sha256(original.read_bytes()).hexdigest()
+    _create_sample_pdf(folder / "wrong.pdf", [["2024年度部门决算"]], fontname="china-s")
+    payload = {
+        "job_id": job_id, "status": "done", "report_kind": "final", "fiscal_year": 2025,
+        "filename": "2025年度部门决算.pdf", "review_status": "completed", "checksum": checksum,
+        "saved_path": f"{job_id}/wrong.pdf",
+    }
+    status_file = folder / "status.json"
+    status_file.write_text(json.dumps(payload), encoding="utf-8")
+    client = TestClient(app)
+    for format_name in ("pdf", "xlsx", "clean_pdf", "zip", "bundle"):
+        response = client.get("/api/reports/download", params={"job_id": job_id, "format": format_name})
+        assert response.status_code == 409, response.text
+        assert "checksum mismatch" in response.json()["detail"]
+    batch = client.post("/api/reports/download-batch", json={"job_ids": [job_id]})
+    assert batch.json()["detail"]["failed"][0]["status_code"] == 409
+
+    # 同一快照明确指向另一份可用的同哈希原件时，下载可以恢复。
+    payload["result"] = {"saved_path": f"{job_id}/original.pdf"}
+    status_file.write_text(json.dumps(payload), encoding="utf-8")
+    response = client.get("/api/reports/download", params={"job_id": job_id, "format": "zip"})
+    assert response.status_code == 200, response.text
+    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        assert sorted(Path(name).suffix for name in archive.namelist()) == [".pdf", ".xlsx"]
 
 
 def test_scoped_counts_review_does_not_promote_other_quantity_rows() -> None:
@@ -3051,7 +4058,7 @@ def test_empty_statement_cannot_mark_required_tables_present(
     xlsx, *_ = build_customer_xlsx_bytes("confirmed-tables", payload)
     cells = _read_xlsx_sheets(xlsx)["sheets"]["公开情况检查表"]["cells"]
     for row in (18, 19, 20):
-        assert cells[f"D{row}"] == "是"
+        assert cells[f"D{row}"] == ("待复核" if kind == "final" else "是")
         assert "空表说明检查" in cells[f"E{row}"]
 
 
@@ -3613,3 +4620,870 @@ def test_historical_export_source_does_not_leak_current_slot_sources(monkeypatch
         "published_at": "2026-08-20T08:00:00Z",
     }
     assert source_queries[-1] == ("job-v2-cur", "slot-1", 20, "rev-current")
+
+
+def _write_upload_job(
+    upload_root: Path,
+    job_id: str,
+    *,
+    org_id: str,
+    org_name: str,
+    fiscal_year: int,
+    doc_type: str,
+    filename: str,
+    pages_lines: List[List[str]],
+    table_page_rows: list[list[str]] | None = None,
+    checksum_override: str | None = None,
+) -> Path:
+    fitz = pytest.importorskip("pymupdf")
+    job_dir = upload_root / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    pdf_path = job_dir / filename
+    doc = fitz.open()
+    try:
+        for idx, lines in enumerate(pages_lines):
+            page = doc.new_page(width=960, height=720)
+            y = 50
+            for line in lines:
+                page.insert_text((32, y), line, fontsize=11, fontname="china-s")
+                y += 22
+            if table_page_rows is not None and idx == 1:
+                page.insert_text((32, y + 8), "财政拨款“三公”经费支出决算表", fontsize=11, fontname="china-s")
+                page.insert_text((32, y + 26), "单位：万元", fontsize=10, fontname="china-s")
+                _draw_sample_table(page, table_page_rows, top=y + 38, column_width=70)
+        doc.save(pdf_path)
+    finally:
+        doc.close()
+    sha = hashlib.sha256(pdf_path.read_bytes()).hexdigest()
+    meta = {
+        "job_id": job_id,
+        "checksum": checksum_override or sha,
+        "organization_id": org_id,
+        "organization_name": org_name,
+        "fiscal_year": str(fiscal_year),
+        "doc_type": doc_type,
+        "report_year": fiscal_year,
+        "report_kind": "final",
+        "filename": filename,
+    }
+    (job_dir / "job_meta.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    return pdf_path
+
+
+def _three_public_table_grid(
+    total: str, overseas: str, vehicle: str, purchase: str, operation: str, reception: str,
+) -> list[list[str]]:
+    return [
+        ["财政拨款“三公”经费", "", "", "", "", "", "", "", "", "", "", ""],
+        ["合计", "", "因公出国(境)费", "", "公务用车购置及运行维护费", "", "", "", "", "", "公务接待费", ""],
+        ["", "", "", "", "小计", "", "公务用车购置费", "", "公务用车运行维护费", "", "", ""],
+        ["预算数", "决算数"] * 6,
+        ["0.00", total, "0.00", overseas, "0.00", vehicle, "0.00", purchase, "0.00", operation, "0.00", reception],
+    ]
+
+
+@pytest.mark.parametrize(("code", "expected", "lines", "must_contain"), [
+    (
+        "P01", "待复核",
+        [
+            "七、财政拨款“三公”经费支出决算情况说明",
+            "2025年度“三公”经费财政拨款支出决算数比2024年度增加27万元。",
+            "公务用车购置及运行维护费支出决算同比增加27万元。",
+            "公务用车购置及运行维护费支出增加的主要原因是本年新购置1辆公务用车。",
+            "（二）“三公”经费财政拨款支出决算具体情况说明。",
+            "2、公务用车购置及运行维护费支出52万元，其中：",
+            "公务用车购置支出为18万元。公务用车运行维护支出34万元。",
+            "上年公务用车购置支出为0万元。上年公务用车运行维护支出25万元。",
+        ],
+        ("运行维护费", "缺少具体同比原因"),
+    ),
+    (
+        "P02", "是",
+        [
+            "七、财政拨款“三公”经费支出决算情况说明",
+            "2025年度“三公”经费财政拨款支出决算数比2024年度增加27万元。",
+            "公务用车购置及运行维护费支出决算同比增加27万元。",
+            "公务用车购置及运行维护费支出增加的主要原因是本年新购置1辆公务用车，",
+            "本年公务车辆维修次数也较上年增加。",
+            "（二）“三公”经费财政拨款支出决算具体情况说明。",
+            "2、公务用车购置及运行维护费支出52万元，其中：",
+            "公务用车购置支出为18万元。公务用车运行维护支出34万元。",
+            "上年公务用车购置支出为0万元。上年公务用车运行维护支出25万元。",
+        ],
+        ("新购置1辆公务用车", "维修次数也较上年增加"),
+    ),
+    (
+        "P03", "是",
+        [
+            "七、财政拨款“三公”经费支出决算情况说明",
+            "2025年度“三公”经费财政拨款支出决算数比2024年度增加18万元。",
+            "公务用车购置及运行维护费支出决算同比增加18万元。",
+            "公务用车购置及运行维护费支出增加的主要原因是本年新购置1辆公务用车。",
+            "（二）“三公”经费财政拨款支出决算具体情况说明。",
+            "2、公务用车购置及运行维护费支出43万元，其中：",
+            "公务用车购置支出为18万元。公务用车运行维护支出25万元。",
+            "上年公务用车购置支出为0万元。上年公务用车运行维护支出25万元。",
+        ],
+        ("购置费变动原因", "运行维护费同比无变动"),
+    ),
+    (
+        "P04", "待复核",
+        [
+            "七、财政拨款“三公”经费支出决算情况说明",
+            "2025年度“三公”经费财政拨款支出决算数比2024年度减少2万元。",
+            "公务用车购置及运行维护费支出决算同比减少2万元。",
+            "公务用车购置及运行维护费支出减少的主要原因是本年未购置公务用车。",
+            "（二）“三公”经费财政拨款支出决算具体情况说明。",
+            "2、公务用车购置及运行维护费支出6万元，其中：",
+            "公务用车购置支出为0万元。公务用车运行维护支出6万元。",
+            "上年公务用车购置支出为5万元。上年公务用车运行维护支出3万元。",
+        ],
+        ("本年未购置已有依据", "运行维护费仍缺少具体同比原因"),
+    ),
+    (
+        "P05", "是",
+        [
+            "七、财政拨款“三公”经费支出决算情况说明",
+            "2025年度“三公”经费财政拨款支出决算数比2024年度减少5万元。",
+            "公务用车购置及运行维护费支出决算同比减少5万元。",
+            "公务用车购置及运行维护费支出减少的主要原因是本年未购置公务用车。",
+            "（二）“三公”经费财政拨款支出决算具体情况说明。",
+            "2、公务用车购置及运行维护费支出3万元，其中：",
+            "公务用车购置支出为0万元。公务用车运行维护支出3万元。",
+            "上年公务用车购置支出为5万元。上年公务用车运行维护支出3万元。",
+        ],
+        ("本年未购置已有依据", "运行维护费同比无变动"),
+    ),
+    (
+        "P06", "待复核",
+        [
+            "七、财政拨款“三公”经费支出决算情况说明",
+            "2025年度“三公”经费财政拨款支出决算数比2024年度增加2万元。",
+            "公务用车购置及运行维护费支出决算同比增加2万元。",
+            "公务用车购置及运行维护费支出增加的主要原因是本年计划购置1辆公务用车，实际购置0辆。",
+            "（二）“三公”经费财政拨款支出决算具体情况说明。",
+            "2、公务用车购置及运行维护费支出4万元，其中：",
+            "公务用车购置支出为0万元。公务用车运行维护支出4万元。",
+        ],
+        ("未说明导致变动的具体业务变化",),
+    ),
+    (
+        "P07", "是",
+        [
+            "七、财政拨款“三公”经费支出决算情况说明",
+            "2025年度“三公”经费财政拨款支出决算数比2024年度增加2万元。",
+            "公务用车购置及运行维护费支出决算同比增加2万元。",
+            "公务用车购置及运行维护费支出增加的主要原因是本年实际购置1辆公务用车。",
+            "（二）“三公”经费财政拨款支出决算具体情况说明。",
+            "2、公务用车购置及运行维护费支出4万元，其中：",
+            "公务用车购置支出为2万元。公务用车运行维护支出2万元。",
+            "上年公务用车购置支出为0万元。上年公务用车运行维护支出2万元。",
+        ],
+        ("实际购置1辆公务用车", "运行维护费同比无变动"),
+    ),
+    (
+        "P08", "待复核",
+        [
+            "七、财政拨款“三公”经费支出决算情况说明",
+            "2025年度“三公”经费财政拨款支出决算数比2024年度增加2万元。",
+            "公务用车购置及运行维护费支出决算同比增加2万元。",
+            "公务用车购置及运行维护费支出增加的主要原因是本年讨论是否增加车辆维修次数，维修次数仍与上年相同。",
+        ],
+        ("未说明导致该分项变动的具体业务变化",),
+    ),
+    (
+        "P09", "是",
+        [
+            "七、财政拨款“三公”经费支出决算情况说明",
+            "2025年度“三公”经费财政拨款支出决算数比2024年度增加2万元。",
+            "公务用车购置及运行维护费支出决算同比增加2万元。",
+            "公务用车购置及运行维护费支出增加的主要原因是本年车辆维修次数较上年增加。",
+        ],
+        ("本年车辆维修次数较上年增加",),
+    ),
+    (
+        "P10", "是",
+        [
+            "七、财政拨款“三公”经费支出决算情况说明",
+            "2025年度“三公”经费财政拨款支出决算数比2024年度增加2万元。",
+            "公务用车购置及运行维护费支出决算同比增加2万元。",
+            "公务用车购置及运行维护费支出增加的主要原因是本年车辆维修次数由上年的2次增至8次。",
+        ],
+        ("由上年的2次增至8次",),
+    ),
+    (
+        "P11", "待复核",
+        [
+            "七、财政拨款“三公”经费支出决算情况说明",
+            "2025年度“三公”经费财政拨款支出决算数比2024年度增加2万元。",
+            "公务用车购置及运行维护费支出决算同比增加2万元。",
+            "公务用车购置及运行维护费支出增加的主要原因是本年车辆维修次数没有增加，费用增支原因尚待核实。",
+        ],
+        ("原文明示原因尚待核实或补充",),
+    ),
+    (
+        "P12", "待复核",
+        [
+            "七、财政拨款“三公”经费支出决算情况说明",
+            "2025年度“三公”经费财政拨款支出决算数比2024年度增加2万元。",
+            "公务用车购置及运行维护费支出决算同比增加2万元。",
+            "公务用车购置及运行维护费支出增加的主要原因是明年计划增加车辆维修次数。",
+        ],
+        ("未说明导致该分项变动的具体业务变化",),
+    ),
+    (
+        "P13", "是",
+        [
+            "七、财政拨款“三公”经费支出决算情况说明",
+            "2025年度“三公”经费财政拨款支出决算数比2024年度持平。",
+            "公务用车购置及运行维护费支出决算同比持平。",
+            "公务接待费支出决算同比持平。",
+        ],
+        ("同比持平",),
+    ),
+    (
+        "P14", "待复核",
+        [
+            "七、财政拨款“三公”经费支出决算情况说明",
+            "2025年度“三公”经费财政拨款支出决算数比2024年度减少2万元。",
+            "公务用车购置及运行维护费支出决算同比减少2万元。",
+            "公务用车购置及运行维护费支出减少的主要原因是按照实际业务开展情况支付。",
+        ],
+        ("未说明导致该分项变动的具体业务变化",),
+    ),
+])
+def test_d21_independent_14_controls(
+    tmp_path: Path, code: str, expected: str, lines: list[str], must_contain: tuple[str, ...],
+) -> None:
+    pdf = tmp_path / f"{code}.pdf"
+    _create_sample_pdf(pdf, [lines], fontname="china-s")
+    payload = {"status": "done", "report_kind": "final", "fiscal_year": 2025, "doc_type": "dept_final"}
+    xlsx, *_ = build_customer_xlsx_bytes(f"probe-{code}", payload, source_pdf_path=pdf)
+    cells = _read_xlsx_sheets(xlsx)["sheets"]["公开情况检查表"]["cells"]
+    assert cells["D21"] == expected
+    for snippet in must_contain:
+        assert snippet in cells["E21"]
+
+
+@pytest.mark.parametrize(("doc_type", "year", "delta_word", "reason", "cross_page", "reason_first", "expected"), [
+    ("unit_final", 2025, "增加2万元", "本年计划购置1辆公务用车，实际购置0辆", False, False, "待复核"),
+    ("dept_final", 2026, "增加2万元", "本年实际购置1辆公务用车", True, False, "是"),
+    ("unit_final", 2026, "增加2万元", "车辆维修次数由2025年的2次增至8次", False, False, "是"),
+    ("dept_final", 2025, "减少2万元", "车辆维修次数由上年的8次降至2次", True, False, "是"),
+    ("unit_final", 2025, "增加2万元", "车辆维修次数由上年的8次降至2次", False, False, "待复核"),
+    ("dept_final", 2025, "增加2万元", "车辆维修次数由上年的2次降至8次", False, False, "待复核"),
+    ("unit_final", 2025, "增加2万元", "拟增加车辆维修次数", False, True, "待复核"),
+    ("dept_final", 2026, "减少2万元", "按实际需要据实列支", False, False, "待复核"),
+    ("unit_final", 2025, "减少2万元", "严格执行相关规定合理安排支出", False, False, "待复核"),
+    ("dept_final", 2026, "增加2万元", "根据工作实际安排使用", False, False, "待复核"),
+])
+def test_d21_paired_semantic_variations_and_vague_rewrites(
+    tmp_path: Path,
+    doc_type: str,
+    year: int,
+    delta_word: str,
+    reason: str,
+    cross_page: bool,
+    reason_first: bool,
+    expected: str,
+) -> None:
+    pdf = tmp_path / "paired.pdf"
+    lead = "七、财政拨款“三公”经费支出决算情况说明"
+    budget = f"{year}年度“三公”经费支出决算低于年初预算，主要原因是本年车辆维修次数减少。"
+    yoy = f"{year}年度“三公”经费财政拨款支出决算数比{year - 1}年度{delta_word}。"
+    veh = f"公务用车购置及运行维护费支出决算同比{delta_word}。"
+    why = f"公务用车购置及运行维护费支出{delta_word[:2]}的主要原因是{reason}。"
+    if reason_first:
+        body_lines = [lead, budget, why, yoy, veh]
+    elif cross_page:
+        body_lines = [lead, budget, yoy, veh]
+    else:
+        body_lines = [lead, budget, yoy, veh, why]
+    pages = [body_lines, [why]] if cross_page else [body_lines]
+    _create_sample_pdf(pdf, pages, fontname="china-s")
+    payload = {"status": "done", "report_kind": "final", "fiscal_year": year, "doc_type": doc_type}
+    xlsx, *_ = build_customer_xlsx_bytes("d21-var", payload, source_pdf_path=pdf)
+    cells = _read_xlsx_sheets(xlsx)["sheets"]["公开情况检查表"]["cells"]
+    assert cells["D21"] == expected
+
+
+def test_d21_cross_year_vehicle_components_and_prior_lookup(tmp_path: Path) -> None:
+    from src.services.final_prior_year import clear_prior_source_cache, find_prior_final_source
+
+    clear_prior_source_cache()
+    upload_root = tmp_path / "uploads"
+
+    # 1. 上年表购置栏空白而正文写明 0 万元；本年购置与运维均变动，缺运维原因 -> 待复核
+    _write_upload_job(
+        upload_root, "job-2024-a",
+        org_id="org-a", org_name="测试单位甲", fiscal_year=2024,
+        doc_type="unit_final", filename="测试单位甲2024年度单位决算.pdf",
+        pages_lines=[
+            ["测试单位甲2024年度单位决算"],
+            [
+                "七、财政拨款“三公”经费支出决算情况说明",
+                "（一）“三公”经费财政拨款支出决算总体情况说明。",
+                "2024年度“三公”经费支出决算5.00万元。",
+                "（二）“三公”经费财政拨款支出决算具体情况说明。",
+                "1、因公出国（境）费支出0.00万元。",
+                "2、公务用车购置及运行维护费支出5.00万元。其中：公务用车购置支出为0.00万元。",
+                "公务用车运行维护支出5.00万元。",
+                "3、公务接待费支出0.00万元。",
+            ],
+        ],
+        table_page_rows=_three_public_table_grid("5.00", "", "5.00", "", "5.00", ""),
+    )
+    pdf_2025_a = _write_upload_job(
+        upload_root, "job-2025-a",
+        org_id="org-a", org_name="测试单位甲", fiscal_year=2025,
+        doc_type="unit_final", filename="测试单位甲2025年度单位决算.pdf",
+        pages_lines=[
+            ["测试单位甲2025年度单位决算"],
+            [
+                "七、财政拨款“三公”经费支出决算情况说明",
+                "（一）“三公”经费财政拨款支出决算总体情况说明。",
+                "2025年度“三公”经费财政拨款支出决算数比2024年度增加20.00万元。",
+                "公务用车购置及运行维护费支出决算增加20.00万元。",
+                "主要原因是2025年新购置1辆公务用车。",
+                "（二）“三公”经费财政拨款支出决算具体情况说明。",
+                "2、公务用车购置及运行维护费支出25.00万元。其中：",
+                "公务用车购置支出为18.00万元。公务用车运行维护支出7.00万元。",
+            ],
+        ],
+        table_page_rows=_three_public_table_grid("25.00", "0.00", "25.00", "18.00", "7.00", "0.00"),
+    )
+    payload_a = {
+        "job_id": "job-2025-a", "status": "done", "report_kind": "final",
+        "fiscal_year": 2025, "doc_type": "unit_final",
+        "organization_id": "org-a", "organization_name": "测试单位甲",
+    }
+    xlsx_a, *_ = build_customer_xlsx_bytes("job-2025-a", payload_a, source_pdf_path=pdf_2025_a)
+    cells_a = _read_xlsx_sheets(xlsx_a)["sheets"]["公开情况检查表"]["cells"]
+    assert cells_a["D21"] == "待复核"
+    assert "0.00→18.00 万元" in cells_a["E21"]
+    assert "5.00→7.00 万元" in cells_a["E21"]
+    assert "运行维护费仍缺少具体同比原因" in cells_a["E21"]
+
+    # 2. 净额持平但分项反向变动（购置 -10、运维 +10）：若只有购置原因 -> 待复核；两项皆备 -> 是
+    _write_upload_job(
+        upload_root, "job-2024-flat",
+        org_id="org-flat", org_name="测试单位乙", fiscal_year=2024,
+        doc_type="dept_final", filename="测试单位乙2024年度部门决算.pdf",
+        pages_lines=[
+            ["测试单位乙2024年度部门决算"],
+            [
+                "七、财政拨款“三公”经费支出决算情况说明",
+                "（二）“三公”经费财政拨款支出决算具体情况说明。",
+                "1、因公出国（境）费支出0.00万元。",
+                "2、公务用车购置及运行维护费支出15.00万元。其中：公务用车购置支出为10.00万元。",
+                "公务用车运行维护支出5.00万元。",
+                "3、公务接待费支出0.00万元。",
+            ],
+        ],
+    )
+    pdf_flat_miss = _write_upload_job(
+        upload_root, "job-2025-flat-miss",
+        org_id="org-flat", org_name="测试单位乙", fiscal_year=2025,
+        doc_type="dept_final", filename="测试单位乙2025年度部门决算.pdf",
+        pages_lines=[
+            ["测试单位乙2025年度部门决算"],
+            [
+                "七、财政拨款“三公”经费支出决算情况说明",
+                "2025年度“三公”经费财政拨款支出决算数与2024年度持平。",
+                "公务用车购置及运行维护费支出决算持平。主要原因是本年未购置公务用车。",
+                "（二）“三公”经费财政拨款支出决算具体情况说明。",
+                "2、公务用车购置及运行维护费支出15.00万元。其中：公务用车购置支出为0.00万元。",
+                "公务用车运行维护支出15.00万元。",
+            ],
+        ],
+    )
+    payload_flat = {
+        "job_id": "job-2025-flat-miss", "status": "done", "report_kind": "final",
+        "fiscal_year": 2025, "doc_type": "dept_final",
+        "organization_id": "org-flat", "organization_name": "测试单位乙",
+    }
+    xlsx_fm, *_ = build_customer_xlsx_bytes("job-2025-flat-miss", payload_flat, source_pdf_path=pdf_flat_miss)
+    cells_fm = _read_xlsx_sheets(xlsx_fm)["sheets"]["公开情况检查表"]["cells"]
+    assert cells_fm["D21"] == "待复核"
+    assert "运行维护费增加 10.00 万元" in cells_fm["E21"]
+
+    pdf_flat_ok = _write_upload_job(
+        upload_root, "job-2025-flat-ok",
+        org_id="org-flat", org_name="测试单位乙", fiscal_year=2025,
+        doc_type="dept_final", filename="测试单位乙2025年度部门决算.pdf",
+        pages_lines=[
+            ["测试单位乙2025年度部门决算"],
+            [
+                "七、财政拨款“三公”经费支出决算情况说明",
+                "2025年度“三公”经费财政拨款支出决算数与2024年度持平。",
+                "公务用车购置及运行维护费支出决算持平。主要原因是本年未购置公务用车，且车辆维修次数较上年增加。",
+                "（二）“三公”经费财政拨款支出决算具体情况说明。",
+                "2、公务用车购置及运行维护费支出15.00万元。其中：公务用车购置支出为0.00万元。",
+                "公务用车运行维护支出15.00万元。",
+            ],
+        ],
+    )
+    payload_flat_ok = {**payload_flat, "job_id": "job-2025-flat-ok"}
+    xlsx_fo, *_ = build_customer_xlsx_bytes("job-2025-flat-ok", payload_flat_ok, source_pdf_path=pdf_flat_ok)
+    cells_fo = _read_xlsx_sheets(xlsx_fo)["sheets"]["公开情况检查表"]["cells"]
+    assert cells_fo["D21"] == "是"
+
+    pdf_flat_total = _write_upload_job(
+        upload_root, "job-2025-flat-total",
+        org_id="org-flat", org_name="测试单位乙", fiscal_year=2025,
+        doc_type="dept_final", filename="测试单位乙2025年度部门决算总额原因.pdf",
+        pages_lines=[
+            ["测试单位乙2025年度部门决算"],
+            [
+                "七、财政拨款“三公”经费支出决算情况说明",
+                "2025年度“三公”经费财政拨款支出决算数与2024年度持平。",
+                "主要原因是本年未购置公务用车，且车辆维修次数较上年增加。",
+                "（二）“三公”经费财政拨款支出决算具体情况说明。",
+                "2、公务用车购置及运行维护费支出15.00万元。其中：公务用车购置支出为0.00万元。",
+                "公务用车运行维护支出15.00万元。",
+            ],
+        ],
+    )
+    xlsx_ft, *_ = build_customer_xlsx_bytes(
+        "job-2025-flat-total", {**payload_flat, "job_id": "job-2025-flat-total"}, source_pdf_path=pdf_flat_total,
+    )
+    cells_ft = _read_xlsx_sheets(xlsx_ft)["sheets"]["公开情况检查表"]["cells"]
+    assert cells_ft["D21"] == "是"
+
+    # 3. 镜像漏判（如融媒体中心：仅写已更新新能源车维保，缺购置原因）-> 待复核
+    pdf_mirror = _write_upload_job(
+        upload_root, "job-2025-mirror",
+        org_id="org-a", org_name="测试单位甲", fiscal_year=2025,
+        doc_type="unit_final", filename="测试单位甲2025镜像.pdf",
+        pages_lines=[
+            ["测试单位甲2025年度单位决算"],
+            [
+                "七、财政拨款“三公”经费支出决算情况说明",
+                "2025年度“三公”经费财政拨款支出决算数比2024年度增加18.50万元。",
+                "公务用车购置及运行维护费支出决算增加18.50万元。",
+                "主要原因是2025年未更新公务车辆维保费用有较大增长，已更新新能源车维保也有小幅增加。",
+                "（二）“三公”经费财政拨款支出决算具体情况说明。",
+                "2、公务用车购置及运行维护费支出23.50万元。其中：公务用车购置支出为17.99万元。",
+                "公务用车运行维护支出5.51万元。",
+            ],
+        ],
+    )
+    xlsx_mir, *_ = build_customer_xlsx_bytes(
+        "job-2025-mirror", {**payload_a, "job_id": "job-2025-mirror"}, source_pdf_path=pdf_mirror,
+    )
+    cells_mir = _read_xlsx_sheets(xlsx_mir)["sheets"]["公开情况检查表"]["cells"]
+    assert cells_mir["D21"] == "待复核"
+    assert "购置费仍缺少具体同比原因" in cells_mir["E21"]
+
+    # 4. 上年多版本（不同 sha256）、同哈希确定性选最小 job_id、缓存及口径不一致
+    pdf_dup_b = _write_upload_job(
+        upload_root, "job-2024-dup-b",
+        org_id="org-dup", org_name="重复单位", fiscal_year=2024,
+        doc_type="dept_final", filename="2024.pdf",
+        pages_lines=[["重复单位2024年度部门决算"], ["内容一"]],
+    )
+    pdf_dup_a = _write_upload_job(
+        upload_root, "job-2024-dup-a",
+        org_id="org-dup", org_name="重复单位", fiscal_year=2024,
+        doc_type="dept_final", filename="2024.pdf",
+        pages_lines=[["重复单位2024年度部门决算"], ["内容一"]],
+    )
+    raw_dup = pdf_dup_b.read_bytes()
+    pdf_dup_a.write_bytes(raw_dup)
+    meta_a_path = pdf_dup_a.parent / "job_meta.json"
+    meta_a = json.loads(meta_a_path.read_text(encoding="utf-8"))
+    meta_a["checksum"] = hashlib.sha256(raw_dup).hexdigest()
+    meta_a_path.write_text(json.dumps(meta_a, ensure_ascii=False), encoding="utf-8")
+    clear_prior_source_cache()
+    dup_lookup = find_prior_final_source(
+        upload_root, current_job_id="job-2025-dup", organization_id="org-dup",
+        organization_name="重复单位", fiscal_year=2025, department=True,
+    )
+    assert dup_lookup.source is not None and dup_lookup.source.job_id == "job-2024-dup-a"
+    # 命中缓存
+    cached_lookup = find_prior_final_source(
+        upload_root, current_job_id="job-2025-dup", organization_id="org-dup",
+        organization_name="重复单位", fiscal_year=2025, department=True,
+    )
+    assert cached_lookup == dup_lookup
+
+    _write_upload_job(
+        upload_root, "job-2024-dup-c",
+        org_id="org-dup", org_name="重复单位", fiscal_year=2024,
+        doc_type="dept_final", filename="2024b.pdf",
+        pages_lines=[["重复单位2024年度部门决算"], ["内容二（不同版本）"]],
+    )
+    multi_lookup = find_prior_final_source(
+        upload_root, current_job_id="job-2025-dup", organization_id="org-dup",
+        organization_name="重复单位", fiscal_year=2025, department=True,
+    )
+    assert multi_lookup.source is None and "2个不同版本" in multi_lookup.gap
+
+    _write_upload_job(
+        upload_root, "job-2024-scope",
+        org_id="org-scope", org_name="口径单位", fiscal_year=2024,
+        doc_type="unit_final", filename="2024.pdf",
+        pages_lines=[["口径单位2024年度单位决算"]],
+    )
+    scope_lookup = find_prior_final_source(
+        upload_root, current_job_id="job-2025-scope", organization_id="org-scope",
+        organization_name="口径单位", fiscal_year=2025, department=True,
+    )
+    assert scope_lookup.source is None and "口径不一致" in scope_lookup.gap
+
+
+def test_d21_no_purchase_plan_without_prior_new_school_and_yichuan_conflicts(tmp_path: Path) -> None:
+    from src.services.final_prior_year import clear_prior_source_cache
+
+    clear_prior_source_cache()
+    upload_root = tmp_path / "uploads"
+
+    # 1. “本年度无公务车购置计划”在缺上年原件时不得当作未来计划过滤，但因缺运维及上年基期仍应待复核
+    pdf_no_plan = _write_upload_job(
+        upload_root, "job-no-plan",
+        org_id="org-no-plan", org_name="休养所", fiscal_year=2025,
+        doc_type="unit_final", filename="休养所2025.pdf",
+        pages_lines=[
+            ["休养所2025年度单位决算"],
+            [
+                "七、财政拨款“三公”经费支出决算情况说明",
+                "2025年度“三公”经费财政拨款支出决算数比2024年度减少27.81万元。",
+                "公务用车购置及运行维护费支出决算减少27.81万元。",
+                "公务用车购置及运行维护费支出减少的主要原因是本年度无公务车购置计划。",
+                "（二）“三公”经费财政拨款支出决算具体情况说明。",
+                "2、公务用车购置及运行维护费支出1.29万元。其中：公务用车购置支出为0万元。",
+                "公务用车运行维护支出1.29万元。",
+            ],
+        ],
+    )
+    xlsx_np, *_ = build_customer_xlsx_bytes(
+        "job-no-plan",
+        {"job_id": "job-no-plan", "status": "done", "report_kind": "final", "fiscal_year": 2025,
+         "doc_type": "unit_final", "organization_id": "org-no-plan", "organization_name": "休养所"},
+        source_pdf_path=pdf_no_plan,
+    )
+    cells_np = _read_xlsx_sheets(xlsx_np)["sheets"]["公开情况检查表"]["cells"]
+    assert cells_np["D21"] == "待复核"
+    assert "本年未购置已有依据" in cells_np["E21"]
+    assert "未匹配到同一单位2024年度决算原件" in cells_np["E21"]
+    assert "运行维护费仍缺少具体同比原因" in cells_np["E21"]
+
+    # 2. 新设学校无上年基期
+    pdf_new_school = tmp_path / "新开学校2025.pdf"
+    _create_sample_pdf(pdf_new_school, [[
+        "七、财政拨款“三公”经费支出决算情况说明",
+        "（一）“三公”经费财政拨款支出决算总体情况说明。",
+        "“三公”经费财政拨款支出年初预算为0.00万元，支出决算为0.00万元。",
+        "2025年度“三公”经费支出决算数与预算数持平。",
+        "2025年度“三公”经费财政拨款支出决算数0.00万元，",
+        "学校为2025年9月新开学校，无2024年度支出决算数。",
+        "（二）“三公”经费财政拨款支出决算具体情况说明。",
+        "新开学校2025年度无“三公”经费财政拨款支出。",
+    ]], fontname="china-s")
+    xlsx_ns, *_ = build_customer_xlsx_bytes(
+        "job-new-school",
+        {"status": "done", "report_kind": "final", "fiscal_year": 2025, "doc_type": "unit_final"},
+        source_pdf_path=pdf_new_school,
+    )
+    cells_ns = _read_xlsx_sheets(xlsx_ns)["sheets"]["公开情况检查表"]["cells"]
+    assert cells_ns["D21"] == "待复核"
+    assert "2025年9月新开学校" in cells_ns["E21"]
+    assert "无2024年度支出决算数" in cells_ns["E21"]
+    assert "待人工核对" in cells_ns["E21"]
+
+    # 3. 宜川式三重依据：0.30 总额分项差额 + 两年表 23.45->19.56 (-3.89 vs -3.59) + 接待依据保留
+    _write_upload_job(
+        upload_root, "job-yichuan-2024",
+        org_id="org-yc", org_name="宜川街道", fiscal_year=2024,
+        doc_type="dept_final", filename="宜川2024部门决算.pdf",
+        pages_lines=[
+            ["宜川街道2024年度部门决算"],
+            [
+                "七、财政拨款“三公”经费支出决算情况说明",
+                "（二）“三公”经费财政拨款支出决算具体情况说明。",
+                "1、因公出国（境）费支出0.00万元。",
+                "2、公务用车购置及运行维护费支出23.45万元。其中：公务用车运行维护支出23.45万元。",
+            ],
+        ],
+        table_page_rows=_three_public_table_grid("23.45", "0", "23.45", "0", "23.45", "0"),
+    )
+    pdf_yc_2025 = _write_upload_job(
+        upload_root, "job-yichuan-2025",
+        org_id="org-yc", org_name="宜川街道", fiscal_year=2025,
+        doc_type="dept_final", filename="宜川2025部门决算.pdf",
+        pages_lines=[
+            ["宜川街道2025年度部门决算"],
+            [
+                "七、财政拨款“三公”经费支出决算情况说明",
+                "（一）“三公”经费财政拨款支出决算总体情况说明。",
+                "2025年度“三公”经费财政拨款支出决算数比2024年度减少3.59万元，其中：",
+                "公务用车购置及运行维护费支出决算减少3.59万元；公务接待费支出决算增加0.3万元。",
+                "公务用车购置及运行维护费支出减少的主要原因是对公车严格管理，合理用车。",
+                "公务接待费支出增加的主要原因是产生公务接待。",
+                "（二）“三公”经费财政拨款支出决算具体情况说明。",
+                "1、因公出国（境）费支出决算0.00万元。",
+                "2、公务用车购置及运行维护费支出19.56万元。其中：公务用车运行维护支出19.56万元。",
+                "3、公务接待费支出0.3万元。公务接待费支出决算为0.3万元，接待批次1次、接待15人次。",
+            ],
+        ],
+        table_page_rows=_three_public_table_grid("19.86", "0.00", "19.56", "", "19.56", "0.30"),
+    )
+    xlsx_yc, *_ = build_customer_xlsx_bytes(
+        "job-yichuan-2025",
+        {"job_id": "job-yichuan-2025", "status": "done", "report_kind": "final", "fiscal_year": 2025,
+         "doc_type": "dept_final", "organization_id": "org-yc", "organization_name": "宜川街道"},
+        source_pdf_path=pdf_yc_2025,
+    )
+    cells_yc = _read_xlsx_sheets(xlsx_yc)["sheets"]["公开情况检查表"]["cells"]
+    assert cells_yc["D21"] == "待复核"
+    assert "分项净减少 3.29 万元" in cells_yc["E21"]
+    assert "相差 0.30 万元" in cells_yc["E21"]
+    assert "23.45 降至 19.56 万元" in cells_yc["E21"]
+    assert "实际减少 3.89 万元" in cells_yc["E21"]
+    assert "运行维护费仍缺少具体同比原因" in cells_yc["E21"]
+    assert "接待批次1次" in cells_yc["E21"]
+
+    # 4. 机构合并更名，跨年仅作参考不可判“是”
+    _write_upload_job(
+        upload_root, "job-merge-2024",
+        org_id="org-merge", org_name="合并前旧中心", fiscal_year=2024,
+        doc_type="unit_final", filename="旧中心2024.pdf",
+        pages_lines=[
+            ["合并前旧中心2024年度单位决算"],
+            [
+                "七、财政拨款“三公”经费支出决算情况说明",
+                "（二）“三公”经费财政拨款支出决算具体情况说明。",
+                "2、公务用车购置及运行维护费支出10.00万元。其中：公务用车购置支出为0.00万元。",
+                "公务用车运行维护支出10.00万元。",
+            ],
+        ],
+    )
+    pdf_merge_2025 = _write_upload_job(
+        upload_root, "job-merge-2025",
+        org_id="org-merge", org_name="合并后新中心", fiscal_year=2025,
+        doc_type="unit_final", filename="新中心2025.pdf",
+        pages_lines=[
+            ["合并后新中心2025年度单位决算"],
+            [
+                "一、收入支出决算总体情况说明",
+                "主要原因：机构合并。",
+                "七、财政拨款“三公”经费支出决算情况说明",
+                "2025年度“三公”经费财政拨款支出决算数比2024年度增加18.00万元。",
+                "公务用车购置及运行维护费支出决算增加18.00万元。主要原因是2025年新购置1辆公务用车。",
+                "（二）“三公”经费财政拨款支出决算具体情况说明。",
+                "2、公务用车购置及运行维护费支出28.00万元。其中：公务用车购置支出为18.00万元。",
+                "公务用车运行维护支出10.00万元。",
+            ],
+        ],
+    )
+    xlsx_mg, *_ = build_customer_xlsx_bytes(
+        "job-merge-2025",
+        {"job_id": "job-merge-2025", "status": "done", "report_kind": "final", "fiscal_year": 2025,
+         "doc_type": "unit_final", "organization_id": "org-merge", "organization_name": "合并后新中心"},
+        source_pdf_path=pdf_merge_2025,
+    )
+    cells_mg = _read_xlsx_sheets(xlsx_mg)["sheets"]["公开情况检查表"]["cells"]
+    assert cells_mg["D21"] == "待复核"
+    assert "机构调整" in cells_mg["E21"]
+
+    # 5. 上年正文存在 vehicle 金额冲突时不抛 KeyError 且判待复核
+    _write_upload_job(
+        upload_root, "job-conflict-2024",
+        org_id="org-conf", org_name="投促测试单位", fiscal_year=2024,
+        doc_type="dept_final", filename="投促2024.pdf",
+        pages_lines=[
+            ["投促测试单位2024年度部门决算"],
+            [
+                "七、财政拨款“三公”经费支出决算情况说明",
+                "公务用车购置及运行维护费支出决算为3.20万元。",
+                "公务用车购置及运行维护费支出决算0.00万元。",
+                "（二）“三公”经费财政拨款支出决算具体情况说明。",
+                "2、公务用车购置及运行维护费支出决算3.20万元。其中：公务用车购置支出为0.00万元。",
+                "公务用车运行维护支出3.20万元。",
+            ],
+        ],
+    )
+    pdf_conf_2025 = _write_upload_job(
+        upload_root, "job-conflict-2025",
+        org_id="org-conf", org_name="投促测试单位", fiscal_year=2025,
+        doc_type="dept_final", filename="投促2025.pdf",
+        pages_lines=[
+            ["投促测试单位2025年度部门决算"],
+            [
+                "七、财政拨款“三公”经费支出决算情况说明",
+                "2025年度“三公”经费财政拨款支出决算数比2024年度减少0.02万元。",
+                "公务用车购置及运行维护费支出决算减少0.02万元。主要原因是按实际结算。",
+                "（二）“三公”经费财政拨款支出决算具体情况说明。",
+                "2、公务用车购置及运行维护费支出3.18万元。其中：公务用车购置支出为0.00万元。",
+                "公务用车运行维护支出3.18万元。",
+            ],
+        ],
+    )
+    xlsx_conf, *_ = build_customer_xlsx_bytes(
+        "job-conflict-2025",
+        {"job_id": "job-conflict-2025", "status": "done", "report_kind": "final", "fiscal_year": 2025,
+         "doc_type": "dept_final", "organization_id": "org-conf", "organization_name": "投促测试单位"},
+        source_pdf_path=pdf_conf_2025,
+    )
+    cells_conf = _read_xlsx_sheets(xlsx_conf)["sheets"]["公开情况检查表"]["cells"]
+    assert cells_conf["D21"] == "待复核"
+    assert "正文金额不一致" in cells_conf["E21"]
+
+    # 6. 两年总额变动与正文同比不一致且无机构合并词时，不误写“本年原件载明机构调整”
+    _write_upload_job(
+        upload_root, "job-nomerge-2024",
+        org_id="org-nomerge", org_name="独立对照单位", fiscal_year=2024,
+        doc_type="unit_final", filename="独立对照2024.pdf",
+        pages_lines=[
+            ["独立对照单位2024年度单位决算"],
+            [
+                "七、财政拨款“三公”经费支出决算情况说明",
+                "2024年度“三公”经费支出决算为9.57万元。",
+                "（二）“三公”经费财政拨款支出决算具体情况说明。",
+                "2、公务用车购置及运行维护费支出9.57万元。其中：公务用车购置支出为0.00万元。",
+                "公务用车运行维护支出9.57万元。",
+            ],
+        ],
+    )
+    pdf_nomerge_2025 = _write_upload_job(
+        upload_root, "job-nomerge-2025",
+        org_id="org-nomerge", org_name="独立对照单位", fiscal_year=2025,
+        doc_type="unit_final", filename="独立对照2025.pdf",
+        pages_lines=[
+            ["独立对照单位2025年度单位决算"],
+            [
+                "七、财政拨款“三公”经费支出决算情况说明",
+                "2025年度“三公”经费支出决算为7.25万元。",
+                "2025年度“三公”经费财政拨款支出决算数与2024年度持平。",
+                "（二）“三公”经费财政拨款支出决算具体情况说明。",
+                "2、公务用车购置及运行维护费支出7.25万元。其中：公务用车购置支出为0.00万元。",
+                "公务用车运行维护支出7.25万元。",
+            ],
+        ],
+    )
+    xlsx_nm, *_ = build_customer_xlsx_bytes(
+        "job-nomerge-2025",
+        {"job_id": "job-nomerge-2025", "status": "done", "report_kind": "final", "fiscal_year": 2025,
+         "doc_type": "unit_final", "organization_id": "org-nomerge", "organization_name": "独立对照单位"},
+        source_pdf_path=pdf_nomerge_2025,
+    )
+    cells_nm = _read_xlsx_sheets(xlsx_nm)["sheets"]["公开情况检查表"]["cells"]
+    assert cells_nm["D21"] == "待复核"
+    assert "跨年总额与正文同比口径不一致" in cells_nm["E21"]
+    assert "本年原件载明机构调整" not in cells_nm["E21"]
+
+    # 7. 0.01 万元真实小额变动不得误判“无变动”：空泛理由判待复核，明确理由判是并保留原句
+    _write_upload_job(
+        upload_root, "job-small-2024",
+        org_id="org-small", org_name="小额变动单位", fiscal_year=2024,
+        doc_type="dept_final", filename="小额2024.pdf",
+        pages_lines=[
+            ["小额变动单位2024年度部门决算"],
+            [
+                "七、财政拨款“三公”经费支出决算情况说明",
+                "（二）“三公”经费财政拨款支出决算具体情况说明。",
+                "2、公务用车购置及运行维护费支出1.04万元。其中：公务用车购置支出为0.00万元。",
+                "公务用车运行维护支出1.04万元。",
+            ],
+        ],
+    )
+    pdf_small_bad = _write_upload_job(
+        upload_root, "job-small-2025-bad",
+        org_id="org-small", org_name="小额变动单位", fiscal_year=2025,
+        doc_type="dept_final", filename="小额2025空泛.pdf",
+        pages_lines=[
+            ["小额变动单位2025年度部门决算"],
+            [
+                "七、财政拨款“三公”经费支出决算情况说明",
+                "2025年度“三公”经费财政拨款支出决算数比2024年度减少0.01万元。",
+                "公务用车购置及运行维护费支出决算减少0.01万元。主要原因是按实际支出。",
+                "（二）“三公”经费财政拨款支出决算具体情况说明。",
+                "2、公务用车购置及运行维护费支出1.03万元。其中：公务用车购置支出为0.00万元。",
+                "公务用车运行维护支出1.03万元。",
+            ],
+        ],
+    )
+    xlsx_sb, *_ = build_customer_xlsx_bytes(
+        "job-small-2025-bad",
+        {"job_id": "job-small-2025-bad", "status": "done", "report_kind": "final", "fiscal_year": 2025,
+         "doc_type": "dept_final", "organization_id": "org-small", "organization_name": "小额变动单位"},
+        source_pdf_path=pdf_small_bad,
+    )
+    cells_sb = _read_xlsx_sheets(xlsx_sb)["sheets"]["公开情况检查表"]["cells"]
+    assert cells_sb["D21"] == "待复核"
+    assert "减少 0.01 万元" in cells_sb["E21"]
+    assert "两项均无变动" not in cells_sb["E21"]
+
+    pdf_small_ok = _write_upload_job(
+        upload_root, "job-small-2025-ok",
+        org_id="org-small", org_name="小额变动单位", fiscal_year=2025,
+        doc_type="dept_final", filename="小额2025明确.pdf",
+        pages_lines=[
+            ["小额变动单位2025年度部门决算"],
+            [
+                "七、财政拨款“三公”经费支出决算情况说明",
+                "2025年度“三公”经费财政拨款支出决算数比2024年度减少0.01万元。",
+                "公务用车购置及运行维护费支出决算减少0.01万元。主要原因是车辆运行维护事项减少。",
+                "（二）“三公”经费财政拨款支出决算具体情况说明。",
+                "2、公务用车购置及运行维护费支出1.03万元。其中：公务用车购置支出为0.00万元。",
+                "公务用车运行维护支出1.03万元。",
+            ],
+        ],
+    )
+    xlsx_so, *_ = build_customer_xlsx_bytes(
+        "job-small-2025-ok",
+        {"job_id": "job-small-2025-ok", "status": "done", "report_kind": "final", "fiscal_year": 2025,
+         "doc_type": "dept_final", "organization_id": "org-small", "organization_name": "小额变动单位"},
+        source_pdf_path=pdf_small_ok,
+    )
+    cells_so = _read_xlsx_sheets(xlsx_so)["sheets"]["公开情况检查表"]["cells"]
+    assert cells_so["D21"] == "是"
+    assert "减少 0.01 万元" in cells_so["E21"]
+    assert "车辆运行维护事项减少" in cells_so["E21"]
+
+    # 8. 无公车变动但接待费跨年变化而正文声称持平，必须由跨年总额矛盾拦截
+    _write_upload_job(
+        upload_root, "job-recflat-2024",
+        org_id="org-recflat", org_name="接待矛盾单位", fiscal_year=2024,
+        doc_type="unit_final", filename="接待矛盾2024.pdf",
+        pages_lines=[
+            ["接待矛盾单位2024年度单位决算"],
+            [
+                "七、财政拨款“三公”经费支出决算情况说明",
+                "2024年度“三公”经费支出决算为5.00万元。",
+                "（二）“三公”经费财政拨款支出决算具体情况说明。",
+                "1、因公出国（境）费支出0.00万元。",
+                "2、公务用车购置及运行维护费支出0.00万元。其中：公务用车购置支出为0.00万元。",
+                "公务用车运行维护支出0.00万元。",
+                "3、公务接待费支出决算5.00万元。",
+            ],
+        ],
+    )
+    pdf_rf_2025 = _write_upload_job(
+        upload_root, "job-recflat-2025",
+        org_id="org-recflat", org_name="接待矛盾单位", fiscal_year=2025,
+        doc_type="unit_final", filename="接待矛盾2025.pdf",
+        pages_lines=[
+            ["接待矛盾单位2025年度单位决算"],
+            [
+                "七、财政拨款“三公”经费支出决算情况说明",
+                "2025年度“三公”经费支出决算为0.00万元。",
+                "2025年度“三公”经费财政拨款支出决算数与2024年度持平。",
+                "（二）“三公”经费财政拨款支出决算具体情况说明。",
+                "1、因公出国（境）费支出0.00万元。",
+                "2、公务用车购置及运行维护费支出0.00万元。其中：公务用车购置支出为0.00万元。",
+                "公务用车运行维护支出0.00万元。",
+                "3、公务接待费支出决算0.00万元。",
+            ],
+        ],
+    )
+    xlsx_rf, *_ = build_customer_xlsx_bytes(
+        "job-recflat-2025",
+        {"job_id": "job-recflat-2025", "status": "done", "report_kind": "final", "fiscal_year": 2025,
+         "doc_type": "unit_final", "organization_id": "org-recflat", "organization_name": "接待矛盾单位"},
+        source_pdf_path=pdf_rf_2025,
+    )
+    cells_rf = _read_xlsx_sheets(xlsx_rf)["sheets"]["公开情况检查表"]["cells"]
+    assert cells_rf["D21"] == "待复核"
+    assert "按两年三公经费总额" in cells_rf["E21"]
+    assert "跨年总额与正文同比口径不一致" in cells_rf["E21"]
