@@ -55,7 +55,15 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-DEFAULT_MATERIAL_ROOT = Path(os.getenv("GOVBUDGET_MATERIAL_ROOT") or (Path.home() / "Desktop" / "预决算信息收集"))
+
+def _default_material_root() -> Path:
+    """.env 加载后再解析；模块导入时求值会漏掉 GOVBUDGET_MATERIAL_ROOT。"""
+    return Path(
+        os.getenv("GOVBUDGET_MATERIAL_ROOT")
+        or (Path.home() / "Desktop" / "预决算信息收集")
+    )
+
+
 CORPORA: List[Tuple[str, str]] = [
     ("上海预算", "预算上海市"),
     ("普陀预算", "普陀区/预算"),
@@ -266,8 +274,10 @@ RESULT_COLUMNS = [
 
 
 def main() -> int:
+    # 先加载 .env，再构造参数默认值：--root 默认值依赖 GOVBUDGET_MATERIAL_ROOT。
+    _read_env()
     parser = argparse.ArgumentParser(description="预算材料批量导入（预检→上传→入队）")
-    parser.add_argument("--root", default=str(DEFAULT_MATERIAL_ROOT), help="材料根目录")
+    parser.add_argument("--root", default=str(_default_material_root()), help="材料根目录")
     parser.add_argument("--corpus", action="append", choices=[c[0] for c in CORPORA],
                         help="只导入指定批次，可重复；默认全部")
     parser.add_argument("--years", default="2022,2023,2024,2025,2026", help="年度，逗号分隔")
@@ -284,7 +294,6 @@ def main() -> int:
     parser.add_argument("--sleep-ms", type=int, default=0, help="每次上传后的间隔，缓解队列压力")
     args = parser.parse_args()
 
-    _read_env()
     key = _api_key()
     token = _session_token()
     headers = {"X-API-Key": key, "X-Session-Token": token}
