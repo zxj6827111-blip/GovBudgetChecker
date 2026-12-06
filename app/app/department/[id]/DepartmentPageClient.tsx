@@ -1273,9 +1273,12 @@ export default function DepartmentPageClient() {
             if (jobIds.length === 0) {
               return;
             }
-            const targetPage = jobIds.length === 1 ? "detail" : "tasks";
-            const jobQuery = jobIds.length === 1 ? `&job=${encodeURIComponent(jobIds[0])}` : "";
-            router.push(`/viewer/gbc-ui-demo?page=${targetPage}${jobQuery}` as Route);
+            // 单份直接进当前复核工作台；多份回到当前队列页，不再跳旧演示路由。
+            const targetPath =
+              jobIds.length === 1
+                ? `/task/${encodeURIComponent(jobIds[0])}`
+                : "/queue";
+            router.push(targetPath as Route);
           }}
         />
       ) : null}
