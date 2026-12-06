@@ -59,7 +59,7 @@ async def generate_pdf_report(run_id: int, conn: asyncpg.Connection) -> str:
     for f in findings[:10]:  # Limit to 10 for performance
         try:
             drilldowns[f['id']] = await get_finding_drilldown(f['id'])
-        except:
+        except Exception:
             drilldowns[f['id']] = {}
     
     # Generate enhanced markdown
