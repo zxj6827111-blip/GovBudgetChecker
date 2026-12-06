@@ -103,6 +103,9 @@ _JURISDICTION_RE = re.compile(
 #: 抽取质量判定：低于该比例即认为文本层覆盖不足（与 api/main 的门禁阈值同源口径）。
 _DEFAULT_TEXT_COVERAGE_THRESHOLD = 0.8
 
+# 包含封面、可跨页的目录和紧随目录的概况标题。
+COVER_SUBJECT_PAGE_LIMIT = 4
+
 
 def normalize_cover_line(raw: Any) -> str:
     """封面行归一：去掉全部空白，便于在中文标签中做包含判断。"""
@@ -702,6 +705,7 @@ def detect_cover_facts(page_texts: Sequence[str], directory: Sequence[Any] = ())
 
     cover_org_name = ""
     cover_org_label = ""
+    ambiguous_subject = False
     scope_hint: Optional[str] = None
     for index, line in enumerate(lines[:40]):
         compact = normalize_cover_line(line)
@@ -794,14 +798,16 @@ def detect_cover_facts(page_texts: Sequence[str], directory: Sequence[Any] = ())
             standalone_names = [clean]
         # 跨行主名称的前半可能本身也是机构后缀（基金会/幼儿园）。仅当
         # 该封面原文组合在后续概况/表目录的主体标题中再次明确出现才合并。
-        corroborated = valid(clean) and any(re.search(
+        multiple_subject_parts = len(set(standalone_names)) > 1
+        corroborated = multiple_subject_parts and valid(clean) and any(re.search(
             r"(?:第一部分|第二部分|编制单位[:：]|发布单位[:：])" + re.escape(clean) + r"(?:概况|20\d{2})",
             normalize_cover_line(page),
-        ) for page in pages[1:3])
+        ) for page in pages[1:COVER_SUBJECT_PAGE_LIMIT])
         # 校验可以查看括号外机构后缀，输出必须保留原件括号及本级标记。
-        if balanced and "(" in block and valid(clean) and len(set(standalone_names)) <= 1:
-            cover_org_name = block
-        elif (len(set(standalone_names)) <= 1 or corroborated) and valid(clean):
+        if multiple_subject_parts and not corroborated:
+            # 残段可能以“委/会/校”等机构后缀结尾，单取其中一行会把材料派给另一主体。
+            ambiguous_subject = True
+        elif valid(clean):
             # 单独的地域/人民政府行只允许与紧接的机构名组成原文。
             cover_org_name = block
         elif len(set(full_names)) == 1:
@@ -831,6 +837,7 @@ def detect_cover_facts(page_texts: Sequence[str], directory: Sequence[Any] = ())
         "cover_title": cover_title,
         "cover_org_name": cover_org_name,
         "cover_org_label": cover_org_label,
+        "cover_org_ambiguous": bool(ambiguous_subject and not cover_org_name),
         "cover_scope_hint": scope_hint or "",
     }
 

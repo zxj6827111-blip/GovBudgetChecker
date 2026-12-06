@@ -13,6 +13,7 @@ app/tsconfig.tsbuildinfo
 
 # Runtime data
 uploads/
+data/
 .tmp/
 logs/
 models/

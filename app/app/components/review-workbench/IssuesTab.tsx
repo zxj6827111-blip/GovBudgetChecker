@@ -83,6 +83,7 @@ export interface SourceFindingViews {
     uncovered_ranges?: Array<{ start?: number; end?: number; pages?: number[]; reason?: string }>;
     capabilities?: Record<string, string>;
     coverage_note?: string;
+    can_resume_failed_ai?: boolean;
   };
 }
 

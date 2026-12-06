@@ -70,3 +70,9 @@ def normative_three_public_table_name(year: Optional[int], scope: Optional[str])
     """第七张表（三公经费支出决算表）的规范表名（已归一）；``None`` 表示未建模。"""
     facts = final_template_facts(year, scope)
     return None if facts is None else facts.three_public_table_name
+
+
+def normative_three_public_narrative_title(year: Optional[int]) -> Optional[tuple[str, str]]:
+    """正文标题只应用已经逐年核对的事实。表名可沿用的年度约定与正文标题独立。"""
+    entry = (_facts().get("three_public_narrative_titles") or {}).get(str(year))
+    return (entry["title"], entry["basis"]) if entry else None

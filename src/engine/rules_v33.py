@@ -171,6 +171,7 @@ class Issue:
     check_relation_id: Optional[str] = None
     fact_ids: List[str] = field(default_factory=list)
     evidence_ids: List[str] = field(default_factory=list)
+    suggestion: Optional[str] = None
 
 @dataclass
 class Document:

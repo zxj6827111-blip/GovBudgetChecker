@@ -104,6 +104,7 @@ app/sidebar-department.png
 app/sidebar-selected-dept.png
 
 # Root-level local service logs
+logs/
 start-*.err
 start-*.out
 audit-*.err

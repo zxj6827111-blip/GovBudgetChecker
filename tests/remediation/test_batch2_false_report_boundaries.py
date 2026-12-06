@@ -42,6 +42,34 @@ def test_same_context_real_contradictions_are_not_lost_when_scope_is_unknown():
     assert any('口径描述矛盾' in issue.message for issue in issues)
 
 
+def test_component_bridge_with_same_funding_scope_is_comparable():
+    material=doc('2026年收入预算6573万元，其中：财政拨款收入1073万元，比2025年预算增加84万元；'
+                 '事业收入5207万元。2026年支出预算6573万元，其中：财政拨款支出预算1073万元，'
+                 '比2025年预算增加84万元。财政拨款收入支出增加。', year=2026)
+    with rule_identity_requirements(material,'CMM-006'):
+        issues=CMM006_IncomeExpenseTrendConsistency().apply(material)
+    assert issues == []
+
+
+def test_component_equal_to_total_keeps_the_funding_scope():
+    material=doc('2026年收入预算100万元，其中：财政拨款收入100万元，比2025年预算增加10万元。'
+                 '2026年支出预算100万元，其中：财政拨款支出预算100万元，比2025年预算增加10万元。'
+                 '财政拨款收入支出增加。', year=2026)
+    with rule_identity_requirements(material,'CMM-006'):
+        issues=CMM006_IncomeExpenseTrendConsistency().apply(material)
+    assert issues == []
+
+
+def test_nested_component_breakdown_is_not_a_second_conflicting_statement():
+    material=doc('2022年，上海市甲单位收入预算3,825.77万元，其中：财政拨款收入3,225.77万元，'
+                 '比2021年预算增加52.44万元。支出预算3,825.77万元，其中：财政拨款支出预算3,225.77万元，'
+                 '比2021年预算增加52.44万元。财政拨款支出预算中，一般公共预算拨款支出预算3,225.77万元，'
+                 '比2021年预算增加52.44万元。财政拨款收入支出增加。', year=2022)
+    with rule_identity_requirements(material,'CMM-006'):
+        issues=CMM006_IncomeExpenseTrendConsistency().apply(material)
+    assert issues == []
+
+
 def test_unknown_period_does_not_become_a_clean_check():
     material=doc('收入预算100万元，比2023年预算增加10万元。支出预算90万元，比2023年预算减少10万元。', year=None)
     with pytest.raises(RuleDeferred): CMM006_IncomeExpenseTrendConsistency().apply(material)

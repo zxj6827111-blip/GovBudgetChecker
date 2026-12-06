@@ -514,9 +514,15 @@ export function BatchExportModal({
                   </p>
                 ) : null}
 
-                {preview.excluded_unexportable > 0 ? (
+                {preview.excluded_organization_pending > 0 ? (
                   <p className="text-xs text-slate-500">
-                    另有 {preview.excluded_unexportable} 份已完成复核的材料未通过原件、版本或材料身份校验，无法导出。
+                    {preview.excluded_organization_pending} 份已完成复核的部门决算材料暂缓导出，区财政核归属后派单。
+                  </p>
+                ) : null}
+
+                {preview.excluded_unexportable > preview.excluded_organization_pending ? (
+                  <p className="text-xs text-slate-500">
+                    另有 {preview.excluded_unexportable - preview.excluded_organization_pending} 份已完成复核的材料未通过原件、版本或材料身份校验，无法导出。
                   </p>
                 ) : null}
 

@@ -37,6 +37,8 @@ from __future__ import annotations
 import json
 from typing import Any, Dict, List, Optional
 
+from src.engine.rule_outcome import business_review_from_outcome, business_review_obligation_ids
+
 _SYSTEM_NEXT_ACTIONS = {"system_recheck", "tech_fix", "system_fix"}
 #: 人工决定中把对象移出"确定问题"的状态（不覆盖人工疑问/忽略决定）
 _ADVERSE_DECISION_STATUSES = {"ignored", "questioned", "needs_review", "no_issue", "in_package"}
@@ -96,14 +98,16 @@ def build_report_confirmation(
     ambiguities: List[Dict[str, Any]] = []
     system_incomplete: List[Dict[str, Any]] = []
     seen_issue_ids = set()
+    seen_business_reviews = set()
 
     for finding in iter_findings(result):
         issue_id = str(finding.get("id") or "").strip()
+        location = finding.get("location") or {}
         entry = {
             "id": issue_id or None,
             "rule_id": finding.get("rule_id") or finding.get("source"),
             "severity": finding.get("severity"),
-            "page": (finding.get("location") or {}).get("page"),
+            "page": location.get("page"),
             "message": str(finding.get("message") or "")[:200],
         }
         if issue_id:
@@ -116,6 +120,16 @@ def build_report_confirmation(
         if evidence_status == "failed":
             system_incomplete.append({
                 **entry, "reason": "evidence_delivery_failed", "blocking": True})
+            continue
+        business_review = location.get("business_review")
+        if severity == "manual_review" and isinstance(business_review, dict) and business_review.get("key"):
+            key = (entry["rule_id"], business_review["key"])
+            if key not in seen_business_reviews:
+                seen_business_reviews.add(key)
+                ambiguities.append({
+                    **entry, "reason": "business_review", "next_action": "human_confirm",
+                    "business_review": business_review,
+                })
             continue
         if severity == "manual_review" or decision == "needs_review":
             ambiguities.append({**entry, "reason": "manual_review_or_needs_review"})
@@ -144,6 +158,16 @@ def build_report_confirmation(
     for entry in unresolved_rules:
         rule_id = str(entry.get("rule_id") or "")
         detail = str(entry.get("detail") or "")
+        business_review = business_review_from_outcome(entry)
+        if business_review is not None:
+            business_key = (rule_id, business_review["key"])
+            if business_key not in seen_business_reviews:
+                seen_business_reviews.add(business_key)
+                ambiguities.append({
+                    "rule_id": rule_id, "detail": detail[:300], "reason": "business_review",
+                    "next_action": "human_confirm", "business_review": business_review,
+                })
+            continue
         key = (rule_id, detail[:80])
         if key in seen_keys:
             continue
@@ -184,10 +208,12 @@ def build_report_confirmation(
         (str(item.get("rule_id")), str(item.get("detail"))[:80])
         for item in system_incomplete + ambiguities
     }
-    for instance in (coverage.get("instances") or []):
+    instances = coverage.get("instances") or []
+    business_obligations = business_review_obligation_ids(instances, unresolved_rules)
+    for instance in instances:
         instance_status = str(instance.get("status") or "").strip()
         obligation_id = str(instance.get("obligation_id") or "")
-        if instance_status in {"completed", "not_applicable"}:
+        if instance_status in {"completed", "not_applicable"} or obligation_id in business_obligations:
             continue
         key = (obligation_id, "")
         if key[0] and any(k[0] == obligation_id for k in covered_rule_keys):

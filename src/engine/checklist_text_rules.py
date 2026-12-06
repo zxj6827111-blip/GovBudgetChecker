@@ -197,10 +197,15 @@ def _primary_hit(hits: List[Tuple[int, str, int, int]], pad: int = 24):
     return hits[0]
 
 
-def _format_punctuation_issues(rule: Rule, doc: Document) -> List[Issue]:
+def _format_punctuation_issues(rule: Rule, doc: Document, kind: str) -> List[Issue]:
     """R22 / R9-半角冒号 / R28：中文语境半角标点与文号括号，按类聚合。"""
     colon = re.compile(r"(?<=[一-鿿）)]):(?!//)")
-    half_comma = re.compile(r"(?<=[一-鿿])[,;]|[,;](?=[一-鿿])")
+    final = kind == "final"
+    # 同类排版问题统一进入既有参考项，不为一组按同样方式修订的标点另起多张卡。
+    half_comma_pattern = r"(?<=[一-鿿])[,;]|[,;](?=[一-鿿])"
+    if final:
+        half_comma_pattern += r"|(?<=[%％])(?:[,，]；|[,，]?;)"
+    half_comma = re.compile(half_comma_pattern)
     # 中文语境的句末半角句点：紧跟在汉字或百分号后，且不是小数/编号分隔。
     half_period = re.compile(r"(?<=[一-鿿%％])\.(?![0-9A-Za-z])")
     doc_number = re.compile(r"[一-鿿]{1,12}[\[【（(]\s*(?:19|20)\d{2}\s*[\]】）)]\s*\d+号")
@@ -219,7 +224,9 @@ def _format_punctuation_issues(rule: Rule, doc: Document) -> List[Issue]:
     part4_candidates = [index for index, text in enumerate(page_texts, start=1)
                         if "第四部分" in str(text or "") or "名词解释" in str(text or "")]
     part4_start = max(part4_candidates) if part4_candidates else None
-    colon_prefix = re.compile(r"(?:主要用于|主要原因|如下|说明|情况|完成预算|原因)$")
+    colon_prefix = re.compile(
+        r"(?:主要用于|主要原因|如下|说明|情况|完成预算|原因" + (r"|其中" if final else "") + r")$"
+    )
     for key, (pattern, message, item_severity) in classes.items():
         hits: List[Tuple[int, str, int, int]] = []
         for page, text in iter_pages(doc):
@@ -254,7 +261,7 @@ def checklist_text_anomaly_issues(rule: Rule, doc: Document) -> List[Issue]:
     """CMM-002 的清单扩展入口（重复与标点）。"""
     kind = report_kind(doc)
     return (_doubled_word_issues(rule, doc, kind) + _punctuation_issues(rule, doc, kind)
-            + _format_punctuation_issues(rule, doc))
+            + _format_punctuation_issues(rule, doc, kind))
 
 
 # ---------------------------------------------------------------------------

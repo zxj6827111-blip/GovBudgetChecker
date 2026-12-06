@@ -1232,3 +1232,78 @@ def test_batch_rechecks_independent_identity_sources_at_preview_and_download(bat
             assert all("2024年度部门预算" in "".join(page.get_text().split()) for page in (doc[0], doc[1]))
     _create_sample_pdf(uploads / "missing-profile/source.pdf", [["复验单位2023年度部门决算"]], fontname="china-s")
     assert client.post("/api/reports/batch-export", json=query).status_code == 404
+
+
+def test_batch_holds_completed_department_final_with_unconfirmed_recipient(batch_env):
+    from tests.test_customer_report_export import _create_sample_pdf
+
+    client, uploads, state = batch_env
+    catalog = runtime.require_org_storage().get_all()
+    brigade = SimpleNamespace(
+        id="historical-recipient", name="普陀区城市管理局执法大队", level="department", parent_id="dist-pt",
+        keywords=["普陀区城市管理局"],
+    )
+    catalog.append(brigade)
+    candidates = (
+        ("unconfirmed", "普陀区城市管理局", brigade.name, brigade.id),
+        ("correct", "普陀区财政局", "普陀区财政局", "dept-pt-a"),
+    )
+    for job, cover_name, stored_name, org_id in candidates:
+        _seed_job(uploads, job, org_name=stored_name, fiscal_year=2025, report_kind="final", doc_type="dept_final")
+        _create_sample_pdf(uploads / job / "source.pdf", [[cover_name, "2025年度部门决算"]], fontname="china-s")
+        state["items"].append(_make_item(
+            slot_id=f"slot-{job}", job_id=job, org_id=org_id, org_name=stored_name, subject_kind="department",
+            material_scope="department_summary", fiscal_year=2025, report_kind="final", review_status="completed",
+        ))
+    query = {"scope_type": "region", "org_id": "dist-pt", "kind": "final"}
+    preview = client.post("/api/reports/batch-export/preview", json=query).json()
+    assert [item["job_id"] for item in preview["items"]] == ["correct"]
+    assert preview["excluded_organization_pending"] == preview["excluded_unexportable"] == 1
+    assert preview["excluded_uncompleted"] == 0
+
+    response = client.post("/api/reports/batch-export", json=query)
+    assert response.status_code == 200 and response.headers["x-exported-count"] == "1"
+    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        assert len(archive.namelist()) == 2
+        assert all(name.startswith("普陀区/普陀区财政局/") for name in archive.namelist())
+
+    # 即使新增了正确的部门档案，台账仍指向旧 ID 时也不能代为改派。
+    catalog.append(SimpleNamespace(id="confirmed-recipient", name="普陀区城市管理局", level="department", parent_id="dist-pt"))
+    assert client.post("/api/reports/batch-export/preview", json=query).json()["excluded_organization_pending"] == 1
+    state["items"][0].update(organization_id="confirmed-recipient", organization_name="普陀区城市管理局")
+    preview = client.post("/api/reports/batch-export/preview", json=query).json()
+    assert {item["job_id"] for item in preview["items"]} == {"unconfirmed", "correct"}
+    assert preview["excluded_organization_pending"] == 0
+
+
+@pytest.mark.parametrize(("name_lines", "title_prefix", "full_name"), [
+    (["甲市科学技术委", "员会"], "", "甲市科学技术委员会"),
+    (["中共甲市委员会"], "党校", "中共甲市委员会党校"),
+])
+def test_department_dispatch_checks_the_whole_wrapped_cover(tmp_path, name_lines, title_prefix, full_name):
+    from src.services.customer_report_export import resolve_batch_export_identity
+    from tests.test_customer_report_export import _create_sample_pdf
+
+    item = {"report_kind": "final", "fiscal_year": 2025}
+    catalog = {
+        "whole": SimpleNamespace(name=full_name, level="department"),
+        "prefix": SimpleNamespace(name=name_lines[0], level="department"),
+    }
+    cover = [*name_lines, title_prefix + "2025年度部门决算"]
+    for index, (other_pages, eligible) in enumerate([
+        ([["第一部分 " + full_name + "概况"]], True),
+        ([["目录"], ["续目录"], ["第一部分", full_name + "概况"]], True),
+        ([], False),
+        ([["本年度工作涉及" + full_name]], False),
+        ([["第一部分 " + name_lines[0] + "概况"]], False),
+    ]):
+        path = tmp_path / f"case-{index}.pdf"
+        _create_sample_pdf(path, [cover, *other_pages], fontname="china-s")
+        for org_id in catalog:
+            bound, reason = resolve_batch_export_identity(
+                {}, {**item, "organization_id": org_id}, path, org_by_id=catalog,
+            )
+            if eligible and org_id == "whole":
+                assert reason is None and bound["organization_name"] == full_name
+            else:
+                assert bound is None and reason == "organization_pending"

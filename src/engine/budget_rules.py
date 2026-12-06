@@ -39,6 +39,7 @@ from .field_extractor import (
     STATUS_MISSING_COLUMN,
     STATUS_OUT_OF_BOUNDS,
     STATUS_VALID,
+    STATUS_ZERO,
     StrictValue,
     extract_row_strict,
     find_column_index,
@@ -49,7 +50,7 @@ from .field_extractor import (
 # Require both sides to be non-digit so numeric amounts like 20765.62
 # are not misread as year 2076.
 _YEAR_RE = re.compile(r"(?<!\d)(20\d{2})(?:\s*\u5e74)?(?!\d)")
-_YEAR_SHORT_RE = re.compile(r"(?<!\d)(\d{2})(?=\s*\u5e74)")
+_YEAR_SHORT_RE = re.compile(r"(?<![.,．\d])(\d{2})(?=\s*\u5e74)")
 _YEAR_SHORT_HINT_RE = re.compile(
     r"(?<!\d)(\d{2})(?=\s*(?:\u5e74|\u5e74\u5ea6|\u9884\u7b97|\u51b3\u7b97|budget|final|settlement|accounts))",
     re.I,
@@ -84,6 +85,7 @@ _YEAR_WHITELIST_TOKENS = (
     "\u7acb\u9879\u4f9d\u636e",
     "\u4efb\u52a1\u4e66",
     "\u4f9d\u636e",
+    "\u6587\u4ef6",
 )
 
 _YEAR_TARGET_LINE_TOKENS = (
@@ -346,18 +348,40 @@ def _make_cross_table_location(
     return location
 
 
+_YEAR_AMOUNT_SUFFIX_RE = re.compile(r"^\s*(?:\.\d+|,\d{3}|万元|亿元|元|%|％|万|亿)")
+
+
+def _year_match_is_amount(text: str, start: int, end: int) -> bool:
+    """判断 20xx 是否只是金额的一部分，而不是年份。
+
+    真实材料里 ``2000万元``、``2000.50元``、``1.2000万元`` 都曾被
+    当成 2000 年，导致 BUD-003 误报。年份后面通常跟“年/年度”，
+    金额后面跟单位或小数/千分位，因此只在金额语境下排除。
+    """
+    if start > 1 and text[start - 1] in ".,．" and text[start - 2].isdigit():
+        return True
+    suffix = text[end:end + 12]
+    # “2023.00年”是年度写成了两位小数，不是金额；仍按年份处理。
+    if re.match(r"\.\d+\s*年", suffix):
+        return False
+    return bool(_YEAR_AMOUNT_SUFFIX_RE.match(suffix))
+
+
 def _extract_year_candidates(text: str) -> List[int]:
     years: List[int] = []
     if not text:
         return years
 
-    for raw in _YEAR_RE.findall(text):
-        year = int(raw)
-        if 2000 <= year <= 2099:
-            years.append(year)
+    for match in _YEAR_RE.finditer(text):
+        year = int(match.group(1))
+        if not (2000 <= year <= 2099):
+            continue
+        if _year_match_is_amount(text, *match.span(1)):
+            continue
+        years.append(year)
 
-    for raw in _YEAR_SHORT_RE.findall(text):
-        year = 2000 + int(raw)
+    for match in _YEAR_SHORT_RE.finditer(text):
+        year = 2000 + int(match.group(1))
         if 2000 <= year <= 2099:
             years.append(year)
 
@@ -697,6 +721,15 @@ def _has_total_row(rows: Sequence[Sequence[Any]]) -> bool:
 
 
 def _infer_report_year(doc: Document) -> Optional[int]:
+    # 优先使用一次解析/画像已经确认的报告年度。BUD-003 原先只从文件名
+    # 与前几页文字重新投票，遇到正文大量引用上年执行数（如 2025 年预算
+    # 正文写 2024 年执行数）时会把报告年误判成 2024，进而把整册 2025
+    # 表题都报成年份错误。
+    profile = getattr(doc, "document_profile", None)
+    profile_year = getattr(profile, "year", None) if profile is not None else None
+    if isinstance(profile_year, int) and 2000 <= profile_year <= 2099:
+        return profile_year
+
     weighted_counts: Dict[int, int] = {}
 
     def _bump(year: int, weight: int) -> None:
@@ -2009,6 +2042,15 @@ def _extract_performance_summary_metrics(
             if converted is not None:
                 amount_wanyuan = converted
 
+        # “项目绩效目标为0，涉及预算金额为0”：零值常省略单位，仍属明确披露。
+        if count is None and re.search(r"(?:项目|绩效目标)[^0-9。；;]{0,6}(?:为|是)0(?![\d.])", line):
+            count = 0
+        if amount_wanyuan is None and re.search(
+            r"(?:涉及)?(?:项目)?预算(?:资金|金额)(?:为|是)?0(?:\.0+)?(?:万元)?(?![\d.])",
+            line,
+        ):
+            amount_wanyuan = 0.0
+
         if count is None and amount_wanyuan is None:
             continue
 
@@ -2082,6 +2124,15 @@ _FUNCTIONAL_NARRATIVE_PLAIN_ENTRY_RE = re.compile(
     r"[“\"]?(?P<class_name>[^（()）\n]{1,40}?)\s*[（(]\s*类\s*[）)]\s*"
     r"[“\"]?(?P<section_name>[^（()）\n]{1,60}?)\s*[（(]\s*款\s*[）)]\s*"
     r"[“\"]?(?P<item_name>[^（()）\n]{1,80}?)\s*[（(]\s*项\s*[）)]",
+    re.M,
+)
+
+#: 市级/区级预算说明的常见类级写法：「1.“一般公共服务支出”科目157万元」。
+#: 仅用于类级名称回查 T5；不把金额当作用款级明细，也不替代完整类款项解析。
+_FUNCTIONAL_NARRATIVE_CLASS_ENTRY_RE = re.compile(
+    r"(?:^|\n)\s*(?:\d+\s*[、.．]\s*)?[“\"]?"
+    r"(?P<class_name>[^“”\"\n（）()]{2,40}?(?:支出|经费))[”\"]?\s*科目\s*"
+    r"[^0-9\n]{0,10}?\d[\d,]*(?:\.\d+)?\s*万元",
     re.M,
 )
 
@@ -2310,6 +2361,30 @@ def _extract_budget_functional_narrative_mentions(
                            and normalize_text(item.get('name', '')) == normalize_text(name) for item in bucket):
                         continue
                     bucket.append(dict(page=str(page_num), name=name, level=level, snippet=snippet))
+            # 预算说明另一种常见写法只到“类”：「“一般公共服务支出”科目157万元」。
+            # 按归一后的类名回查 T5 唯一类级条目；命中后以表内类名为准记录，
+            # 避免把规范的“支出”后缀当成名称多字。
+            class_index: Dict[str, List[Tuple[str, Dict[str, str]]]] = {}
+            for code, entry in name_index.items():
+                if str(entry.get("level") or "") != "类":
+                    continue
+                normalized = _normalize_functional_name(str(entry.get("name") or ""))
+                if normalized:
+                    class_index.setdefault(normalized, []).append((code, entry))
+            for match in _FUNCTIONAL_NARRATIVE_CLASS_ENTRY_RE.finditer(text):
+                normalized = _normalize_functional_name(match.group("class_name"))
+                candidates = class_index.get(normalized) or []
+                if len(candidates) != 1:
+                    continue
+                code, entry = candidates[0]
+                canonical = str(entry.get("name") or "")
+                bucket = mentions.setdefault(code, [])
+                if any(item.get('page') == str(page_num)
+                       and normalize_text(item.get('name', '')) == normalize_text(canonical)
+                       for item in bucket):
+                    continue
+                snippet = _snippet(text, match.start(), match.end(), radius=40).replace("\n", " ").strip()
+                bucket.append(dict(page=str(page_num), name=canonical, level="类", snippet=snippet))
     return mentions
 
 
@@ -2855,25 +2930,56 @@ class BUD104_T9Formula(Rule):
                 unresolved_reasons=["未能解析T9三公经费预算表数值行"],
             )
 
+        # 表内因“无此项”而空白的格子不会生成金额事实；说明里明示零时，
+        # 以原文明示为证据把对应字段按 0 参与勾稽（不猜扫描件/横线）。
+        from .three_public_zero import derived_components, explicit_zero_fields
+
+        zero_fields = explicit_zero_fields("\n".join(doc.page_texts))
+        if "car_total" in zero_fields:
+            zero_fields.add("car_sub")
+        effective = dict(strict_v)
+        for key in zero_fields:
+            if key in effective and not effective[key].is_numeric:
+                effective[key] = StrictValue(
+                    raw_text="0", status=STATUS_ZERO,
+                    decimal_val=Decimal(0), raw_decimal=Decimal(0),
+                    unit="万元", scale_digits=2, col_name=key,
+                    reason="说明明示该项为零",
+                )
+        # 同表算术推导缺失分项（小计=购置+运行；合计=出国+小计+接待）。
+        derived = derived_components({
+            key: effective[key].decimal_val if effective[key].is_numeric else None
+            for key in ("total", "abroad", "reception", "car_sub", "car_buy", "car_run")
+        })
+        for key, value in derived.items():
+            target = "car_sub" if key == "car_total" else key
+            if target in effective and not effective[target].is_numeric:
+                effective[target] = StrictValue(
+                    raw_text=str(value), status=STATUS_ZERO if value == 0 else STATUS_VALID,
+                    decimal_val=value, raw_decimal=value,
+                    unit="万元", scale_digits=2, col_name=target,
+                    reason="同表已知项算术推导",
+                )
+
         issues: List[Issue] = []
         unresolved_reasons: List[str] = []
 
         # 子公式 1: total == abroad + reception + car_sub
         req1 = ["total", "abroad", "reception", "car_sub"]
-        missing1 = [k for k in req1 if not strict_v[k].is_numeric]
+        missing1 = [k for k in req1 if not effective[k].is_numeric]
         if missing1:
             unresolved_reasons.append(f"公式1(三公合计)缺少输入项: {','.join(missing1)}")
         else:
-            tot = strict_v["total"].decimal_val
-            ab = strict_v["abroad"].decimal_val
-            rec = strict_v["reception"].decimal_val
-            cs = strict_v["car_sub"].decimal_val
+            tot = effective["total"].decimal_val
+            ab = effective["abroad"].decimal_val
+            rec = effective["reception"].decimal_val
+            cs = effective["car_sub"].decimal_val
             if tot is not None and ab is not None and rec is not None and cs is not None:
                 rhs = ab + rec + cs
-                env1 = compute_dynamic_envelope([strict_v["total"], strict_v["abroad"], strict_v["reception"], strict_v["car_sub"]])
+                env1 = compute_dynamic_envelope([effective["total"], effective["abroad"], effective["reception"], effective["car_sub"]])
                 diff_val = abs(tot - rhs)
                 if amount_difference_exceeds_policy(diff_val, env1):
-                    max_scale1 = max(strict_v["total"].scale_digits, strict_v["abroad"].scale_digits, strict_v["reception"].scale_digits, strict_v["car_sub"].scale_digits, 2)
+                    max_scale1 = max(effective["total"].scale_digits, effective["abroad"].scale_digits, effective["reception"].scale_digits, effective["car_sub"].scale_digits, 2)
                     issues.append(
                         self._issue(
                             f"T9三公合计不一致: 合计={tot:.{max_scale1}f}, 因公+接待+公车小计={rhs:.{max_scale1}f} (差额={diff_val:.{max_scale1}f})",
@@ -2884,19 +2990,19 @@ class BUD104_T9Formula(Rule):
 
         # 子公式 2: car_sub == car_buy + car_run
         req2 = ["car_sub", "car_buy", "car_run"]
-        missing2 = [k for k in req2 if not strict_v[k].is_numeric]
+        missing2 = [k for k in req2 if not effective[k].is_numeric]
         if missing2:
             unresolved_reasons.append(f"公式2(公车小计)缺少输入项: {','.join(missing2)}")
         else:
-            car_sub = strict_v["car_sub"].decimal_val
-            cb = strict_v["car_buy"].decimal_val
-            cr = strict_v["car_run"].decimal_val
+            car_sub = effective["car_sub"].decimal_val
+            cb = effective["car_buy"].decimal_val
+            cr = effective["car_run"].decimal_val
             if car_sub is not None and cb is not None and cr is not None:
                 car_calc = cb + cr
-                env2 = compute_dynamic_envelope([strict_v["car_sub"], strict_v["car_buy"], strict_v["car_run"]])
+                env2 = compute_dynamic_envelope([effective["car_sub"], effective["car_buy"], effective["car_run"]])
                 diff_val2 = abs(car_sub - car_calc)
                 if amount_difference_exceeds_policy(diff_val2, env2):
-                    max_scale2 = max(strict_v["car_sub"].scale_digits, strict_v["car_buy"].scale_digits, strict_v["car_run"].scale_digits, 2)
+                    max_scale2 = max(effective["car_sub"].scale_digits, effective["car_buy"].scale_digits, effective["car_run"].scale_digits, 2)
                     issues.append(
                         self._issue(
                             f"T9公车小计不一致: 小计={car_sub:.{max_scale2}f}, 购置+运行={car_calc:.{max_scale2}f} (差额={diff_val2:.{max_scale2}f})",
@@ -3675,6 +3781,36 @@ class BUD107_TextTableConsistency(Rule):
                 t9_strict.pop(key, None)
             for key, block in fact_t9_blocked.items():
                 unresolved_reasons.append(f"T9 {key} {block}")
+            # 说明明示“无公务接待费”“无机关运行经费”时，表内空白格按 0 参与比对。
+            from .three_public_zero import derived_components, explicit_zero_fields
+
+            zero_fields = explicit_zero_fields(all_text)
+
+            def _value_sv(label: str, value: Decimal, reason: str) -> StrictValue:
+                return StrictValue(
+                    raw_text=str(value), status=STATUS_ZERO if value == 0 else STATUS_VALID,
+                    decimal_val=value, raw_decimal=value,
+                    unit="万元", scale_digits=2, col_name=label, reason=reason,
+                )
+
+            def _zero_sv(label: str) -> StrictValue:
+                return _value_sv(label, Decimal(0), "说明明示该项为零")
+
+            if t9_rows and t9_page:
+                for key in ("reception", "org_run"):
+                    if key in zero_fields and (
+                        key not in t9_strict or not t9_strict[key].is_numeric
+                    ):
+                        t9_strict[key] = _zero_sv(key)
+                derived_t9 = derived_components({
+                    key: t9_strict[key].decimal_val
+                    if key in t9_strict and t9_strict[key].is_numeric else None
+                    for key in ("total", "abroad", "reception", "car_sub", "car_buy", "car_run")
+                })
+                for key, value in derived_t9.items():
+                    target = "car_sub" if key == "car_total" else key
+                    if target not in t9_strict or not t9_strict[target].is_numeric:
+                        t9_strict[target] = _value_sv(target, value, "同表已知项算术推导")
             if not t9_strict:
                 unresolved_reasons.append("BUD_T9数值提取失败")
             else:
@@ -3696,6 +3832,20 @@ class BUD107_TextTableConsistency(Rule):
                     [r"机关运行经费预算(?:为)?\s*([0-9,]+(?:\.[0-9]+)?)\s*万元"],
                     forbidden_tokens=_STAGE_FORBIDDEN_TOKENS,
                 )
+                if text_reception_sv is None and "reception" in zero_fields:
+                    text_reception_sv = _zero_sv("reception")
+                if text_org_run_sv is None and "org_run" in zero_fields:
+                    text_org_run_sv = _zero_sv("org_run")
+                # 表内算术已确定某分项为 0（如合计=车小计+接待），说明省略该项时按 0 比对。
+                derived_table = derived_components({
+                    key: t9_strict[key].decimal_val
+                    if key in t9_strict and t9_strict[key].is_numeric else None
+                    for key in ("total", "abroad", "reception", "car_sub", "car_buy", "car_run")
+                })
+                if text_abroad_sv is None and derived_table.get("abroad") == 0:
+                    text_abroad_sv = _zero_sv("abroad")
+                if text_reception_sv is None and derived_table.get("reception") == 0:
+                    text_reception_sv = _zero_sv("reception")
                 if text_total_sv is None:
                     unresolved_reasons.extend(notes_total)
                 if text_abroad_sv is None:
@@ -4404,10 +4554,31 @@ class BUD115_ThreePublicCountDisclosure(Rule):
         if not found:
             raise RuleDeferred(self.code, detail="未找到三公经费预算情况说明章节")
         section_title, scope, _start, _end = found
+        # 同表小计与运行费相等时，购置费虽无金额行也按 0 处理，不要求购置数量。
+        zero_items: set[str] = set()
+        try:
+            anchors = find_budget_anchors(doc)
+            rows, page = _get_budget_table_rows(doc, anchors, "BUD_T9", include_continuation=False)
+            if rows:
+                unit = _resolve_table_unit(doc, page) if page else "万元"
+                strict = _extract_t9_strict_values(rows, default_unit=unit or "万元")
+                from .three_public_zero import derived_components
+                derived = derived_components({
+                    "car_total": strict["car_sub"].decimal_val if strict["car_sub"].is_numeric else None,
+                    "car_buy": strict["car_buy"].decimal_val if strict["car_buy"].is_numeric else None,
+                    "car_run": strict["car_run"].decimal_val if strict["car_run"].is_numeric else None,
+                })
+                purchase_is_zero = (
+                    strict["car_buy"].is_numeric and strict["car_buy"].decimal_val == 0
+                ) or derived.get("car_buy") == 0
+                if purchase_is_zero:
+                    zero_items.add("vehicle_purchase")
+        except Exception:  # noqa: BLE001 - 推导失败时保持原有无把握态
+            zero_items = set()
         return count_issues(
             self, doc, report_kind="budget", scope=scope, section_title=section_title,
             locate_page=lambda d, snippet: _find_text_page_after(d, snippet) or 1,
-            items=("vehicle_purchase",),
+            items=("vehicle_purchase",), zero_items=zero_items,
         )
 
 

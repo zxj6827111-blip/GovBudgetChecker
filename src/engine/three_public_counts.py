@@ -304,6 +304,23 @@ def _legitimate_zero_basis(
     4. 三公说明章节明确"无三公经费支出"。
     四类都拿不到时保持取数不足（不猜零）。
     """
+    if report_kind != "final":
+        # 预算说明可直接写“无公务用车购置及运行费”“无公务接待费”；
+        # 这是原文明示零，金额驱动数量义务据此不适用（2026-11-08 口径）。
+        from .three_public_zero import zero_statement_evidence
+
+        keymap = {
+            "vehicle_purchase": "car_buy",
+            "overseas": "abroad",
+            "reception": "reception",
+        }
+        field = keymap.get(indicator, "")
+        evidence = zero_statement_evidence(getattr(doc, "page_texts", None) or [], field)
+        if evidence is not None:
+            label = {"vehicle_purchase": "公务用车购置费", "overseas": "因公出国（境）费",
+                     "reception": "公务接待费"}.get(indicator, indicator)
+            basis = f"说明明确{label}预算为0（第{evidence.get('page')}页）"
+            return basis, [evidence]
     if report_kind == "final":
         for key in (indicator, "total_actual"):
             try:
@@ -359,6 +376,7 @@ def count_issues(
     section_title: Optional[str],
     locate_page,
     items: Optional[Sequence[str]] = None,
+    zero_items: Optional[Sequence[str]] = None,
 ) -> List[Any]:
     """返回数量要素缺失的问题列表（每个缺失字段一条，medium）。
 
@@ -393,6 +411,10 @@ def count_issues(
             continue
         amount = amounts.get(indicator)
         sub_check = f"quantity:{indicator}"
+        if amount is None and zero_items and indicator in zero_items:
+            _receipt(sub_check, "not_applicable",
+                     formula=f"{label}{stage_label}=0（同表小计与已知分项相等，缺失分项按算术为 0）")
+            continue
         if amount is None:
             # Codex 返工第 8 项：金额事实取不到时先找**合法适用性依据**
             # （说明明确为 0 / 空表说明 / 明确无三公支出）。有依据 → 有据

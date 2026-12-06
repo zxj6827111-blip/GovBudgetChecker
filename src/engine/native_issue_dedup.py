@@ -474,7 +474,7 @@ def _dedupe_refs_by_identity(field, refs):
     return result
 
 
-def _claim_position(item, token, doc):
+def _claim_position(item, token, doc, *, source_refs=None):
     """相同声明必须定位到同一个原文出现位置，不能仅靠相同页码。"""
     pages = getattr(doc, 'page_texts', None) if doc is not None else None
     if not pages:
@@ -496,9 +496,10 @@ def _claim_position(item, token, doc):
         return raw_start, raw_end
     if len(matches) > 1:
         # 同一增减句在多段出现时（如一、总表说明与四、财政拨款说明），用本条证据的更大唯一上下文 span 消歧。
+        refs = (_location(item).get('table_refs') or []) if source_refs is None else source_refs
         ref_spans = [
             ''.join(c for c in _compact(ref.get('span') or ref.get('quote')) if c not in '“”"「」')
-            for ref in (_location(item).get('table_refs') or [])
+            for ref in refs
             if isinstance(ref, dict) and (ref.get('span') or ref.get('quote'))
         ]
         candidates = list(ref_spans)
@@ -623,10 +624,15 @@ def _text_key(item, doc, context):
         if len(set(claims)) != 1:
             return None
         return ('text_vs_blank_table',identity,str(claims[0].normalize()),_version(item,context))
-    matches = list(pattern.finditer(_source_spans(item)))
+    # 已附带的总体说明只提供第二处原文证据，比较关系仍锚定具体说明原句。
+    # 否则同一张卡上的两处金额会破坏原来的跨规则合并键。
+    primary_refs = [ref for ref in literal_refs if ref.get('role') != '总体说明同一错误金额']
+    primary_source = (_source_spans(item) if len(primary_refs) == len(literal_refs)
+                      else ''.join(_compact(ref.get('span') or ref.get('quote')) for ref in primary_refs))
+    matches = list(pattern.finditer(primary_source))
     if len(matches) != 1:
         return None
-    position = _claim_position(item, matches[0].group(), doc)
+    position = _claim_position(item, matches[0].group(), doc, source_refs=primary_refs)
     return ('text_vs_table', identity, position, _version(item, context)) if position is not None else None
 
 
@@ -921,6 +927,8 @@ def _merged(group, doc=None, *, key=None):
     if key is not None and key and key[0] in set(_TABLE_DEFECT_RULES.values()):
         # 根缺陷组：主条按规则身份取（缺失表/空表说明本身），证据质量其次。
         primary = max(group, key=lambda item: (_rule(item) in _TABLE_DEFECT_PRIMARY, _quality(item)))
+    elif key and key[0] == "remediation_edit":
+        primary = next(item for item in group if _rule(item).startswith("N-"))
     elif key and key[0] == 'text_vs_table':
         primary = max(group, key=lambda item: (bool(_location(item).get('unit_magnitude_error')), _quality(item)))
     else:
@@ -1044,6 +1052,59 @@ def link_merged_issue_receipts(issues, receipts):
         receipt['issue_refs'] = list(dict.fromkeys(existing))
 
 
+def _remediation_quote(issue):
+    quote = _get(issue, "evidence_text")
+    if not quote:
+        refs = _get(issue, "evidence") or []
+        if refs and isinstance(refs[0], dict):
+            quote = refs[0].get("text") or refs[0].get("quote")
+    return _compact(quote)
+
+
+def _join_remediation_evidence(issues, doc, join):
+    """在规则标识、原句和修改动作相交时，复用规则证据合并。"""
+    by_page = {}
+    for index, issue in enumerate(issues):
+        loc = _location(issue)
+        page = loc.get("page")
+        if page:
+            by_page.setdefault(page, []).append((index, issue))
+    for page, entries in by_page.items():
+        if not 0 < page <= len(doc.page_texts):
+            continue
+        original = _compact(doc.page_texts[page - 1])
+        for index, issue in entries:
+            rule = _rule(issue)
+            if rule not in {"N-03", "N-08", "N-09"}:
+                continue
+            location = _location(issue)
+            quote = _remediation_quote(issue)
+            if not quote or original.count(quote) != 1:
+                continue
+            matched = []
+            for other_index, other in entries:
+                other_rule, other_location = _rule(other), _location(other)
+                other_quote = _remediation_quote(other)
+                if len(other_quote) < 4 or original.count(other_quote) != 1:
+                    continue
+                if rule == "N-03":
+                    if (_get(issue, "severity") == "manual_review" or other_rule != "CMM-020"
+                            or "share_total" not in other_location or other_quote not in quote):
+                        continue
+                    if not location.get("components"):
+                        continue
+                else:
+                    edit = location.get("remediation_edit") or {}
+                    if other_rule not in {"CMM-005", "CMM-008", "CMM-009"} or quote not in other_quote:
+                        continue
+                    message = _compact(_get(other, "message"))
+                    if not all(edit.get(key) and _compact(edit[key]) in message for key in ("original", "replacement")):
+                        continue
+                matched.append(other_index)
+            for other_index in matched:
+                join(index, other_index, ("remediation_edit", index))
+
+
 def deduplicate_native_issues(issues, doc=None, *, receipts=None):
     """输入 Issue、IssueItem 或已序列化字典；保持顺序和各条独立回执。
 
@@ -1079,6 +1140,14 @@ def deduplicate_native_issues(issues, doc=None, *, receipts=None):
                     parent[max(left, right)] = min(left, right)
             else:
                 owner[key] = index
+    def join_remediation(left, right, key):
+        parent_left, parent_right = find(left), find(right)
+        if parent_left != parent_right:
+            parent[max(parent_left, parent_right)] = min(parent_left, parent_right)
+            item_keys[left].insert(0, key)
+
+    if doc is not None and getattr(doc, "report_kind", None) == "final":
+        _join_remediation_evidence(issues, doc, join_remediation)
     members = {}
     for index in range(len(issues)):
         members.setdefault(find(index), []).append(index)
@@ -1091,7 +1160,7 @@ def deduplicate_native_issues(issues, doc=None, *, receipts=None):
         group = [issues[index] for index in indices]
         keys = [key for index in indices for key in item_keys[index]]
         key = next((k for k in keys if k and k[0] in {
-            DEFECT_AMOUNT_UNIT_MISSING_WAN, DEFECT_AMOUNT_UNIT_DUPLICATED}), keys[0])
+            DEFECT_AMOUNT_UNIT_MISSING_WAN, DEFECT_AMOUNT_UNIT_DUPLICATED, 'remediation_edit'}), keys[0])
         result.append(_merged(group, doc, key=key))
     _link_related_symptoms(result)
     receipt_list = receipts if receipts is not None else getattr(doc, 'fact_receipts', None)

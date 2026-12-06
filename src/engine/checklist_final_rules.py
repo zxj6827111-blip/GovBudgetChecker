@@ -3801,6 +3801,10 @@ class CMM026_EmptyNoteOnDataTable(Rule):
         return issues
 
 
+from . import final_remediation_rules as _final_remediation_rules  # noqa: E402,F401
+from . import final_text_remediation as _final_text_remediation  # noqa: E402,F401
+from . import final_semantic_rules as _final_semantic_rules  # noqa: E402,F401
+
 CHECKLIST_FINAL_RULES: List[Rule] = [
     R33251_FunctionalDetailCompleteness(),
     R33252_FundColumnsCrossTable(),

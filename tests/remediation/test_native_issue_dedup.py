@@ -200,6 +200,36 @@ def test_three_public_same_total_declaration_and_stage_share_one_issue():
     assert len(deduplicate_native_issues([issues[0], other], doc)) == 2
 
 
+def test_three_public_secondary_cross_page_quote_preserves_cross_rule_merge():
+    quote = '公务用车购置及运行维护费支出决算2.69万元'
+    fact = FiscalFact(fact_uid='vehicle-actual', indicator='vehicle_purchase_operation', raw_value='0.00',
+                      normalized_value=Decimal('0'), unit='万元', table_code=T7,
+                      instance_uid='t7', subject_code='total', fiscal_year=2025,
+                      org_name='甲局', budget_stage='决算')
+    doc = SimpleNamespace(page_texts=['总体说明：公务用车购置及运行维护费支',
+                                     '出决算为2.69万元。\n具体说明：' + quote],
+                          fact_context=FactContext([fact], 'a' * 64, 'run', org_name='甲局', fiscal_year=2025))
+    primary = {'page': 2, 'span': quote, 'role': '原文金额声明'}
+    rule = {'id': 'V33-224', 'rule_id': 'V33-224', 'severity': 'warn', 'message': '小计表文不一致',
+            'check_relation_id': 'V33-224:detail', 'location': {
+                'page': 2, 'table_refs': [primary,
+                                          {'page': 1, 'span': '总体说明：公务用车购置及运行维护费支',
+                                           'role': '总体说明同一错误金额'},
+                                          {'page': 2, 'span': '出决算为2.69万元', 'role': '总体说明同一错误金额'}],
+                'operand_refs': [{'fact_uid': fact.fact_uid, 'table_code': T7, 'instance_uid': 't7',
+                                  'indicator': fact.indicator, 'subject_code': 'total',
+                                  'budget_stage': '决算', 'value': '0.00'}]}}
+    another = deepcopy(rule)
+    another.update(id='CMM-001', rule_id='CMM-001', check_relation_id='CMM-001:detail')
+    another['location']['table_refs'] = [primary]
+    [merged] = deduplicate_native_issues([rule, another], doc)
+    assert set(merged['location']['related_rule_ids']) == {'V33-224', 'CMM-001'}
+    assert len(merged['location']['table_refs']) == 3
+    another['location']['table_refs'] = [{'page': 1, 'span': doc.page_texts[0]},
+                                         {'page': 2, 'span': '出决算为2.69万元'}]
+    assert len(deduplicate_native_issues([rule, another], doc)) == 2
+
+
 def test_fixed_schema_issueitem_preserves_merge_metadata_in_location():
     one, two = sum_issue('V33-120'), sum_issue('V33-241')
     for issue in (one, two):

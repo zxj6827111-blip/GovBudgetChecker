@@ -378,6 +378,14 @@ def test_final_table_title_extra_words() -> None:
     assert issues and "财政拨款三公经费支出决算表" in issues[0].message
 
 
+def test_municipal_unit_budget_prefix_is_not_a_title_mismatch() -> None:
+    """市级单位预算官方表题为“预算单位××表”，与“单位××表”只是格式前缀差异。"""
+    cover = "上海市测试中心\n2024年区级单位预算\n预算单位：上海市测试中心"
+    page = "1. 2024年预算单位财务收支预算总表\n单位：万元"
+    doc = _doc([cover, page], kind="budget", tables=[[], [[["合计", "1.00"]]]])
+    assert CMM021_TableTitleNormative().apply(doc) == []
+
+
 def test_subject_code_leading_zero_and_economic_class() -> None:
     page = "205 2 2 小学教育 100.00\n310 13 住房公积金 20.00\n"
     rows = [["205", "2", "2", "小学教育", "100.00"], ["310", "13", "住房公积金", "20.00"]]
@@ -481,6 +489,14 @@ def test_performance_elements_and_project_seven_items() -> None:
              "测试局项目经费情况说明\n一、项目概述\n二、立项依据\n四、实施方案\n六、年度预算安排\n七、绩效目标"]
     text = _messages(_run(BUD122_PerformanceElements(), _doc(pages)))
     assert "预算单位数" in text and "实施主体" in text and "实施周期" in text
+
+
+def test_performance_project_count_with_connector_word() -> None:
+    """“绩效目标的项目共2个”是有效项目数写法，不应再报未写明项目数。"""
+    pages = ["上海市测试中心\n2026年区级单位预算",
+             "四、绩效目标设置情况\n绩效目标的项目共2个，涉及项目预算资金44.90万元。\n五、国有资产占有使用情况"]
+    text = _messages(_run(BUD122_PerformanceElements(), _doc(pages)))
+    assert "编报绩效目标的项目数" not in text
 
 
 def test_explanation_elements_missing_main_content() -> None:

@@ -543,6 +543,7 @@ def check_three_public_details(rule, doc, *, require_vehicle_details=True, check
     detail_begin = begin + detail.end() if detail else begin
     zero_vehicle_sources = []
     stated = {}  # 原文显式金额：indicator -> (金额, 原文起止)
+    detail_findings = {}
     for subject in _SUBJECT.finditer(text.compact, detail_begin, end):
         indicator = subject.lastgroup
         if indicator == 'total_actual':
@@ -597,8 +598,11 @@ def check_three_public_details(rule, doc, *, require_vehicle_details=True, check
             continue
         statement_start = subject.start() - absence_prefix_len if absent else subject.start()
         stated.setdefault(indicator, (value, statement_start, statement_end))
-        issues.extend(compare(rule, doc, text, statement_start, statement_end, value, fact, key, LABELS[indicator], title))
-    # 当（二）具体情况说明省略零发生额分项、而（一）总体情况说明已显式披露该分项的决算金额或“无XX支出”时，补采作同等核对。
+        new_findings = compare(rule, doc, text, statement_start, statement_end, value, fact, key, LABELS[indicator], title)
+        if new_findings:
+            detail_findings.setdefault((indicator, value), new_findings[0])
+            issues.extend(new_findings)
+    # 总体说明可补足具体说明的缺项；同一分项的两次披露金额不同，也须核对总体说明。
     if detail is not None:
         summary_end = begin + detail.start()
         summary_actual_pat = re.compile(
@@ -607,7 +611,9 @@ def check_three_public_details(rule, doc, *, require_vehicle_details=True, check
         )
         for subject in _SUBJECT.finditer(text.compact, begin, summary_end):
             indicator = subject.lastgroup
-            if indicator == 'total_actual' or indicator in seen:
+            existing = indicator in seen
+            if indicator == 'total_actual' or (existing and (
+                    not check_percentages or indicator not in {'overseas', 'vehicle_purchase_operation', 'reception'})):
                 continue
             at = subject.end()
             if text.compact.startswith('支出', at):
@@ -626,10 +632,25 @@ def check_three_public_details(rule, doc, *, require_vehicle_details=True, check
             absence_prefix_len = len(absence.group()) if absence is not None else 0
             if (not match and not absent) or context_guard(doc, text.compact, subject.start(), statement_end):
                 continue
+            value = Decimal('0') if (absent or match.group('zero')) else _wan(match.group('amount'), match.group('unit'))
+            if existing and indicator not in stated:
+                continue
+            if existing and stated[indicator][0] == value:
+                # 同口径的总体和具体说明重复了同一错误金额。保留总体的独立
+                # 原文位置（包括跨页），继续使用已有整改项和表内决算格。
+                finding = detail_findings.get((indicator, value))
+                if finding is not None:
+                    refs = text.refs(subject.start() - absence_prefix_len, statement_end,
+                                     '总体说明同一错误金额', unique_context=True)
+                    retained = finding.location['table_refs']
+                    for ref in refs:
+                        if not any((item['page'], item['span']) == (ref['page'], ref['span']) for item in retained):
+                            retained.append(ref)
+                    finding.location['pages'] = sorted({*finding.location['pages'], *(ref['page'] for ref in refs)})
+                continue
             seen.add(indicator)
             fact, error = select(doc, facts, indicator, code='total', stage='决算', allow_native_blank=True)
             key = f'three_public:detail:{indicator}:{subject.start()}'
-            value = Decimal('0') if (absent or match.group('zero')) else _wan(match.group('amount'), match.group('unit'))
             if error:
                 unresolved.append(f'{LABELS[indicator]}：{error}')
                 receipt(rule, doc, key, [], status='insufficient_data', formula='text = table', reason=error)

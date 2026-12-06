@@ -1418,6 +1418,8 @@ def _create_docx_report(
 
 
 def _resolve_source_pdf(job_id: str, status_payload: Dict[str, Any]) -> Path:
+    from src.services.customer_report_export import expected_export_pdf_sha256
+
     job_dir = runtime.resolve_job_dir(job_id)
     if not job_dir.exists():
         raise HTTPException(status_code=404, detail="job_id does not exist")
@@ -1450,8 +1452,7 @@ def _resolve_source_pdf(job_id: str, status_payload: Dict[str, Any]) -> Path:
     except (FileNotFoundError, ValueError):
         pass
 
-    ob_review = (status_payload.get("review_report") or {}).get("obligation_review") or {}
-    expected_hash = ob_review.get("source_file_hash") if ob_review.get("is_historical") else None
+    expected_hash = expected_export_pdf_sha256(status_payload)
     mismatched = False
     for candidate in candidates:
         if candidate.exists() and candidate.is_file() and candidate.suffix.lower() == ".pdf":
@@ -1462,7 +1463,7 @@ def _resolve_source_pdf(job_id: str, status_payload: Dict[str, Any]) -> Path:
                         continue
             return candidate
     if mismatched:
-        raise HTTPException(409, detail="historical original PDF checksum mismatch")
+        raise HTTPException(409, detail="original PDF checksum mismatch for selected analysis")
     raise HTTPException(status_code=404, detail="source pdf not found")
 
 
@@ -1824,7 +1825,9 @@ def _create_zero_issue_appendix_pdf(
 
     try:
         source_pdf = _resolve_source_pdf(job_id, status_payload)
-    except HTTPException:
+    except HTTPException as exc:
+        if exc.status_code == 409:
+            raise
         return None
     if source_pdf is None:
         return None
@@ -2181,8 +2184,11 @@ async def _load_export_obligation_review(
     """补核决定属于复核会话；支持当前分析及历史已完成复核的整改版本快照。"""
     from api import material_access
     from src.engine.check_obligations import get_obligation
+    from src.services.customer_report_export import _resolve_report_kind
     from src.services import review_lifecycle_service, review_obligation_store, review_session_store
     from src.services.material_detail_query_service import MaterialDetailQueryService, publication_source_fields
+
+    final_report = _resolve_report_kind(payload, str(payload.get("filename") or ""), default="unknown") == "final"
 
     async def load(conn: Any) -> Dict[str, Any]:
         # 指针和复核会话须在同一只读快照内读取，防止重分析期间拼接两个代际。
@@ -2264,11 +2270,14 @@ async def _load_export_obligation_review(
                     saved_session = await review_session_store.get_session_by_id(conn, session["review_session_id"])
                     saved_result = (saved_session or {}).get("review_result") or {}
                     source = saved_result.get("material_source")
-                    if saved_result.get("review_source_grouping"):
+                    confirmed = saved_result.get("confirmed_findings")
+                    grouping = saved_result.get("review_source_grouping")
+                    # 旧决算会话可只有确认清单。清单为空也表示人工核对后的明确结论。
+                    if grouping or (final_report and isinstance(confirmed, list)):
                         result.update(
                             completed_at=session.get("completed_at"), completed_by=session.get("completed_by"),
-                            confirmed_findings=saved_result.get("confirmed_findings"),
-                            review_source_grouping=saved_result["review_source_grouping"],
+                            confirmed_findings=confirmed,
+                            review_source_grouping=grouping,
                             review_grouped_decisions=saved_result.get("review_grouped_decisions") or [],
                         )
                     if isinstance(source, Mapping):
@@ -2552,12 +2561,12 @@ def _content_disposition_attachment(fallback_name: str, utf8_name: str) -> str:
     return f'attachment; filename="{safe_fallback}"; filename*=UTF-8\'\'{encoded}'
 
 
-def _apply_historical_session_decisions(
+def _apply_completed_session_decisions(
     job_id: str,
     payload: Dict[str, Any],
     ob_review: Mapping[str, Any],
 ) -> Dict[str, Any]:
-    """用历史复核会话完成时冻结的 confirmed_findings 与完成时点决定重建历史判断，隔离后续重新复核。"""
+    """用办结会话的确认清单和完成时点决定重建同版本整改结论。"""
     from src.schemas.review_report import build_review_report
     from src.services.issue_workflow_store import _iter_finding_items, project_job_issue_decisions
 
@@ -2671,8 +2680,9 @@ async def _load_customer_export_payload(
         raise HTTPException(404, detail="completed review session not found for this analysis")
     if isinstance(ob_review, Mapping) and ob_review.get("session_status") == "completed" and (
         ob_review.get("is_historical") or ob_review.get("review_source_grouping")
+        or isinstance(ob_review.get("confirmed_findings"), list)
     ):
-        return _apply_historical_session_decisions(job_id, status_payload, ob_review)
+        return _apply_completed_session_decisions(job_id, status_payload, ob_review)
     status_payload = _hydrate_version_bound_decisions(job_id, status_payload)
     if ob_review is not None:
         status_payload["review_report"]["obligation_review"] = ob_review
@@ -3083,7 +3093,9 @@ async def download_report(
     annotated_pdf: Optional[Path] = None
     try:
         annotated_pdf = _create_annotated_pdf(job_id, status_payload, issues)
-    except HTTPException:
+    except HTTPException as exc:
+        if exc.status_code == 409:
+            raise
         annotated_pdf = None
     except Exception:
         logger.exception("Failed to build annotated PDF for job %s", job_id)
@@ -3604,7 +3616,7 @@ async def _load_verified_export_entry_materials(
 @router.post("/api/reports/batch-export/preview")
 async def preview_batch_export_reviewed_reports(body: BatchExportRequest, request: Request):
     from src.services import material_report_query
-    from src.services.customer_report_export import bind_batch_export_identity, resolve_archive_folder_parts
+    from src.services.customer_report_export import resolve_archive_folder_parts, resolve_batch_export_identity
 
     resolved = await _resolve_batch_export_candidates(body, request)
     catalog_by_id = resolved["catalog_by_id"]
@@ -3614,6 +3626,7 @@ async def preview_batch_export_reviewed_reports(body: BatchExportRequest, reques
     preview_items: List[Dict[str, Any]] = []
     org_ids_seen: set[str] = set()
     excluded_unexportable = 0
+    excluded_organization_pending = 0
     use_database = bool(os.getenv("DATABASE_URL"))
     for item in completed_items:
         current_ver = item.get("current_version") or {}
@@ -3621,8 +3634,16 @@ async def preview_batch_export_reviewed_reports(body: BatchExportRequest, reques
         loaded = await _load_verified_export_entry_materials(
             current_run, user=resolved["user"], use_database=use_database, include_source_metadata=False,
         )
-        if loaded is None or await run_in_threadpool(bind_batch_export_identity, loaded[1], item, loaded[2]) is None:
+        if loaded is None:
             excluded_unexportable += 1
+            continue
+        bound, reason = await run_in_threadpool(
+            resolve_batch_export_identity, loaded[1], item, loaded[2], org_by_id=catalog_by_id,
+        )
+        if bound is None:
+            excluded_unexportable += 1
+            if reason == "organization_pending":
+                excluded_organization_pending += 1
             continue
         review = item.get("review") or {}
         org_id_val = str(item.get("organization_id") or "").strip()
@@ -3639,7 +3660,7 @@ async def preview_batch_export_reviewed_reports(body: BatchExportRequest, reques
                 "slot_id": item.get("slot_id"),
                 "job_id": str(current_run.get("job_id") or "").strip(),
                 "organization_id": org_id_val or None,
-                "organization_name": item.get("organization_name"),
+                "organization_name": getattr(catalog_by_id.get(org_id_val), "name", None) or item.get("organization_name"),
                 "region_name": folder_parts[0] if len(folder_parts) >= 1 else None,
                 "department_name": folder_parts[1] if len(folder_parts) >= 2 else None,
                 "fiscal_year": item.get("fiscal_year"),
@@ -3658,6 +3679,7 @@ async def preview_batch_export_reviewed_reports(body: BatchExportRequest, reques
         "total_completed": len(preview_items),
         "excluded_uncompleted": resolved["excluded_uncompleted"],
         "excluded_unexportable": excluded_unexportable,
+        "excluded_organization_pending": excluded_organization_pending,
         "org_count": len(org_ids_seen),
         "available_years": resolved["available_years"],
         "completed_years": resolved["completed_years"],
@@ -3695,7 +3717,9 @@ async def batch_export_reviewed_reports(body: BatchExportRequest, request: Reque
         if loaded is None:
             continue
         job_id, status_payload, source_pdf, source_meta = loaded
-        if await run_in_threadpool(bind_batch_export_identity, status_payload, item, source_pdf) is None:
+        if await run_in_threadpool(
+            bind_batch_export_identity, status_payload, item, source_pdf, org_by_id=catalog_by_id,
+        ) is None:
             continue
         entries.append(
             {

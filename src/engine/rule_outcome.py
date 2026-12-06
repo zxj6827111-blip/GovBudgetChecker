@@ -22,7 +22,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Mapping, Optional
 
 # 六态枚举值。用字符串常量而非 Enum 类，便于 JSON 序列化与跨进程传输
 # （规则运行在子进程里，摘要需要走 JSON）。
@@ -53,6 +53,43 @@ UNRESOLVED_STATUSES = frozenset(
 
 # 兼容历史命名：在契约 C1 下，未完成规则仍可携带已确认 partial_findings
 NON_FINDING_STATUSES = UNRESOLVED_STATUSES | frozenset({STATUS_NOT_APPLICABLE})
+
+
+def business_review_from_outcome(outcome: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """仅采用规则显式登记的业务裁定。存在其他未决诊断时仍按原门禁处理。"""
+    diagnostics = outcome.get("diagnostics") or []
+    if outcome.get("status") != STATUS_INSUFFICIENT_DATA or len(diagnostics) != 1:
+        return None
+    diagnostic = diagnostics[0]
+    if not isinstance(diagnostic, dict) or diagnostic.get("next_action") != "human_confirm":
+        return None
+    review = diagnostic.get("business_review")
+    if isinstance(review, dict) and all(
+        review.get(field) for field in ("key", "owner", "missing_basis", "action")
+    ):
+        return review
+    return None
+
+
+def business_review_obligation_ids(instances: Iterable[Any], outcomes: Iterable[Dict[str, Any]]) -> set[str]:
+    """只归并与业务待核完全同源的义务，保留含独立技术卡点的复合义务。"""
+    by_root = {
+        diagnostic["root_cause_key"]: diagnostic
+        for outcome in outcomes if business_review_from_outcome(outcome) is not None
+        for diagnostic in outcome["diagnostics"] if diagnostic.get("root_cause_key")
+    }
+    matched = set()
+    for instance in instances:
+        if (not isinstance(instance, Mapping) or instance.get("status") != STATUS_INSUFFICIENT_DATA
+                or instance.get("next_action") != "human_confirm" or instance.get("missing_checkers")):
+            continue
+        diagnostic = by_root.get(instance.get("root_cause_key"))
+        if diagnostic is not None and all(
+            (instance.get(key) or []) == (diagnostic.get(key) or [])
+            for key in ("reason_codes", "blocked_by", "missing_operands", "candidates")
+        ):
+            matched.add(str(instance["obligation_id"]))
+    return matched
 
 
 # 六态状态优先级（聚合时高优先级优先）：
@@ -133,6 +170,7 @@ class RuleDeferred(RuleOutcomeSignal):
         partial_issues: Optional[List[Any]] = None,
         unresolved_reasons: Optional[List[str]] = None,
         reason_codes: Optional[List[str]] = None,
+        diagnostics: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
         super().__init__(
             rule_id,
@@ -140,6 +178,7 @@ class RuleDeferred(RuleOutcomeSignal):
             partial_issues=partial_issues,
             unresolved_reasons=unresolved_reasons,
             reason_codes=reason_codes,
+            diagnostics=diagnostics,
         )
 
     def __str__(self) -> str:  # pragma: no cover - 调试用

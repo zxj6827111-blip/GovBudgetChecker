@@ -746,11 +746,15 @@ class EngineRuleRunner:
                     )
 
                     # DH-02：把规则执行期间登记的失败事实转成结构化卡点；文本保持不变。
-                    from src.engine.diagnostic_fields import diagnostics_for_texts
+                    from src.engine.diagnostic_fields import diagnostics_for_texts, fields_for_text
 
-                    diagnostics = diagnostics_for_texts(
+                    diagnostics = list(signal.diagnostics) or diagnostics_for_texts(
                         document, [detail_str, *unresolved], rule_id=str(rule_id)
                     )
+                    if signal.diagnostics and conversion_errors:
+                        diagnostics.append(fields_for_text(
+                            document, conv_detail, status=STATUS_PARSE_ERROR, rule_id=str(rule_id)
+                        ))
                     deferred_outcome = RuleOutcome(
                         rule_id=str(rule_id),
                         status=outcome_status,

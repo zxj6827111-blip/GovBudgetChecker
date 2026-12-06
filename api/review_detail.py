@@ -306,6 +306,7 @@ def review_summary(payload, structured):
     if isinstance(meta.get("quality_gate"), Mapping):
         meta_summary["quality_gate"] = _pick(meta["quality_gate"], "conclusion_scope")
     if isinstance(meta.get("ai_coverage"), Mapping):
+        from src.services.ai_resume import saved_partial
         coverage = meta["ai_coverage"]
         coverage_summary = _limit_fields(_pick(coverage, """
             status planned_calls failed_calls finished_calls completed_calls
@@ -323,6 +324,7 @@ def review_summary(payload, structured):
             ]
         if isinstance(coverage.get("uncovered_ranges"), list):
             coverage_summary["uncovered_ranges"] = [_pick(item, "pages") for item in _records(coverage["uncovered_ranges"])]
+        coverage_summary["can_resume_failed_ai"] = saved_partial(payload) is not None
         meta_summary["ai_coverage"] = coverage_summary
     review_meta = _pick(meta.get("structured_ingest"), "status document_version_id")
     if review_meta:

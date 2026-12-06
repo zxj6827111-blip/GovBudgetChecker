@@ -38,7 +38,11 @@ from src.engine.pipeline import (
     build_document,
     build_issues_payload,
 )
-from src.engine.rule_outcome import STATUS_INSUFFICIENT_DATA
+from src.engine.rule_outcome import (
+    STATUS_INSUFFICIENT_DATA,
+    business_review_from_outcome,
+    business_review_obligation_ids,
+)
 from src.services.document_profile_resolver import resolve_document_profile
 from src.services.evidence_guard import (
     apply_evidence_completeness,
@@ -331,6 +335,8 @@ def _safe_write(job_dir: Path, payload: Dict[str, Any]) -> None:
                 merged_payload.setdefault(key, existing[key])
 
         job_status = str(payload.get("status") or "unknown")
+        if job_status in runtime.ACTIVE_ANALYSIS_STATUSES and existing.get("ai_resume_archive"):
+            merged_payload.setdefault("ai_resume_archive", existing["ai_resume_archive"])
         if job_status in runtime.TERMINAL_ANALYSIS_STATUSES or job_status == "cancelled":
             from src.services.check_progress import finish_incomplete
             finish_incomplete(job_dir.name, "cancelled" if job_status == "cancelled" else "failed")
@@ -1094,6 +1100,7 @@ def _evaluate_quality_gate(
     )
 
     # ---- 规则执行摘要（parse/execution 异常不再伪装成 hint finding） ----
+    business_review_count = 0
     if isinstance(rule_execution_summary, dict) and rule_execution_summary:
         error_rules = int(rule_execution_summary.get("execution_error") or 0)
         parse_error_rules = int(rule_execution_summary.get("parse_error") or 0)
@@ -1108,10 +1115,25 @@ def _evaluate_quality_gate(
             if isinstance(item, dict)
             and str(item.get("status") or "") == STATUS_INSUFFICIENT_DATA
         ]
+        technical_or_legacy_unresolved: List[Dict[str, Any]] = []
+        for item in raw_insufficient_unresolved:
+            business_review = business_review_from_outcome(item)
+            if business_review is None:
+                technical_or_legacy_unresolved.append(item)
+                continue
+            business_review_count += 1
+            review_reasons.append({
+                "code": "rule_business_review",
+                "message": (
+                    f"{item['rule_id']} 待业务裁定。{business_review['owner']}。"
+                    f"待补依据为{business_review['missing_basis']}。{business_review['action']}"
+                ),
+                "unresolved_rules": [item],
+            })
         reading_blocks = any(reason["code"] == "table_reading_incomplete" for reason in review_reasons)
         insufficient_unresolved = [
             item
-            for item in raw_insufficient_unresolved
+            for item in technical_or_legacy_unresolved
             if not _is_cascaded_quality_rule(
                 item,
                 cascaded_name_mismatch_ids,
@@ -1122,11 +1144,11 @@ def _evaluate_quality_gate(
             )
             and not (reading_blocks and _invalid_amount_rule_covered_by_reading_gate(item, result_row, structured_ingest))
         ]
-        cascaded_rule_count = len(raw_insufficient_unresolved) - len(
+        cascaded_rule_count = len(technical_or_legacy_unresolved) - len(
             insufficient_unresolved
         )
         insufficient_rules = max(
-            raw_insufficient_rules - cascaded_rule_count,
+            raw_insufficient_rules - business_review_count - cascaded_rule_count,
             len(insufficient_unresolved),
         )
         if error_rules + parse_error_rules > 0:
@@ -1137,9 +1159,10 @@ def _evaluate_quality_gate(
                         f"有 {error_rules} 条规则执行异常、{parse_error_rules} 条解析失败，"
                         "对应检查项未得出可信结论"
                     ),
-                    "unresolved_rules": (
-                        rule_execution_summary.get("unresolved_rules") or []
-                    )[:20],
+                    "unresolved_rules": [
+                        item for item in (rule_execution_summary.get("unresolved_rules") or [])
+                        if not isinstance(item, dict) or business_review_from_outcome(item) is None
+                    ][:20],
                 }
             )
         if insufficient_rules > 0:
@@ -1178,6 +1201,13 @@ def _evaluate_quality_gate(
     # 业务要求计数，因此"规则不存在"这类漏查只有台账能发现。
     obligation_blocking = 0
     if remaining_blocking_obligations is not None:
+        business_obligations = business_review_obligation_ids(
+            (obligation_coverage or {}).get("instances") or [],
+            (rule_execution_summary or {}).get("unresolved_rules") or [],
+        )
+        remaining_blocking_obligations = [
+            item for item in remaining_blocking_obligations if item.obligation_id not in business_obligations
+        ]
         obligation_blocking = len(remaining_blocking_obligations)
         if obligation_blocking > 0:
             from collections import Counter
@@ -1283,11 +1313,12 @@ def _evaluate_quality_gate(
         else:
             total_rules = int(rule_execution_summary.get("total_rules") or 0)
             executed_rules = int(rule_execution_summary.get("executed") or 0)
-            if total_rules > 0 and executed_rules < total_rules:
+            if total_rules > 0 and executed_rules + business_review_count < total_rules:
                 unresolved_ids = [
                     str(item.get("rule_id") or "").strip()
                     for item in (rule_execution_summary.get("unresolved_rules") or [])
                     if isinstance(item, dict) and str(item.get("rule_id") or "").strip()
+                    and business_review_from_outcome(item) is None
                 ]
                 rule_suffix = (
                     f"（未完成规则：{'、'.join(unresolved_ids[:5])}"
@@ -1715,6 +1746,7 @@ async def _run_pipeline_body(job_dir: Path, *, candidate_only: bool = False) -> 
         report_kind = "unknown"
         organization_id = None
         organization_name = None
+        status_data: Dict[str, Any] = {}
 
         if status_file.exists():
             try:
@@ -1776,6 +1808,12 @@ async def _run_pipeline_body(job_dir: Path, *, candidate_only: bool = False) -> 
             _ai_not_run_code = "legacy_mode_no_ai" if raw_use_ai_assist else ""
         # legacy 路径没有 AI 能力：强制按"未请求 AI"执行；原始请求留痕进 ai_execution
         use_ai_assist = raw_use_ai_assist and dual_mode_enabled
+        prior_ai = None
+        if status_data.get("ai_resume_archive") and not candidate_only:
+            from src.services.ai_resume import read_archived_partial
+            if not use_ai_assist:
+                raise ValueError("续跑要求启用已保存的大模型检查方式")
+            prior_ai = read_archived_partial(job_dir, status_data["ai_resume_archive"])
 
         # 标记 processing
         _safe_write(
@@ -1798,6 +1836,8 @@ async def _run_pipeline_body(job_dir: Path, *, candidate_only: bool = False) -> 
         )
 
         pdf_path = _find_first_pdf(job_dir)
+        if prior_ai and await asyncio.to_thread(runtime.calculate_file_checksum, pdf_path) != prior_ai["pdf_sha256"]:
+            raise ValueError("续跑开始时原件指纹已变化")
         declared_report_kind = report_kind
         if not report_kind or report_kind == "unknown":
             report_kind = runtime.normalize_report_kind(
@@ -2383,12 +2423,15 @@ async def _run_pipeline_body(job_dir: Path, *, candidate_only: bool = False) -> 
                 rule_enabled=use_local_rules,
                 merge_enabled=True,
                 enable_ai_analysis=use_ai_assist,
-                enable_ai_locator=use_ai_assist,
+                enable_ai_locator=use_ai_assist and not prior_ai,
                 ai_fallback_on_error=True,
             )
 
             # 执行双模式分析
-            dual_result = await dual_analyzer.analyze(job_context, analysis_config)
+            if prior_ai:
+                dual_result = await dual_analyzer.analyze(job_context, analysis_config, ai_resume=prior_ai)
+            else:
+                dual_result = await dual_analyzer.analyze(job_context, analysis_config)
             fact_receipts = list(dual_result.meta.get("fact_receipts") or [])
             structured_consumption = list(dual_result.meta.get("structured_consumption") or [])
             rule_error = str(dual_result.meta.get("rule_error") or "").strip()
@@ -2493,6 +2536,7 @@ async def _run_pipeline_body(job_dir: Path, *, candidate_only: bool = False) -> 
                     "ai_execution": ai_execution,
                     **ai_diagnostics,
                     "ai_coverage": dual_result.meta.get("ai_coverage"),
+                    **({"ai_resume": dual_result.meta["ai_resume"]} if "ai_resume" in dual_result.meta else {}),
                     "ai_audit_diagnostics": dual_result.meta.get("ai_audit_diagnostics"),
                     "ai_locator_outcomes": dual_result.meta.get("ai_locator_outcomes") or [],
                     "ai_configuration": status_data.get("ai_configuration"),
@@ -2957,6 +3001,11 @@ async def _run_pipeline_body(job_dir: Path, *, candidate_only: bool = False) -> 
                 for chunk in iter(lambda: source_handle.read(1024 * 1024), b""):
                     source_digest.update(chunk)
             source_file_hash = source_digest.hexdigest()
+        ai_coverage = result["meta"].get("ai_coverage")
+        if prior_ai and source_file_hash != prior_ai["pdf_sha256"]:
+            raise ValueError("不得将旧专业意见写入不同原件")
+        if isinstance(ai_coverage, dict) and ai_coverage.get("windows"):
+            ai_coverage["source_pdf_sha256"] = source_file_hash
         from src.services.rule_source_binding import (
             bind_ai_literal_sources,
             bind_rule_sources,
@@ -3179,6 +3228,11 @@ async def _run_pipeline_body(job_dir: Path, *, candidate_only: bool = False) -> 
             "profile_status": document_profile.profile_status,
             "stage": stage_text,
         }
+        if report_kind == "final" and use_ai_assist:
+            from src.services.review_source_grouping import MAP_KEY, compile_grouping
+            grouping = await asyncio.to_thread(compile_grouping, payload, pdf_path, class_share_only=True)
+            if grouping:
+                payload[MAP_KEY] = {**grouping, "class_share_only": True}
         # ZC-05（AC-10）：仅投影与当前问题身份仍一致的版本绑定决定。跨版本
         # 继承必须同时匹配显式关系、事实ID和证据ID；缺身份或任何一项变化都
         # 使旧决定失效，防止重算后把旧问题状态贴到新问题上。

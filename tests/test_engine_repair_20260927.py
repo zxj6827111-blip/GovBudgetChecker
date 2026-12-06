@@ -326,7 +326,12 @@ def test_yichuan_output_budget(replays):
     # 不是回归，也不能为了维持旧条数而删除检查。
     # 2D 格式穷尽：CMM-010/CMM-002 在宜川样张新增 4 条可见格式问题。
     # D0 批次C：V33-251 info 撤下、CMM-011 warn 接位，净条数不变（19）。
-    assert len(issues) - len(checklist) <= 19
+    # 冻结旧规则数量守卫，新增检查单独按业务语义对账。
+    original = [issue for issue in issues if not issue.rule.startswith("N-")]
+    assert len(original) - len(checklist) <= 19
+    added = [issue for issue in issues if issue.rule.startswith("N-")]
+    assert [issue.rule for issue in added if issue.severity != "manual_review"] == ["N-09", "N-09"]
+    assert {"N-01", "N-02"} <= {issue.rule for issue in added if issue.severity == "manual_review"}
 
 
 # ---------------------------------------------------------------------------
