@@ -964,6 +964,15 @@ class CMM001_ThreePublicNarrativeConsistency(Rule):
 
         full_text = "\n".join(texts)
         narrative = _extract_three_public_narrative(full_text)
+        # 预算说明常以“无公务用车购置及运行费”“无公务接待费”表达零值；
+        # 这类原文明示应作为零证据参与勾稽，而不是永远记“分项缺失”。
+        zero_fields: set[str] = set()
+        if is_budget:
+            from .three_public_zero import explicit_zero_fields
+            zero_fields = explicit_zero_fields(full_text)
+            for key in zero_fields:
+                if key in narrative and narrative[key] is None:
+                    narrative[key] = 0.0
         if all(value is None for value in narrative.values()) and not is_budget:
             _record_missing_relations("三公说明未披露可比较金额")
             raise RuleDeferred(
@@ -1030,6 +1039,18 @@ class CMM001_ThreePublicNarrativeConsistency(Rule):
         unresolved_reasons: List[str] = []
         incomplete_relations: List[str] = []
         unresolved_reasons.extend(fact_blocked)
+        # 原文明示零的分项，表格侧同样按 0 参与勾稽；仅当确实定位到三公表
+        # （或事实层已给出合计）时生效，表整体缺失仍保持取数不足。
+        if zero_fields and (table_page or table_values.get("total") is not None):
+            for key in zero_fields:
+                if key in table_values and table_values.get(key) is None:
+                    table_values[key] = 0.0
+        # 同表算术推导缺失分项（小计=购置+运行；合计=出国+小计+接待）。
+        from .three_public_zero import derived_components
+        for source in (table_values, narrative):
+            for key, value in derived_components(source).items():
+                if source.get(key) is None:
+                    source[key] = float(value)
         # 若预算表只列购置与运行两项，则按同表同单位合成法定公务用车小计；
         # 明示的小计始终优先，且购置/运行仍单独核验。
         car_total_from_components = False
@@ -1774,7 +1795,14 @@ class CMM005_ComparativeNarrativeLogic(Rule):
 
             for match in _ZERO_INCREASE_PATTERN.finditer(flat_text):
                 amount = _to_float(match.group(2))
-                if amount is None or amount <= 0:
+                if amount is None:
+                    unresolved_reasons.append(f"第{page_idx}页零增长语句数值解析异常")
+                    continue
+                if amount == 0:
+                    # “0万元，比上年增加0万元”是明确的零增长，不是待解析异常；
+                    # 真正的“为0却增加正数”由下面的 amount > 0 分支报出。
+                    continue
+                if amount < 0:
                     unresolved_reasons.append(f"第{page_idx}页零增长语句数值解析异常")
                     continue
                 span_key = (match.start(), match.end(), "zero_increase")
@@ -1805,28 +1833,118 @@ class CMM005_ComparativeNarrativeLogic(Rule):
 
 
 _BUDGET_DELTA_PATTERN_TEMPLATE = re.compile(
-    r"(?P<subject>收入|支出)预算[0-9][0-9,]*\.?[0-9]*万元(?P<bridge>[^。；]{0,120}?)比(?P<base_year>20\d{2})年预算(?P<dir>增加|减少)(?P<amount>[0-9][0-9,]*\.?[0-9]*)万元"
+    r"(?P<subject>收入|支出)预算(?P<total>[0-9][0-9,]*\.?[0-9]*)万元(?P<bridge>[^。；]{0,120}?)比(?P<base_year>20\d{2})年预算(?P<dir>增加|减少)(?P<amount>[0-9][0-9,]*\.?[0-9]*)万元"
 )
 _INCOME_EXPENSE_SUMMARY_PATTERN = re.compile(r"财政拨款收入支出(?P<dir>增加|减少)")
 
+#: “收入预算6573万元，其中：财政拨款收入1073万元，比...”里，同比数
+#: 实际绑定的是“其中”的分项。只有能确认两侧是同一资金范围时才允许
+#: 跨过分项；否则仍然留待人工复核。
+_CMM006_BRIDGE_COMPONENT_RE = re.compile(
+    r"(?P<name>[\u4e00-\u9fff]{2,30}?(?:收入|支出))(?:预算)?\s*"
+    r"(?P<amount>[0-9][0-9,]*\.?[0-9]*)\s*万元\s*[，,；;。]?\s*$"
+)
+_CMM006_FUNDING_SCOPES = ("一般公共预算", "政府性基金", "国有资本经营", "财政拨款")
+
+
+def _bridge_component(bridge: str) -> Optional[Dict[str, Any]]:
+    if not bridge:
+        return None
+    match = _CMM006_BRIDGE_COMPONENT_RE.search(str(bridge).strip())
+    if not match:
+        return None
+    amount = _to_float(match.group("amount"))
+    if amount is None:
+        return None
+    name = match.group("name")
+    scope = next((item for item in _CMM006_FUNDING_SCOPES if item in name), None)
+    if not scope:
+        return None
+    return {"name": name, "amount": amount, "scope": scope}
+
+
+def _bridge_scope_kind(entry: Dict[str, Any]) -> Tuple[str, Optional[str]]:
+    bridge = str(entry.get("bridge") or "")
+    if not re.search(r"其中|分别|另有|\d.*(?:元|%)", bridge):
+        return "no_bridge", None
+    component = entry.get("bridge_component")
+    if not component:
+        return "unrecognized", None
+    total = entry.get("total")
+    if total is not None and abs(float(component["amount"]) - float(total)) <= 0.01:
+        # 分项金额等于总额，说明本次表述就是该资金范围的全额；
+        # 仍保留范围，避免另一侧同名范围被误判成“总体预算”。
+        return "total", str(component["scope"])
+    return "component", str(component["scope"])
+
 
 def _extract_budget_delta(flat_text: str, subject: str) -> Optional[Dict[str, Any]]:
-    matches = [match for match in _BUDGET_DELTA_PATTERN_TEMPLATE.finditer(flat_text)
-               if match.group("subject") == subject]
-    for match in matches:
+    candidates: List[Dict[str, Any]] = []
+    for match in _BUDGET_DELTA_PATTERN_TEMPLATE.finditer(flat_text):
+        if match.group("subject") != subject:
+            continue
         amount = _to_float(match.group("amount"))
         if amount is None:
             continue
-        return {
+        bridge = match.group("bridge")
+        candidates.append({
             "direction": match.group("dir"),
             "amount": amount,
+            "total": _to_float(match.group("total")),
             "start": match.start(),
             "end": match.end(),
             "base_year": int(match.group("base_year")),
-            "bridge": match.group("bridge"),
-            "candidate_count": len(matches),
-        }
-    return None
+            "bridge": bridge,
+            "bridge_component": _bridge_component(bridge),
+        })
+    if not candidates:
+        return None
+    # “一般公共预算拨款支出预算…”里还会再匹配出一个“支出预算…”，
+    # 它是同一句话的内层分项，不是第二个独立声明；只保留最外层候选。
+    outer = [
+        item for item in candidates
+        if not any(
+            other is not item
+            and other["start"] <= item["start"]
+            and item["end"] <= other["end"]
+            and (other["start"] < item["start"] or item["end"] < other["end"])
+            for other in candidates
+        )
+    ]
+    if outer:
+        candidates = outer
+    first = candidates[0]
+    scopes = {
+        (item.get("bridge_component") or {}).get("scope")
+        for item in candidates
+    }
+    same_core = (
+        len({item["direction"] for item in candidates}) == 1
+        and len({item["base_year"] for item in candidates}) == 1
+        and all(abs(float(item["amount"]) - float(first["amount"])) <= 0.01 for item in candidates)
+    )
+    scope_ok = len(scopes) == 1
+    if same_core and not scope_ok:
+        first_scope = (first.get("bridge_component") or {}).get("scope")
+        # 同一资金范围的细分说明：某个候选的总额正好等于另一候选“其中”分项
+        # 的金额时，它是该分项的展开，不是第二个独立口径。
+        scope_ok = all(
+            (item.get("bridge_component") or {}).get("scope") == first_scope
+            or any(
+                other is not item
+                and (other.get("bridge_component") or {}).get("scope") is not None
+                and abs(
+                    float((other.get("bridge_component") or {}).get("amount"))
+                    - float(item["total"])
+                ) <= 0.01
+                for other in candidates
+            )
+            for item in candidates
+        )
+    consistent = same_core and scope_ok
+    first["candidate_count"] = len(candidates)
+    first["candidate_consistency"] = "consistent" if consistent else "ambiguous"
+    return first
 
 
 _CMM006_OWNER_RE = re.compile(r"[一-鿿]{1,40}?(?:人民政府|委员会|办事处|办公室|管理所|研究院|研究所|中心|学校|大学|医院|总队|支队|协会|局|厅|馆|站)")
@@ -1839,6 +1957,22 @@ def _budget_delta_context_guard(doc, text, income, expense, summary=None):
     year, owner, _ = _metadata(doc, _Text.from_pages(_page_texts(doc)))
     if re.search(r"结转|结余|动用.*(?:基金|资金)|使用.*(?:基金|资金)", text):
         return "原文涉及结转结余或其他资金来源，收支增减方向可以不同，不能直接认定矛盾"
+    income_bridge_kind, income_bridge_scope = _bridge_scope_kind(income)
+    expense_bridge_kind, expense_bridge_scope = _bridge_scope_kind(expense)
+    if (
+        income_bridge_kind in ("component", "total")
+        and expense_bridge_kind in ("component", "total")
+        and income_bridge_scope
+        and income_bridge_scope == expense_bridge_scope
+    ):
+        bridge_scope = income_bridge_scope
+        bridge_ok = True
+    elif income_bridge_kind in ("no_bridge", "total") and expense_bridge_kind in ("no_bridge", "total"):
+        bridge_scope = None
+        bridge_ok = True
+    else:
+        bridge_scope = None
+        bridge_ok = False
     frames = []
     entries = [income, expense]
     if summary is not None:
@@ -1851,10 +1985,11 @@ def _budget_delta_context_guard(doc, text, income, expense, summary=None):
         inherit_pair = (is_summary and len(frames) == 2 and frames[0] == frames[1]
                         and summary.start() >= max(income['end'], expense['end'])
                         and re.fullmatch(r'[。；，,：:]*', text[max(income['end'], expense['end']):summary.start()]) is not None)
-        if entry["candidate_count"] != 1:
+        if entry["candidate_count"] != 1 and entry.get("candidate_consistency") != "consistent":
             return "同页存在多个收入或支出同比声明，无法唯一绑定；不按首个金额猜配"
         if re.search(r"其中|分别|另有|\d.*(?:元|%)", entry.get("bridge", "")):
-            return "本期金额与同比之间出现分项或其他金额，不能跨业务绑定"
+            if not bridge_ok:
+                return "本期金额与同比之间出现分项或其他金额，不能跨业务绑定"
         begin = max(text.rfind(mark, 0, entry["start"]) for mark in "。；！？") + 1
         prefix = text[begin:entry["start"]]
         named_owners = set(_CMM006_OWNER_RE.findall(prefix))
@@ -1876,10 +2011,13 @@ def _budget_delta_context_guard(doc, text, income, expense, summary=None):
         if current_year is None or entry["base_year"] != current_year - 1:
             return "同比本期年度或上年基期未能确认，不能跨期间比较"
         scope_text = prefix + (summary.group() if is_summary else "")
-        scopes = {scope for scope in ("一般公共预算", "政府性基金", "国有资本经营") if scope in scope_text}
-        if len(scopes) > 1:
-            return "同比声明包含多个资金范围，不能跨资金范围比较"
-        scope = next(iter(scopes), "财政拨款" if "财政拨款" in scope_text else "未另行限定的总体预算")
+        if bridge_scope:
+            scope = bridge_scope
+        else:
+            scopes = {scope for scope in ("一般公共预算", "政府性基金", "国有资本经营") if scope in scope_text}
+            if len(scopes) > 1:
+                return "同比声明包含多个资金范围，不能跨资金范围比较"
+            scope = next(iter(scopes), "财政拨款" if "财政拨款" in scope_text else "未另行限定的总体预算")
         frames.append((current_owner, current_year, entry["base_year"], scope))
     if len(set(frames)) != 1:
         return "收入、支出或汇总声明的主体、年度、基期或资金范围不同，无法确认同口径比较"

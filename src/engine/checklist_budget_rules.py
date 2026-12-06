@@ -676,11 +676,22 @@ class BUD122_PerformanceElements(Rule):
             segment = "".join(b[2][b[4]:b[5]] for b in blocks)
             s, e = flat_span(positions, begin, min(end, begin + 12))
             missing = []
-            if not re.search(r"项目\d+个|\d+个项目", segment):
+            # “编报绩效目标的项目5个”“绩效目标的项目共2个”都是有效写法，
+            # 数字与量词之间允许“共/计”等连接字，不能只认紧邻的“项目N个”。
+            if not re.search(
+                r"(?:项目|绩效目标)[^0-9]{0,4}\d+\s*个|\d+\s*个项目"
+                r"|(?:项目|绩效目标)[^0-9。；;]{0,6}(?:为|是)0(?![\d.])",
+                segment,
+            ):
                 missing.append("编报绩效目标的项目数")
-            if not re.search(r"\d[\d,]*(?:\.\d+)?万元", segment):
+            if not re.search(
+                r"\d[\d,]*(?:\.\d+)?万元"
+                r"|(?:涉及)?(?:项目)?预算(?:资金|金额)(?:为|是)?0(?:\.0+)?(?:万元)?(?![\d.])",
+                segment,
+            ):
                 missing.append("涉及项目预算资金")
-            if scope == "department" and not re.search(r"\d+(?:家|个)(?:预算)?单位|单位\d+(?:家|个)", segment):
+            if scope == "department" and not re.search(
+                    r"\d+(?:家|个)(?:预算)?单位|单位[^0-9]{0,4}\d+\s*(?:家|个)", segment):
                 missing.append("开展编报的预算单位数")
             if missing:
                 issues.append(issue_at(self, f"绩效目标设置情况未写明{'、'.join(missing)}。",

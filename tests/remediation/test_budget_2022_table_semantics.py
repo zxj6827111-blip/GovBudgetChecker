@@ -4,9 +4,11 @@
 车辆分项丢列、截断表题整表落成 UNKNOWN、按单位明细附加表被并入功能分类表
 导致编码当金额入库。这里用最小网格固定每个根因的期望行为。
 """
+from types import SimpleNamespace
+
 import pytest
 
-from src.engine.budget_rules import _extract_year_candidates, _strip_citation_years
+from src.engine.budget_rules import _extract_year_candidates, _infer_report_year, _strip_citation_years
 from src.schemas.parse_artifact import ParsedCell, ParsedTable
 from src.services.document_profile_resolver import resolve_document_profile
 from src.services.fiscal_column_identity import canonical_column_mappings
@@ -181,3 +183,24 @@ def test_table_page_organization_label_backs_up_template_cover():
 ])
 def test_policy_citation_years_are_not_report_years(line, years):
     assert _extract_year_candidates(_strip_citation_years(line)) == years
+
+
+@pytest.mark.parametrize("line, years", [
+    ("2024年预算2000万元", [2024]),
+    ("2000万元，2024年预算", [2024]),
+    ("2000.50元", []),
+    ("1.2000万元", []),
+    ("2023.00年预算", [2023]),
+    ("2024年度预算安排", [2024]),
+])
+def test_amounts_are_not_mistaken_for_years(line, years):
+    assert _extract_year_candidates(line) == years
+
+
+def test_profile_year_wins_over_text_vote():
+    doc = SimpleNamespace(
+        path="上海市某单位2025年度部门预算.pdf",
+        page_texts=["2024年部门财务收支预算总表", "2024年部门收入预算总表"],
+        document_profile=SimpleNamespace(year=2025),
+    )
+    assert _infer_report_year(doc) == 2025

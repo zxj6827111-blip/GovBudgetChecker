@@ -786,7 +786,13 @@ class CMM021_TableTitleNormative(Rule):
         mismatches: List[Tuple[int, str, int, int, str, str]] = []
         for page, text, start, end, norm in titles:
             body = re.sub(r"^[一二三四五六七八九十]+、", "", norm)
+            # 目录条目常带阿拉伯序号（“1. 2024年预算单位…”），目录与表页需按同一口径比对。
+            body = re.sub(r"^\d{1,2}[.．、]\s*", "", body)
             body = re.sub(r"^20\d{2}年度?", "", body)
+            if kind == "budget" and prefix == "单位" and body.startswith("预算单位"):
+                # 市级单位预算的官方表题为“预算单位××表”；与区级“单位××表”
+                # 只差“预算”这一格式前缀，不构成清单 E-06 的表名错误。
+                body = body[len("预算"):]
             index = next((i for i, core in reversed(list(enumerate(cores))) if core in _title_norm(body)), None)
             artifact = getattr(doc, "parse_artifact", None)
             if kind == "final" and artifact is not None:
@@ -1129,6 +1135,52 @@ _COMPOSITIONS: Sequence[Tuple[re.Pattern[str], re.Pattern[str], str]] = (
 )
 _NEXT_FISCAL_SECTION_RE = re.compile(r"财政拨款收入支出|主要内容")
 
+#: 说明里“为0”常常省略单位（事业单位经营收入为0；政府性基金拨款支出预算为0）。
+#: 单位随所在段落口径（万元），只对明确的零值补单位，非零缺单位仍按格式问题处理。
+_ZERO_COMPOSITION_ITEM_RE = re.compile(
+    rf"(?P<label>一般公共预算拨款支出预算|政府性基金(?:预算)?拨款支出预算"
+    rf"|国有资本经营预算拨款支出预算|基本支出|项目支出|上缴上级支出|经营支出"
+    rf"|对附属单位补助支出|结转下年|{_INCOME_LABEL})"
+    r"\s*(?:为|是)\s*(?P<number>0(?:\.0+)?)\s*(?=[，,；;。]|$)"
+)
+
+
+class _ZeroAmountMatch:
+    """把“为0”的文本片段包装成与正则 Match 同形的对象，供构成项加总复用。"""
+
+    __slots__ = ("_text", "_start", "_end", "_data")
+
+    def __init__(self, text: str, label: str, number: str, start: int, end: int) -> None:
+        self._text = text
+        self._start = start
+        self._end = end
+        self._data = {"label": label, "number": number, "unit": "万元"}
+
+    def __getitem__(self, key):
+        if key == 0:
+            return self._text
+        return self._data[key]
+
+    def start(self) -> int:
+        return self._start
+
+    def end(self) -> int:
+        return self._end
+
+    def span(self, group=0):
+        if group not in (0, None, "number"):
+            return (self._start, self._end)
+        number = self._data["number"]
+        offset = self._text.find(number)
+        if offset < 0:
+            return (self._start, self._end)
+        return (self._start + offset, self._start + offset + len(number))
+
+    def group(self, *args):
+        if not args or args[0] == 0:
+            return self._text
+        return self._data.get(args[0], "")
+
 
 def _composition_value(match: re.Match[str]) -> Optional[Decimal]:
     raw = match["number"]
@@ -1156,7 +1208,27 @@ def _composition_item_matches(
     segment: str, item_re: re.Pattern[str], invalid_amounts: List[str],
 ) -> Tuple[List[_CompositionItem], List[Tuple[_CompositionItem, List[_CompositionItem]]]]:
     items: Dict[frozenset[str], _CompositionItem] = {}
+    # 先收“为0”的省略单位写法；单位按段落口径（万元）补足，值恒为 0。
+    zero_matches = list(_ZERO_COMPOSITION_ITEM_RE.finditer(segment))
+    for zero in zero_matches:
+        before = segment[max(0, zero.start() - 4):zero.start()]
+        if re.search(r"比|较|增加|减少|占", before):
+            continue
+        scope = _composition_scope(zero["label"])
+        if scope in items and items[scope][1] != Decimal(0):
+            invalid_amounts.append(zero.group(0))
+            continue
+        items.setdefault(
+            scope,
+            (_ZeroAmountMatch(zero.group(0), zero["label"], zero["number"], zero.start(), zero.end()),
+             Decimal(0)),
+        )
+    # 主正则的“不可读金额”分支会把已识别的“为0”再抓一次；这些片段已按零处理，
+    # 跳过其覆盖范围，避免把有效零值重复记成格式错误。
+    zero_spans = [(item.start(), item.end()) for item in zero_matches]
     for match in item_re.finditer(segment):
+        if any(start <= match.start() < end for start, end in zero_spans):
+            continue
         before = segment[max(0, match.start() - 4):match.start()]
         if re.search(r"比|较|增加|减少|占", before):
             continue

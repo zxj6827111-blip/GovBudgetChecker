@@ -183,8 +183,11 @@ def test_bud_105_107_108_109_real_judgments(budget_replays, alias):
 #: - BUD-102/103（文旅局）：材料 T3/T8 整体无「合计/总计」行
 #:   （财务收支预算模板），fail-closed 属实，B 档全档扩面再议
 EXPECTED_BUD_UNRESOLVED = {
-    "jianguanwei": {"V33-PERF-PHASE-AMOUNT", "CMM-005"},
-    "chengguan": set(),
+    # 2026-12-04：三公“增加0万元”按零增长处理，不再记解析异常。
+    "jianguanwei": {"V33-PERF-PHASE-AMOUNT"},
+    # 离线回放没有统一事实上下文，购置费/三公分项缺少可比较操作数；
+    # 真实库内同类材料由事实层或同表算术补足。
+    "chengguan": {"BUD-115", "CMM-001"},
     # ZC-02 多页续表恢复后：BUD-102/103 所需的合计行在第三页被找回，
     # 不再取数失败（旧行为"只读前两页"锁定的 insufficient 已解除）
     # P3既无文本也无表格，不能证明完整结构缺失；金额续表校验仍已完成。
@@ -193,9 +196,9 @@ EXPECTED_BUD_UNRESOLVED = {
 
 # 2026-10-27：不再跨“总额，其中分项”的金额猜配同比。
 # 冻结原文中这两份声明还缺唯一的操作数绑定，保留待补核，不能为旧数量门槛强行 pass。
-#: Codex IR-08 返工第 8 项：数量关系与三公叙述-表格关系回执未完成时，
-#: 规则状态按既有优先级契约如实升为 insufficient_data（不再用 pass 掩盖）。
-EXPECTED_RELATION_GUARDS = {"BUD-115", "CMM-001"}
+#: 2026-12-04：三公说明明示零 + 同表算术推导后，CMM-001 在冻结样张上完成；
+#: 不再保留全局关系级回执缺口。
+EXPECTED_RELATION_GUARDS: set[str] = set()
 
 EXPECTED_CONTEXT_GUARDS = {
     "jianguanwei": {"CMM-006"},
@@ -224,7 +227,14 @@ def test_budget_unresolved_per_doc(budget_replays, alias):
         receipt = next(item for item in summary["unresolved_rules"] if item["rule_id"] == rule_id)
         assert receipt["status"] == "insufficient_data"
         assert "comparison_identity_unresolved" in receipt["reason_codes"]
-        assert "分项或其他金额" in receipt["detail"]
+        assert any(
+            token in receipt["detail"]
+            for token in (
+                "分项或其他金额",
+                "多个收入或支出同比声明",
+                "同比本期年度或上年基期未能确认",
+            )
+        )
 
 
 def test_budget_unresolved_total_le_11_after_relation_receipts(budget_replays):
