@@ -41,13 +41,8 @@ async def run_worker() -> None:
     if runner is None:
         raise RuntimeError("Pipeline runner is not configured")
 
-    max_workers, ai_sequential_mode = queue_runtime.compute_queue_workers()
-    if ai_sequential_mode and max_workers < 10:
-        logger.warning(
-            "AI_SEQUENTIAL_MODE is enabled but JOB_QUEUE_WORKERS=%d; "
-            "batch local-stage throughput may be limited (recommend >=10).",
-            max_workers,
-        )
+    max_workers, _ = queue_runtime.compute_queue_workers()
+    queue_runtime.validate_connection_budget(role)
 
     queue = DurableJobQueue(
         runner,

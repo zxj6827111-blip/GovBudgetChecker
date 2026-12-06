@@ -50,6 +50,7 @@ _ENV_HELPERS = frozenset(
         "_env_int",
         "_env_float",
         "_env_bool",
+        "_int_env",
         "env_flag",
         "_read_int_env",
         "_read_bool_env",

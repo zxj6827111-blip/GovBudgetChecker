@@ -29,6 +29,11 @@ x-app-env: &app-env
   GOVBUDGET_API_KEY: ${GOVBUDGET_API_KEY:?Set GOVBUDGET_API_KEY in .env}
   USER_SESSION_SECRET: ${USER_SESSION_SECRET:?Set USER_SESSION_SECRET in .env}
   DEFAULT_ADMIN_PASSWORD: ${DEFAULT_ADMIN_PASSWORD:?Set DEFAULT_ADMIN_PASSWORD in .env}
+  # 连接总预算：4 API × 16 + 1 Worker × 16 + 10 预留 = 90 < PG 默认 100。
+  # Compose 固定池 16，不受宿主机 .env 里更大的池配置影响；需要调整时改这里。
+  GOVBUDGET_POOL_MAX_SIZE: "16"
+  GOVBUDGET_PG_MAX_CONNECTIONS: ${GOVBUDGET_PG_MAX_CONNECTIONS:-100}
+  GOVBUDGET_PG_RESERVED_CONNECTIONS: ${GOVBUDGET_PG_RESERVED_CONNECTIONS:-10}
   DATABASE_URL: postgresql://${POSTGRES_USER:?Set POSTGRES_USER in .env}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-fiscal_db}
   PG_SCHEMA: ${PG_SCHEMA:-public}
   READY_REQUIRE_DATABASE: "true"
@@ -73,6 +78,9 @@ services:
       <<: *app-env
       JOB_QUEUE_ROLE: api
       JOB_QUEUE_INLINE_FALLBACK: "false"
+      # gunicorn 默认 --workers 4；预算校验按同一进程数计算。
+      GOVBUDGET_API_PROCESSES: "4"
+      GOVBUDGET_WORKER_PROCESSES: "1"
     depends_on:
       postgres:
         condition: service_healthy
@@ -95,6 +103,9 @@ services:
     environment:
       <<: *app-env
       JOB_QUEUE_ROLE: worker
+      GOVBUDGET_API_PROCESSES: "0"
+      GOVBUDGET_WORKER_PROCESSES: "1"
+      JOB_QUEUE_WORKERS: ${JOB_QUEUE_WORKERS:-5}
     depends_on:
       postgres:
         condition: service_healthy
