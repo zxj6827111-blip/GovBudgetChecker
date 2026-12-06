@@ -119,10 +119,13 @@ function TableCard({
   const rowLocation = pickedRegion ?? tableLocation(table);
 
   useEffect(() => {
+    if (!isSelected) return;
     setDraft(selectedPending && selectedPending.kind === "cell" ? selectedPending.value : currentText);
     setDraftLocation(null);
     setError(null);
-    // 只在切换选中格时重置输入。
+    // 切格即失效：A 格的框选不能留给 B 格当证据（旧版/旧格坐标同理）。
+    onClearRegion();
+    // 只在切换选中格时重置输入与框选。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedRow, selectedColumn, table.fragment_uid]);
 
@@ -188,7 +191,7 @@ function TableCard({
       setError(problem);
       return;
     }
-    const location = draftLocation ?? cellLocation(table, selectedRow, selectedColumn);
+    const location = draftLocation ?? cellLocation(table, selectedRow, selectedColumn) ?? pickedRegion;
     if (!location) {
       setError("这一格拿不到原页位置，无法作为证据提交");
       return;
@@ -204,6 +207,8 @@ function TableCard({
       location,
     });
     setError(null);
+    // 证据位置只服务当前这一格，提交后不再复用。
+    onClearRegion();
   };
 
   const queueColumn = (column: number, measure: string) => {
@@ -406,6 +411,9 @@ function TableCard({
               const location = cellLocation(table, selectedRow, selectedColumn);
               return location ? <span className="ml-2 text-slate-500">原页第 {location.physical_page} 页</span> : null;
             })()}
+            {pickedRegion ? (
+              <span className="ml-2 text-primary-700">已框选第 {pickedRegion.physical_page} 页</span>
+            ) : null}
           </div>
           {gaps.some((gap) => gap.raw_text) ? (
             <div className="flex flex-wrap gap-1">
@@ -438,6 +446,14 @@ function TableCard({
                 与原页一致
               </Button>
             ) : null}
+            <Button size="sm" variant="secondary" disabled={disabled} onClick={() => {
+              onLocate({
+                page: table.page,
+                bbox: table.bbox,
+                label: `第 ${selectedRow + 1} 行第 ${selectedColumn + 1} 列`,
+              });
+              onRequestRegion("选中单元格");
+            }}>框选本格原页</Button>
             <Button size="sm" disabled={disabled} onClick={() => queueCell(draft)}>
               加入待提交
             </Button>
