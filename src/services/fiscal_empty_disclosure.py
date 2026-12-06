@@ -17,8 +17,15 @@ def explicit_zero_statement(texts, subject: str) -> bool:
 
 def disclosed_empty_fiscal_table(doc, instance, table) -> bool:
     if table.table_code == 'FIN_07_three_public':
-        from src.engine.native_no_activity import empty_three_public_evidence
-        return empty_three_public_evidence(doc) is not None
+        from src.engine.native_no_activity import (
+            budget_empty_three_public_evidence,
+            empty_three_public_evidence,
+        )
+        if empty_three_public_evidence(doc) is not None:
+            return True
+        # 预算 T9：表页明示“无三公经费和机关运行经费预算，故本表为空表”，
+        # 且金额格逐格经原生空白认证。横线/OCR/扫描件不在此列。
+        return budget_empty_three_public_evidence(doc) is not None
     subject = {
         "FIN_08_gov_fund": "政府性基金预算",
         "FIN_09_state_capital": "国有资本经营预算",

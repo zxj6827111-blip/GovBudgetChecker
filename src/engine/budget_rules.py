@@ -2913,6 +2913,21 @@ class BUD104_T9Formula(Rule):
     desc = "T9 三公序列公式检查"
 
     def apply(self, doc: Document) -> List[Issue]:
+        # 预算 T9 空表说明：原表金额格全空且表页明示无三公/机关运行经费预算时，
+        # 没有金额可复算，按不适用完成（空表说明由 BUD-106 单独核验）。
+        from .native_no_activity import budget_empty_three_public_evidence
+
+        empty_proof = budget_empty_three_public_evidence(doc)
+        if empty_proof is not None:
+            _terms, sources = empty_proof
+            reason = "原表明确本年度无三公经费和机关运行经费预算，表内金额格均经原件认证为空白，公式复算不适用"
+            from .native_table_arithmetic import receipt
+
+            receipt(self, doc, "three_public:explicit_empty", [], status="not_applicable",
+                    formula="literal no-activity disclosure + certified native blank grid",
+                    reason=reason, disclosure_sources=sources)
+            raise RuleNotApplicable(self.code, reason)
+
         anchors = find_budget_anchors(doc)
         rows, page = _get_budget_table_rows(doc, anchors, "BUD_T9", include_continuation=False)
         if not rows:
@@ -3747,24 +3762,47 @@ class BUD107_TextTableConsistency(Rule):
 
         # AC-01/RC-01：三公事实解析提到表分支之前——表侧以事实为第一取数源；
         # 同格事实被识别风险压住时，旧表值一并按缺数处理，不静默沿用。
+        from .native_no_activity import budget_empty_three_public_evidence
+
+        t9_empty_proof = budget_empty_three_public_evidence(doc)
         fact_t9: Dict[str, Any] = {}
         fact_t9_refs: Dict[str, Any] = {}
         fact_t9_blocked: Dict[str, str] = {}
-        for key, tokens in self._T9_FACT_SUBJECTS.items():
-            sv, ref, block = _fact_operand_for_indicator(
-                fact_ctx,
-                "budget",
-                table_code="FIN_07_three_public",
-                subject_tokens=tokens,
-                report_year=report_year,
-                budget_stages=("预算",),
-            )
-            if sv is not None:
-                fact_t9[key] = sv
-                fact_t9_refs[key] = ref
-            elif block:
-                fact_t9_blocked[key] = block
-        t9_rows, t9_page = _get_budget_table_rows(doc, anchors, "BUD_T9", include_continuation=False)
+        t9_rows: Optional[List[List[str]]] = None
+        t9_page: Optional[int] = None
+        if t9_empty_proof is not None:
+            # 空表说明已证实本年度无三公经费和机关运行经费预算：四条表文关系
+            # 均无金额可比，按不适用留痕，不再把“空表”误报成取数失败。
+            _terms, _sources = t9_empty_proof
+            for key, label in (
+                ("total", "三公合计"),
+                ("abroad", "因公出国费"),
+                ("reception", "公务接待费"),
+                ("org_run", "机关运行经费"),
+            ):
+                _append_relation_receipt(
+                    doc, self.code, f"T9:{key}:text_vs_table",
+                    formula=f"text.{label}预算数 == table.T9.{label} (万元)",
+                    status="not_applicable",
+                    incomplete_reason="原表明确无三公经费和机关运行经费预算，金额格均经原件认证为空白",
+                    tolerance=_portable_amount_tolerance(),
+                )
+        else:
+            for key, tokens in self._T9_FACT_SUBJECTS.items():
+                sv, ref, block = _fact_operand_for_indicator(
+                    fact_ctx,
+                    "budget",
+                    table_code="FIN_07_three_public",
+                    subject_tokens=tokens,
+                    report_year=report_year,
+                    budget_stages=("预算",),
+                )
+                if sv is not None:
+                    fact_t9[key] = sv
+                    fact_t9_refs[key] = ref
+                elif block:
+                    fact_t9_blocked[key] = block
+            t9_rows, t9_page = _get_budget_table_rows(doc, anchors, "BUD_T9", include_continuation=False)
         if (t9_rows and t9_page) or fact_t9 or fact_t9_blocked:
             unit = None
             if t9_rows and t9_page:
@@ -3907,7 +3945,8 @@ class BUD107_TextTableConsistency(Rule):
                         tolerance=_portable_amount_tolerance(env),
                     )
         else:
-            unresolved_reasons.append("BUD_T9表格未定位到")
+            if t9_empty_proof is None:
+                unresolved_reasons.append("BUD_T9表格未定位到")
 
         if unresolved_reasons:
             raise RuleDeferred(
@@ -4549,6 +4588,19 @@ class BUD115_ThreePublicCountDisclosure(Rule):
     def apply(self, doc: Document) -> List[Issue]:
         from src.utils.narration import find_section_scope_with_title, merge_page_texts
         from .three_public_counts import count_issues
+
+        from .native_no_activity import budget_empty_three_public_evidence
+
+        empty_proof = budget_empty_three_public_evidence(doc)
+        if empty_proof is not None:
+            _terms, sources = empty_proof
+            reason = "原表明确本年度无三公经费和机关运行经费预算，表内金额格均经原件认证为空白，数量要素披露不适用"
+            from .native_table_arithmetic import receipt
+
+            receipt(self, doc, "three_public:explicit_empty", [], status="not_applicable",
+                    formula="literal no-activity disclosure + certified native blank grid",
+                    reason=reason, disclosure_sources=sources)
+            raise RuleNotApplicable(self.code, reason)
 
         found = find_section_scope_with_title(merge_page_texts(doc.page_texts), ["三公"])
         if not found:
