@@ -3109,6 +3109,43 @@ class BUD105_CrossTableChecks(Rule):
                 t1_inc_sv, t1_exp_sv = _extract_t1_strict(t1_rows, default_unit=t1_unit)
                 t4_inc_sv, t4_exp_sv = _extract_t4_strict(t4_rows, default_unit=t4_unit)
 
+                # 横版总表的总计有时只在列头出现（“支出总计”不是行标签），
+                # 旧表行提取会落空；此时用同一版本的总计事实补位，仍以原件
+                # 金额为准且不改变比较口径。
+                fact_ctx = getattr(doc, "fact_context", None)
+                report_year = _infer_report_year(doc)
+
+                def _fact_total(indicator: str, table_code: str):
+                    sv, _ref, block = _fact_operand_for_indicator(
+                        fact_ctx, indicator, table_code=table_code,
+                        report_year=report_year, budget_stages=("预算",),
+                    )
+                    return sv, block
+
+                if not (t1_inc_sv is not None and t1_inc_sv.is_numeric):
+                    sv, block = _fact_total("income_actual", "FIN_01_income_expenditure_total")
+                    if sv is not None:
+                        t1_inc_sv = sv
+                    elif block:
+                        unresolved_reasons.append("T1收入总计" + block)
+                if not (t1_exp_sv is not None and t1_exp_sv.is_numeric):
+                    sv, block = _fact_total("expenditure_actual", "FIN_01_income_expenditure_total")
+                    if sv is not None:
+                        t1_exp_sv = sv
+                    elif block:
+                        unresolved_reasons.append("T1支出总计" + block)
+                if not (t4_inc_sv is not None and t4_inc_sv.is_numeric):
+                    sv, block = _fact_total("income_actual", "FIN_04_fiscal_grant_total")
+                    if sv is not None:
+                        t4_inc_sv = sv
+                    elif block:
+                        unresolved_reasons.append("T4收入总计" + block)
+                if not (t4_exp_sv is not None and t4_exp_sv.is_numeric):
+                    sv, block = _fact_total("expenditure_actual", "FIN_04_fiscal_grant_total")
+                    if sv is not None:
+                        t4_exp_sv = sv
+                    elif block:
+                        unresolved_reasons.append("T4支出总计" + block)
                 # T1 是全口径（含事业收入、其他收入等），T4 只含财政拨款。T1 的「财政拨款收入」
                 # 行与总计不同即有非财拨来源的正面证据：总计不可比，改比同口径的财政拨款收入；
                 # 找不到该行时没有口径差证据，保持原总计比较。
