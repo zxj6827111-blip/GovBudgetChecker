@@ -20,6 +20,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 os.environ.setdefault("TESTING", "true")
+os.environ.setdefault("GOVBUDGET_TEST_IDENTITY", "1")
 os.environ.setdefault("GOVBUDGET_AUTH_ENABLED", "false")
 os.environ.setdefault("GOVBUDGET_API_KEY", "dev")
 

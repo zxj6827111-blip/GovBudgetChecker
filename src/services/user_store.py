@@ -15,12 +15,14 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from src.utils.testing_guard import test_identity_enabled
+
 logger = logging.getLogger(__name__)
 
-_TESTING = os.getenv("TESTING", "").strip().lower() in {"1", "true", "yes"}
+_TEST_IDENTITY = test_identity_enabled()
 _REPO_DATA_DIR = Path(__file__).resolve().parents[2] / "data"
 _TEST_DATA_DIR = Path(tempfile.gettempdir()) / "govbudgetchecker_test_data"
-_DEFAULT_DATA_DIR = _TEST_DATA_DIR if _TESTING else _REPO_DATA_DIR
+_DEFAULT_DATA_DIR = _TEST_DATA_DIR if _TEST_IDENTITY else _REPO_DATA_DIR
 _HASH_ALGO = "pbkdf2_sha256"
 _DEFAULT_ITERATIONS = int(os.getenv("USER_PASSWORD_ITERATIONS", "260000"))
 _DEFAULT_PASSWORD_MIN_LENGTH = int(os.getenv("USER_PASSWORD_MIN_LENGTH", "6"))
@@ -49,12 +51,12 @@ def _env_text(name: str) -> str:
 
 
 def _allow_insecure_default_admin() -> bool:
-    return _TESTING or _env_flag("ALLOW_INSECURE_DEFAULT_ADMIN", False)
+    return _TEST_IDENTITY or _env_flag("ALLOW_INSECURE_DEFAULT_ADMIN", False)
 
 
 def _testing_mode() -> bool:
-    """运行时读一次 TESTING，便于测试用 monkeypatch 打开/关闭策略。"""
-    return os.getenv("TESTING", "").strip().lower() in {"1", "true", "yes"}
+    """运行时读一次测试身份，便于测试用 monkeypatch 打开/关闭策略。"""
+    return test_identity_enabled()
 
 
 def require_first_login_password_change() -> bool:
@@ -300,7 +302,7 @@ class UserStore:
         if raw_secret:
             return raw_secret.encode("utf-8")
 
-        if _TESTING:
+        if _TEST_IDENTITY:
             return b"test-user-session-secret"
 
         raise RuntimeError(

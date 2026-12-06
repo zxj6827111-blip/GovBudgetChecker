@@ -45,6 +45,9 @@ const env = {
     : process.env.GOVBUDGET_AUTH_ENABLED || rootEnv.GOVBUDGET_AUTH_ENABLED || 'true',
   GOVBUDGET_RATE_LIMIT:
     process.env.GOVBUDGET_RATE_LIMIT || rootEnv.GOVBUDGET_RATE_LIMIT || '2000',
+  // 本地开发允许 localhost:3000 跨域；生产 Compose 不设置该变量，保持默认关闭。
+  GOVBUDGET_CORS_ALLOW_LOCALHOST:
+    process.env.GOVBUDGET_CORS_ALLOW_LOCALHOST || rootEnv.GOVBUDGET_CORS_ALLOW_LOCALHOST || '1',
 };
 const backendPort = Number(env.GOVBUDGET_BACKEND_PORT || rootEnv.GOVBUDGET_BACKEND_PORT || '18743');
 

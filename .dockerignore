@@ -18,6 +18,19 @@ data/
 logs/
 models/
 outputs/
+samples/
+
+# Heavy / non-runtime repo content
+artifacts/
+backups/
+corpus/
+docs/
+gold/
+output/
+tests/
+test-results/
+node_modules/
+.github/
 
 # VCS & IDE
 .git/

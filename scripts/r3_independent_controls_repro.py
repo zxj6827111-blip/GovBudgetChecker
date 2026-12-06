@@ -329,6 +329,7 @@ def _d1_real_injections() -> dict:
 def _real_export_chain() -> dict:
     """真实导出链路：正常成员全通过，删行/删侧证据/错页/错版本被拒。"""
     os.environ["TESTING"] = "true"
+    os.environ["GOVBUDGET_TEST_IDENTITY"] = "1"
     os.environ["GOVBUDGET_AUTH_ENABLED"] = "false"
     from fastapi.testclient import TestClient
 
