@@ -986,7 +986,6 @@ async def _run_pipeline_body(job_dir: Path, *, candidate_only: bool = False) -> 
             return p_texts, p_tables, f_size, artifact_payload
 
         loop = asyncio.get_running_loop()
-        loop = asyncio.get_running_loop()
         # 解析资源隔离（缺口 P2-05 / B-09）：默认走可终止的独立进程 + 资源上限，
         # 恶意或超大 PDF 打爆的是子进程，不会连带拖死 worker。
         # 线程池路径保留给显式关闭隔离的场景（`PDF_PARSE_ISOLATION_ENABLED=false`，
