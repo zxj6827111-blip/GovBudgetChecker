@@ -35,6 +35,7 @@ import {
   normalizeSearchValue,
   readErrorMessage,
 } from "./helpers";
+import { uploadLandingPath } from "@/components/workspace/uploadCenterAdapters";
 
 type OrganizationSummary = {
   id: string;
@@ -1275,11 +1276,7 @@ export default function DepartmentPageClient() {
             }
             // 刚上传完成的任务仍在排队/分析中，先回队列看实时进度；
             // 直接进 /task/<id> 会落入“尚未分析完成”空态。
-            const targetPath =
-              jobIds.length === 1
-                ? `/queue?job=${encodeURIComponent(jobIds[0])}`
-                : "/queue";
-            router.push(targetPath as Route);
+            router.push(uploadLandingPath(jobIds) as Route);
           }}
         />
       ) : null}
