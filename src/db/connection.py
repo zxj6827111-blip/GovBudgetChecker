@@ -10,11 +10,31 @@ from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_POOL_MAX_SIZE = 20
+
+
+class DatabasePoolExhaustedError(TimeoutError):
+    """连接池在约定时限内拿不到连接（WP-03）。
+
+    继承 TimeoutError 以兼容既有捕获；前台据此返回 503 + Retry-After，
+    后台据此把任务放回可重试状态，而不是直接落永久错误。
+    """
+
+
+def resolve_pool_max_size() -> int:
+    """每进程连接池上限；环境变量坏值回退默认。"""
+    try:
+        pool_max_size = int(os.getenv("GOVBUDGET_POOL_MAX_SIZE") or DEFAULT_POOL_MAX_SIZE)
+    except (TypeError, ValueError):
+        pool_max_size = DEFAULT_POOL_MAX_SIZE
+    return max(4, pool_max_size)
+
 
 class DatabaseConnection:
     """Manages PostgreSQL connection pool with schema configuration."""
     
     _pool: Optional[asyncpg.Pool] = None
+    _init_lock: Optional[asyncio.Lock] = None
     _schema: str = "public"
     
     @classmethod
@@ -32,7 +52,18 @@ class DatabaseConnection:
         """
         if cls._pool is not None:
             return cls._pool
-        
+        # 并发请求首次取连接时会同时走到这里：没有锁会创建多个池，
+        # 后创建的池覆盖 _pool，旧池连接释放时触发
+        # "is not a member of this pool" 并变成 500（WP-03 压测实测）。
+        if cls._init_lock is None:
+            cls._init_lock = asyncio.Lock()
+        async with cls._init_lock:
+            if cls._pool is not None:
+                return cls._pool
+            return await cls._initialize_locked(database_url)
+
+    @classmethod
+    async def _initialize_locked(cls, database_url: Optional[str]) -> asyncpg.Pool:
         url = database_url or os.getenv("DATABASE_URL")
         if not url:
             raise ValueError("DATABASE_URL environment variable is required")
@@ -43,13 +74,9 @@ class DatabaseConnection:
 
         # 池上限必须显著高于队列 worker 数：worker 之外，HTTP 轮询与队列发现
         # 也在抢连接。写死 10 时 32 个 worker 批量重跑会集体 30 秒超时
-        # （2026-11-18 事故）。默认 20（远低于 PG max_connections=100），
-        # 可用 GOVBUDGET_POOL_MAX_SIZE 覆盖。
-        try:
-            pool_max_size = int(os.getenv("GOVBUDGET_POOL_MAX_SIZE") or 20)
-        except (TypeError, ValueError):
-            pool_max_size = 20
-        pool_max_size = max(4, pool_max_size)
+        # （2026-11-18 事故）。默认 20，可被 GOVBUDGET_POOL_MAX_SIZE 覆盖；
+        # 进程数与总预算由 api/queue_runtime.py 统一校验。
+        pool_max_size = resolve_pool_max_size()
 
         logger.info(f"Connecting to PostgreSQL with schema: {cls._schema}")
 
@@ -114,7 +141,7 @@ class DatabaseConnection:
                 idle = pool.get_idle_size()
             except Exception:  # noqa: BLE001 - 取证尽力而为，不掩盖原错误
                 pass
-            raise TimeoutError(
+            raise DatabasePoolExhaustedError(
                 f"database connection pool acquire timed out after {timeout:.0f}s "
                 f"(pool_size={size}, idle={idle}); workers may exceed pool capacity"
             ) from exc
@@ -129,13 +156,18 @@ class DatabaseConnection:
             conn: The connection to release.
         """
         pool = await cls.get_pool()
-        await pool.release(conn)
+        try:
+            await pool.release(conn)
+        except asyncpg.InterfaceError:
+            # 旧池已被替换/关闭时释放在途连接：不能让一次成功请求因此变成 500。
+            logger.warning("Released a connection that is not a member of the active pool")
     
     @classmethod
     async def close(cls):
         """Close the connection pool."""
         pool = cls._pool
         cls._pool = None
+        cls._init_lock = None
         if pool is None:
             return
 

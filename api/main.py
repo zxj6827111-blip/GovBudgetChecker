@@ -17,7 +17,8 @@ from types import SimpleNamespace
 from typing import Dict, Any, List, Optional
 
 import pdfplumber
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 import sys as _sys
@@ -56,6 +57,7 @@ from src.utils.logging_config import (
     log_job_stage,
     safe_log_extra,
 )
+from src.utils.testing_guard import assert_safe_test_configuration
 from src.schemas.issues import (
     AnalysisConclusion,
     AnalysisQualityStatus,
@@ -63,6 +65,7 @@ from src.schemas.issues import (
 )
 from src.schemas.review_report import build_review_report
 from api import runtime
+from api.cors_policy import build_cors_config
 from api.job_queue import DurableJobQueue
 from api.queue_runtime import (
     compute_queue_workers,
@@ -70,6 +73,7 @@ from api.queue_runtime import (
     get_queue_role,
     queue_resume_on_start,
     should_start_local_queue,
+    validate_connection_budget,
 )
 from api.routes import register_routes
 
@@ -79,7 +83,7 @@ from src.services.analysis_result_store import (
     persist_analysis_job_snapshot,
     sync_pending_analysis_snapshots,
 )
-from src.db.connection import DatabaseConnection
+from src.db.connection import DatabaseConnection, DatabasePoolExhaustedError
 from src.services.issue_workflow_store import sync_workflow_recovery_state
 from src.services.structured_ingest_runner import (
     build_ingest_metadata,
@@ -189,23 +193,8 @@ async def _startup_job_queue() -> None:
         logger.error("Pipeline runner is not configured, skip queue startup")
         return
 
-    max_workers, ai_sequential_mode = compute_queue_workers()
-    # worker 数必须给 HTTP 轮询与队列发现留出连接余量：池小于 workers*2+6 时
-    # 批量重跑会再次打穿连接池（2026-11-18 事故）。
-    try:
-        pool_max_size = int(os.getenv("GOVBUDGET_POOL_MAX_SIZE") or 20)
-    except (TypeError, ValueError):
-        pool_max_size = 20
-    if max_workers * 2 + 6 > pool_max_size:
-        logger.warning(
-            "JOB_QUEUE_WORKERS=%d exceeds comfortable pool headroom "
-            "(GOVBUDGET_POOL_MAX_SIZE=%d, recommend >= workers*2+6=%d); "
-            "batch reruns may starve HTTP requests of database connections.",
-            max_workers,
-            pool_max_size,
-            max_workers * 2 + 6,
-        )
-
+    max_workers, _ = compute_queue_workers()
+    # 连接池余量由 validate_connection_budget() 在启动时统一校验并告警。
     queue = DurableJobQueue(
         runner,
         max_workers=max_workers,
@@ -241,10 +230,13 @@ async def _shutdown_job_queue() -> None:
 
 @asynccontextmanager
 async def _app_lifespan(_app: FastAPI):
+    # WP-02：测试标记与测试身份必须成对出现，生产误配直接拒绝启动。
+    assert_safe_test_configuration()
     # 结构化日志接线点（缺口 P2-01 / B-05）：此前 setup_logging 全仓无调用点，
     # 线上实际用的是 Python 默认日志。放在 lifespan 而不是模块导入处，
     # 是因为导入期装配会清掉 pytest 的日志 handler。
     configure_logging_from_env("api")
+    validate_connection_budget()
     await _startup_job_queue()
     _start_job_list_warmup()
     try:
@@ -256,37 +248,43 @@ async def _app_lifespan(_app: FastAPI):
 # ----------------------------- 鍩虹閰嶇疆 -----------------------------
 app = FastAPI(title=runtime.APP_TITLE, lifespan=_app_lifespan)
 
+
+async def _handle_pool_exhausted(
+    request: Request, exc: DatabasePoolExhaustedError
+) -> JSONResponse:
+    """池耗尽不是内部错误：前台可见地失败并给出可重试时间。"""
+    logger.warning(
+        "Database pool exhausted for %s %s",
+        request.method,
+        request.url.path,
+        extra=safe_log_extra({"stage": "db_pool_exhausted"}),
+    )
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "database_pool_exhausted"},
+        headers={"Retry-After": "15"},
+    )
+
+
+app.add_exception_handler(DatabasePoolExhaustedError, _handle_pool_exhausted)
+
+
+@app.middleware("http")
+async def _add_retry_after_on_503(request: Request, call_next):
+    """所有 503 都带 Retry-After：路由层把连接失败包装成 503 时也不会漏。"""
+    response = await call_next(request)
+    if response.status_code == 503 and "Retry-After" not in response.headers:
+        response.headers["Retry-After"] = "15"
+    return response
+
 # 新增：双模式配置
 settings = get_settings()
 dual_analyzer = DualModeAnalyzer()
 
 # ----------------------------- CORS -----------------------------
-# 本地 & Codespaces
-origins = [
-    "http://localhost:3000",
-    "http://127.0.0.1:3000",
-]
-codespace = os.getenv("CODESPACE_NAME")
-gh_dom = os.getenv("GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN")
-if codespace and gh_dom:
-    backend_port = os.getenv("GOVBUDGET_BACKEND_PORT", "18743")
-    origins += [
-        f"https://{codespace}-3000.{gh_dom}",
-        f"https://{codespace}-{backend_port}.{gh_dom}",
-    ]
-
-extra = os.getenv("ALLOW_ORIGINS", "").strip()
-if extra:
-    origins += [o.strip() for o in extra.split(",") if o.strip()]
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=origins,
-    allow_origin_regex=r"https://.*\.app\.github\.dev",
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# 来源与请求头白名单集中在 api/cors_policy.py：本地来源只在开发/测试环境开启，
+# Codespaces 只在平台变量存在时加入精确来源，不再使用 *.app.github.dev 通配。
+app.add_middleware(CORSMiddleware, **build_cors_config())
 
 if SecurityMiddleware and runtime.security_config and runtime.security_config.enabled:
     app.add_middleware(SecurityMiddleware, config=runtime.security_config)
@@ -1589,6 +1587,37 @@ def _resolve_pipeline_budget(job_dir: Path) -> Dict[str, Any]:
         "started_at": time.time(),
         "cancellation_scope": "worker_and_client_requests; OCR service may finish the current bounded inference",
     }
+
+
+def _schedule_pool_retry(job_dir: Path, exc: DatabasePoolExhaustedError) -> bool:
+    """池耗尽时把任务放回可重试状态；超过 3 次返回 False 交回错误分支。"""
+    existing = runtime.read_json_file(job_dir / "status.json", default={})
+    try:
+        retry_count = int(existing.get("pool_retry_count") or 0) + 1
+    except (TypeError, ValueError):
+        retry_count = 1
+    if retry_count > 3:
+        return False
+    logger.warning(
+        "pipeline paused by database pool exhaustion; retry scheduled",
+        extra=safe_log_extra(
+            {"stage": "db_pool_retry", "pool_retry_count": retry_count}
+        ),
+    )
+    _safe_write(
+        job_dir,
+        {
+            **existing,
+            "job_id": job_dir.name,
+            "status": "queued",
+            "message": "database pool exhausted; retry scheduled",
+            "error": str(exc),
+            "retry_not_before": time.time() + 30 * retry_count,
+            "pool_retry_count": retry_count,
+            "ts": time.time(),
+        },
+    )
+    return True
 
 
 async def _run_pipeline(job_dir: Path) -> None:
@@ -3275,6 +3304,8 @@ async def _run_pipeline_body(job_dir: Path, *, candidate_only: bool = False) -> 
                 logger.exception("Review source grouping publication failed for job %s", job_dir.name)
 
     except Exception as e:
+        if isinstance(e, DatabasePoolExhaustedError) and _schedule_pool_retry(job_dir, e):
+            return
         # 只记异常类型与消息，不记 PDF 正文/证据原文
         logger.exception(
             "pipeline failed: %s",

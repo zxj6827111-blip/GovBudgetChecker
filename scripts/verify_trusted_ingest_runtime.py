@@ -25,7 +25,8 @@ async def main():
     import asyncpg
     dsn=dotenv_values(ROOT/'.env').get('DATABASE_URL')
     os.environ.update(DATABASE_URL=dsn,PG_SCHEMA=args.schema,
-        ORG_DATA_DIR=str(args.output/'organizations'),UPLOAD_DIR=str(args.output/'uploads'),TESTING='true')
+        ORG_DATA_DIR=str(args.output/'organizations'),UPLOAD_DIR=str(args.output/'uploads'),TESTING='true',
+        GOVBUDGET_TEST_IDENTITY='1')
     from src.db.migrations import MIGRATIONS
     c=await asyncpg.connect(dsn,timeout=10)
     try:

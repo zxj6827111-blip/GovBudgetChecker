@@ -17,6 +17,8 @@ from fastapi import Request, HTTPException, Depends
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from starlette.middleware.base import BaseHTTPMiddleware
 
+from src.utils.testing_guard import assert_safe_test_configuration, test_identity_enabled
+
 logger = logging.getLogger(__name__)
 
 API_KEY_HEADER = "X-API-Key"
@@ -136,6 +138,7 @@ class APIKeyManager:
 
 
 def create_security_config() -> SecurityConfig:
+    assert_safe_test_configuration()
     api_key = os.getenv(API_KEY_ENV)
     
     admin_keys_str = os.getenv("GOVBUDGET_ADMIN_API_KEYS", "")
@@ -153,7 +156,7 @@ def create_security_config() -> SecurityConfig:
         "on",
     }
     
-    testing_mode = os.getenv("TESTING", "").lower() in {"1", "true", "yes"}
+    testing_mode = test_identity_enabled()
     auth_env = os.getenv("GOVBUDGET_AUTH_ENABLED")
     if auth_env is None and testing_mode:
         enabled = False

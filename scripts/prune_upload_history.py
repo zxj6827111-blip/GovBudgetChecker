@@ -6,6 +6,8 @@
 保留对象：
 - analysis_versions/current.json 指向的当前版本；
 - 按 --keep 保留当前版本 + 最近的其他版本；
+- 数据库 review_sessions（全部状态）与任务目录 confirm_reports.jsonl 引用的版本；
+  代际无法映射到具体 rev 目录的任务整任务跳过；
 - fact_snapshots 中与保留版本对应的快照；
 - preserved_analyses 中 source_revision 属于保留版本的归档（没有 manifest 的归档不删）。
 
@@ -15,21 +17,25 @@ analysis_versions/current.json，以及正在排队/处理中的任务。
 用法：
     python scripts/prune_upload_history.py --keep 2
     python scripts/prune_upload_history.py --keep 2 --apply
+    python scripts/prune_upload_history.py --keep 2 --no-db-guard --json-out /tmp/plan.json
 
-注意：数据库里仍有历史 revision 索引；裁剪旧文件后，打开被裁剪版本的
-历史详情可能找不到文件。建议先保留“当前 + 上一版”，确认历史页面无异常
-后再考虑只留当前版本。
+注意：数据库引用读取失败时所有任务跳过删除；--apply 只在该保护可用时自动放行。
+需要离线执行时，先人工核对计划清单，再显式附加 --i-have-verified-review-sessions。
 """
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
+import os
 import shutil
 import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
+
+_ROOT = Path(__file__).resolve().parents[1]
 
 
 @dataclass
@@ -48,6 +54,8 @@ class JobPlan:
     skipped: str | None = None
     orphan_blob_count: int = 0
     orphan_blob_bytes: int = 0
+    protected_revisions: list[str] = field(default_factory=list)
+    reference_reasons: list[str] = field(default_factory=list)
 
     @property
     def bytes(self) -> int:
@@ -65,6 +73,153 @@ class JobPlan:
             sum(item.bytes for item in self.deletions if item.kind not in hardlink_kinds)
             + self.orphan_blob_bytes
         )
+
+
+@dataclass
+class ReferenceGuard:
+    """复核会话与签认记录引用的分析版本保护集合。
+
+    status 语义：
+    - ``complete``：数据库引用已读取并完成映射，可自动保护；
+    - ``unverified``：未配置数据库（或显式 --no-db-guard），只能产出计划；
+    - ``unavailable``：配置了数据库但读取失败，所有任务一律跳过删除。
+    """
+
+    status: str = "unverified"
+    session_count: int = 0
+    status_counts: dict[str, int] = field(default_factory=dict)
+    protected_revisions: dict[str, set[str]] = field(default_factory=dict)
+    unmapped_jobs: dict[str, list[str]] = field(default_factory=dict)
+    errors: list[str] = field(default_factory=list)
+
+
+def _json_mapping(value: Any) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+    return {}
+
+
+def build_reference_guard(
+    session_rows: Iterable[dict[str, Any]],
+    job_rows: dict[str, dict[str, Any]],
+) -> ReferenceGuard:
+    """把 review_sessions 行映射为“任务 → 受保护 rev 目录”。
+
+    会话 token 形如 ``<job_uuid>:<int_generation>``，磁盘目录是 ``rev-...``。
+    只有当代际与 analysis_jobs.analysis_revision 一致时，才能用
+    current_fact_revision_id 精确映射；否则先看 review_result 里是否保存了
+    rev id，仍拿不到就整任务跳过——宁可少删，不可错删。
+    """
+    guard = ReferenceGuard(status="complete")
+    for row in session_rows:
+        token = str(row.get("analysis_basis_token") or "").strip()
+        job_id, _, generation_raw = token.partition(":")
+        job_id = job_id.strip()
+        status = str(row.get("status") or "unknown")
+        guard.session_count += 1
+        guard.status_counts[status] = guard.status_counts.get(status, 0) + 1
+        if not job_id:
+            continue
+
+        job = job_rows.get(job_id) or {}
+        revision = ""
+        generation: int | None = None
+        try:
+            generation = int(generation_raw)
+        except (TypeError, ValueError):
+            generation = None
+        current_generation = job.get("analysis_revision")
+        current_revision = str(job.get("current_fact_revision_id") or "").strip()
+        try:
+            generation_matches = (
+                generation is not None
+                and current_generation is not None
+                and int(current_generation) == generation
+            )
+        except (TypeError, ValueError):
+            generation_matches = False
+        if generation_matches and current_revision:
+            revision = current_revision
+        else:
+            review_result = _json_mapping(row.get("review_result"))
+            revision = str(review_result.get("analysis_revision") or "").strip()
+
+        if revision:
+            guard.protected_revisions.setdefault(job_id, set()).add(revision)
+        else:
+            guard.unmapped_jobs.setdefault(job_id, []).append(
+                f"{status}:generation {generation_raw or '?'} not mapped to a rev directory"
+            )
+    return guard
+
+
+async def _fetch_reference_rows(database_url: str) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    import asyncpg
+
+    conn = await asyncpg.connect(database_url)
+    try:
+        session_rows = await conn.fetch(
+            "SELECT analysis_basis_token, status, review_result FROM review_sessions"
+        )
+        job_rows = await conn.fetch(
+            "SELECT job_uuid, analysis_revision, current_fact_revision_id FROM analysis_jobs"
+        )
+    finally:
+        await conn.close()
+    return [dict(row) for row in session_rows], {str(row["job_uuid"]): dict(row) for row in job_rows}
+
+
+def load_reference_guard() -> ReferenceGuard:
+    """读取数据库引用；失败时返回 unavailable，让调用方跳过全部任务。"""
+    database_url = str(os.getenv("DATABASE_URL") or "").strip()
+    if not database_url:
+        try:
+            from dotenv import load_dotenv
+
+            load_dotenv(_ROOT / ".env")
+            database_url = str(os.getenv("DATABASE_URL") or "").strip()
+        except Exception:
+            database_url = ""
+    if not database_url:
+        return ReferenceGuard(status="unverified")
+    try:
+        session_rows, job_rows = asyncio.run(_fetch_reference_rows(database_url))
+    except Exception as exc:  # noqa: BLE001 - 失败必须降级为“不删除”
+        return ReferenceGuard(
+            status="unavailable",
+            errors=[f"{type(exc).__name__}: {exc}"],
+        )
+    return build_reference_guard(session_rows, job_rows)
+
+
+def _confirm_references(job_dir: Path) -> set[str]:
+    """整份报告签认记录（confirm_reports.jsonl）引用的分析版本。"""
+    path = job_dir / "confirm_reports.jsonl"
+    revisions: set[str] = set()
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return revisions
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(record, dict):
+            continue
+        revision = str(record.get("analysis_revision") or "").strip()
+        if revision:
+            revisions.add(revision)
+    return revisions
 
 
 def _size_file(path: Path) -> int:
@@ -197,7 +352,7 @@ def _preserved_archive_order(pa_dir: Path) -> list[Path]:
     return [entry for _, entry in archives]
 
 
-def plan_job(job_dir: Path, keep: int) -> JobPlan:
+def plan_job(job_dir: Path, keep: int, guard: ReferenceGuard | None = None) -> JobPlan:
     job_id = job_dir.name
     plan = JobPlan(job_id=job_id)
     versions_dir = job_dir / "analysis_versions"
@@ -208,6 +363,16 @@ def plan_job(job_dir: Path, keep: int) -> JobPlan:
         plan.skipped = "active_job"
         return plan
 
+    if guard is not None:
+        if guard.status == "unavailable":
+            plan.skipped = "reference_guard_unavailable"
+            return plan
+        reasons = guard.unmapped_jobs.get(job_id)
+        if reasons:
+            plan.skipped = "reference_unmapped"
+            plan.reference_reasons = list(reasons)
+            return plan
+
     current_data = _read_json(versions_dir / "current.json") or {}
     current = str(current_data.get("revision_id") or "") or None
     ordered = _ordered_revisions(versions_dir, current)
@@ -215,11 +380,25 @@ def plan_job(job_dir: Path, keep: int) -> JobPlan:
         plan.skipped = "no_revisions"
         return plan
 
+    protected: set[str] = _confirm_references(job_dir)
+    if guard is not None:
+        protected |= guard.protected_revisions.get(job_id, set())
+    missing = sorted(revision for revision in protected if revision not in ordered)
+    if missing:
+        # 已经被删掉的引用无法恢复；继续裁剪只会扩大不可回放范围。
+        plan.skipped = "reference_revision_missing"
+        plan.reference_reasons = [f"referenced revision missing: {revision}" for revision in missing]
+        return plan
+    plan.protected_revisions = sorted(protected)
+
     keep_count = max(1, keep)
     legacy = [name for name in ordered if name.startswith("rev-legacy-")]
     kept = ordered[:keep_count]
     for name in legacy:
         if name not in kept:
+            kept.append(name)
+    for name in ordered:
+        if name in protected and name not in kept:
             kept.append(name)
     dropped = [name for name in ordered if name not in set(kept)]
     plan.keep_revisions = kept
@@ -304,7 +483,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--i-have-verified-review-sessions",
         action="store_true",
-        help="安全锁：确认已完成数据库 review_sessions 引用对账后才允许执行删除",
+        help="安全锁：数据库引用不可读时，确认已人工对账后才允许执行删除",
+    )
+    parser.add_argument(
+        "--no-db-guard",
+        action="store_true",
+        help="不读取数据库引用（只用于离线计划；--apply 仍需安全锁）",
     )
     parser.add_argument("--include-fixtures", action="store_true", help="连 fixture 任务一起处理")
     parser.add_argument(
@@ -320,9 +504,10 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     started = time.time()
+    guard = ReferenceGuard(status="unverified") if args.no_db_guard else load_reference_guard()
     plans: list[JobPlan] = []
     for job_dir in iter_jobs(root, exclude_fixtures=not args.include_fixtures):
-        plans.append(plan_job(job_dir, max(1, args.keep)))
+        plans.append(plan_job(job_dir, max(1, args.keep), guard))
 
     planned = [plan for plan in plans if plan.deletions]
     total_bytes = sum(plan.bytes for plan in planned)
@@ -354,6 +539,18 @@ def main(argv: list[str] | None = None) -> int:
     if skipped:
         print("跳过: " + ", ".join(f"{key}={value}" for key, value in sorted(skipped.items())))
 
+    if guard.status != "unverified":
+        protected_jobs = len(guard.protected_revisions)
+        print(
+            f"引用保护: status={guard.status}, 会话={guard.session_count}"
+            f"{guard.status_counts}, 版本级保护任务={protected_jobs}, "
+            f"代际无法映射任务={len(guard.unmapped_jobs)}"
+        )
+        if guard.errors:
+            print("引用保护错误: " + "; ".join(guard.errors[:3]), file=sys.stderr)
+    else:
+        print("引用保护: unverified（未读取数据库；--apply 需安全锁）")
+
     sample = [
         {"job_id": plan.job_id, "path": str(item.path), "kind": item.kind, "bytes": item.bytes}
         for plan in planned[:5]
@@ -382,11 +579,24 @@ def main(argv: list[str] | None = None) -> int:
         "by_kind": by_kind,
         "by_kind_bytes": by_kind_bytes,
         "skipped": skipped,
+        "reference_guard": {
+            "status": guard.status,
+            "session_count": guard.session_count,
+            "status_counts": guard.status_counts,
+            "protected_job_count": len(guard.protected_revisions),
+            "unmapped_job_count": len(guard.unmapped_jobs),
+            "errors": guard.errors,
+            "unmapped_jobs": {
+                job_id: reasons for job_id, reasons in sorted(guard.unmapped_jobs.items())
+            },
+        },
         "jobs": [
             {
                 "job_id": plan.job_id,
                 "keep_revisions": plan.keep_revisions,
                 "delete_revisions": plan.delete_revisions,
+                "protected_revisions": plan.protected_revisions,
+                "reference_reasons": plan.reference_reasons,
                 "skipped": plan.skipped,
                 "bytes": plan.bytes,
                 "deletions": [
@@ -405,10 +615,16 @@ def main(argv: list[str] | None = None) -> int:
         print("dry-run 完成，未删除任何文件。确认后加 --apply 执行。")
         return 0
 
-    if not args.i_have_verified_review_sessions:
+    if guard.status != "complete" and not args.i_have_verified_review_sessions:
+        reason = (
+            "数据库引用不可读"
+            if guard.status == "unavailable"
+            else "未读取数据库引用"
+        )
         print(
-            "拒绝执行实际删除：WP-01 复核会话引用自动保护尚未接入，"
-            "请先核对计划清单与 review_sessions，确认无误后显式附加 --i-have-verified-review-sessions。",
+            f"拒绝执行实际删除：{reason}，无法自动保护复核会话/签认报告引用版本。"
+            "请先确认数据库可用后重跑，或人工核对计划清单后显式附加 "
+            "--i-have-verified-review-sessions。",
             file=sys.stderr,
         )
         return 2

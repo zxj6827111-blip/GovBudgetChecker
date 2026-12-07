@@ -109,3 +109,125 @@ def compute_queue_workers() -> Tuple[int, bool]:
 
     return max_workers, ai_sequential_mode
 
+
+DEFAULT_PG_MAX_CONNECTIONS = 100
+DEFAULT_PG_RESERVED_CONNECTIONS = 10
+DEFAULT_API_PROCESSES = 1
+DEFAULT_WORKER_PROCESSES = 0
+
+
+def _int_env(name: str, default: int, minimum: int = 0) -> int:
+    raw = os.getenv(name)
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        logger.warning(
+            "Invalid connection budget env; fallback to default",
+            extra={"env_name": name, "default": default},
+        )
+        return default
+    return max(minimum, value)
+
+
+def compute_connection_budget(
+    *,
+    role: str,
+    api_processes: int,
+    worker_processes: int,
+    pool_max_size: int,
+    queue_workers: int,
+    pg_max_connections: int,
+    reserved_connections: int,
+) -> dict:
+    """按进程数 × 池上限 + 运维预留，计算是否落在数据库实配额度内。"""
+    api_pool_total = api_processes * pool_max_size if role in {"api", "all"} else 0
+    worker_pool_total = (
+        worker_processes * pool_max_size if worker_processes > 0 else 0
+    )
+    total = api_pool_total + worker_pool_total + reserved_connections
+    headroom = pg_max_connections - total
+    queue_headroom = pool_max_size - queue_workers
+    return {
+        "role": role,
+        "api_processes": api_processes,
+        "worker_processes": worker_processes,
+        "pool_max_size": pool_max_size,
+        "queue_workers": queue_workers,
+        "api_pool_total": api_pool_total,
+        "worker_pool_total": worker_pool_total,
+        "reserved_connections": reserved_connections,
+        "pg_max_connections": pg_max_connections,
+        "total_connections": total,
+        "headroom": headroom,
+        "within_limit": headroom >= 0,
+        "queue_headroom": queue_headroom,
+        "queue_comfortable": pool_max_size >= (queue_workers * 2 + 6),
+    }
+
+
+def validate_connection_budget(role: str | None = None) -> dict:
+    """启动期校验连接总预算；超限直接拒绝启动，池偏小只告警。"""
+    from src.db.connection import resolve_pool_max_size
+
+    resolved_role = role or get_queue_role()
+    api_processes = _int_env(
+        "GOVBUDGET_API_PROCESSES",
+        DEFAULT_API_PROCESSES if resolved_role in {"api", "all"} else 0,
+    )
+    worker_processes = _int_env(
+        "GOVBUDGET_WORKER_PROCESSES",
+        1 if resolved_role in {"api", "worker"} else DEFAULT_WORKER_PROCESSES,
+    )
+    pool_max_size = resolve_pool_max_size()
+    queue_workers, _ = compute_queue_workers()
+    pg_max_connections = _int_env(
+        "GOVBUDGET_PG_MAX_CONNECTIONS", DEFAULT_PG_MAX_CONNECTIONS, minimum=1
+    )
+    reserved_connections = _int_env(
+        "GOVBUDGET_PG_RESERVED_CONNECTIONS", DEFAULT_PG_RESERVED_CONNECTIONS
+    )
+    budget = compute_connection_budget(
+        role=resolved_role,
+        api_processes=api_processes,
+        worker_processes=worker_processes,
+        pool_max_size=pool_max_size,
+        queue_workers=queue_workers,
+        pg_max_connections=pg_max_connections,
+        reserved_connections=reserved_connections,
+    )
+    if not budget["within_limit"]:
+        raise RuntimeError(
+            "database connection budget exceeded: "
+            f"{budget['total_connections']} > {pg_max_connections} "
+            f"(role={resolved_role}, api={api_processes}x{pool_max_size}, "
+            f"worker={worker_processes}x{pool_max_size}, "
+            f"reserved={reserved_connections}). "
+            "Lower GOVBUDGET_POOL_MAX_SIZE / process counts or raise PG max_connections."
+        )
+    if resolved_role in {"worker", "all"} and budget["queue_headroom"] < queue_workers:
+        logger.warning(
+            "Connection pool is smaller than queue workers; workers will contend",
+            extra={"pool_max_size": pool_max_size, "queue_workers": queue_workers},
+        )
+    elif resolved_role in {"worker", "all"} and not budget["queue_comfortable"]:
+        logger.warning(
+            "Connection pool leaves little headroom for queue workers",
+            extra={"pool_max_size": pool_max_size, "queue_workers": queue_workers},
+        )
+    logger.info(
+        "Database connection budget computed",
+        extra={
+            "total_connections": budget["total_connections"],
+            "pg_max_connections": pg_max_connections,
+            "headroom": budget["headroom"],
+            "role": resolved_role,
+            "api_processes": api_processes,
+            "worker_processes": worker_processes,
+            "pool_max_size": pool_max_size,
+            "reserved_connections": reserved_connections,
+        },
+    )
+    return budget
+

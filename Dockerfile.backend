@@ -9,7 +9,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     DEBIAN_FRONTEND=noninteractive
 
-COPY requirements.txt ./
+# 显式复制运行所需内容，避免把 data/、uploads/、tests/、docs/ 等
+# 构建上下文带进最终镜像。解析身份指纹会读取 api/、src/、config/、rules/、
+# gbc_yaml/、ocr_service/ 与 requirements*/pyproject.toml，因此必须一并保留。
+COPY requirements.txt requirements-dev.txt pyproject.toml ./
 RUN unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY no_proxy NO_PROXY \
  && (pip config unset global.proxy >/dev/null 2>&1 || true) \
  && (pip config unset install.proxy >/dev/null 2>&1 || true) \
@@ -18,7 +21,12 @@ RUN unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY no_p
     --trusted-host "${PIP_TRUSTED_HOST}" \
     gunicorn uvicorn[standard] -r requirements.txt
 
-COPY . .
+COPY api ./api
+COPY src ./src
+COPY rules ./rules
+COPY config ./config
+COPY gbc_yaml ./gbc_yaml
+COPY ocr_service ./ocr_service
 
 EXPOSE 8000
 

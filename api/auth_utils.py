@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import os
 from typing import Any, Dict, Tuple
 
 from fastapi import HTTPException, Request
 
 from api import runtime
+from src.utils.testing_guard import test_identity_enabled
 
 
 def extract_session_token(request: Request) -> str:
@@ -50,7 +50,7 @@ def enforce_password_change(request: Request, user: Dict[str, Any]) -> None:
 
 def require_login(request: Request) -> Tuple[Any, str, Dict[str, Any]]:
     if (
-        os.getenv("TESTING", "").strip().lower() in {"1", "true", "yes"}
+        test_identity_enabled()
         and not str(request.headers.get("X-Session-Token") or "").strip()
     ):
         return runtime.require_user_store(), "", {"username": "test-admin", "is_admin": True}

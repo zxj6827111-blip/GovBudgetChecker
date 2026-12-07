@@ -9,6 +9,8 @@ from unittest.mock import Mock, AsyncMock
 from typing import Dict, Any, List
 
 os.environ["TESTING"] = "true"
+# WP-02：测试身份回退必须显式开启；生产误设 TESTING 不会再静默放行测试管理员。
+os.environ["GOVBUDGET_TEST_IDENTITY"] = "1"
 os.environ["GOVBUDGET_AUTH_ENABLED"] = "false"
 
 

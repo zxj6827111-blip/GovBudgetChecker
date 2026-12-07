@@ -135,6 +135,7 @@ def _confirm_revision_race() -> dict:
     import secrets
 
     os.environ["TESTING"] = "true"
+    os.environ["GOVBUDGET_TEST_IDENTITY"] = "1"
     os.environ["GOVBUDGET_CONFIRM_REPORT_ENABLED"] = "1"
     # api.runtime 导入即构建安全配置；隔离控制用一次性密钥，不读生产 .env
     os.environ.setdefault("GOVBUDGET_AUTH_ENABLED", "true")
