@@ -5,7 +5,11 @@ import re
 from collections import defaultdict
 
 from .checklist_support import compact, subject_scope
-from .rules_v33 import ALL_RULES, Document, Issue, Rule
+from .rules_v33 import ALL_RULES, Document, Issue, Rule, normalize_text
+from src.services.fiscal_table_rules import ECONOMIC_CODES
+
+#: 全国经济分类规范名，仅用于识别“表行短名 + 费=规范名”的取数截断，不作为判错依据。
+_KNOWN_ECONOMIC_NAMES = frozenset(ECONOMIC_CODES.values())
 
 # 仅列主方案已经给出纠字依据的词形。候选词频不参与判定。
 _SUBJECT_VARIANTS = {
@@ -16,8 +20,24 @@ _SUBJECT_VARIANTS = {
     "其他商品服务支出": "其他商品和服务支出",
     "其他交通费": "其他交通费用",
     "事业单离退休": "事业单位离退休",
+    "维护费": "维修（护）费",
+    "专业材料费": "专用材料费",
+    "办公设备购置费": "办公设备购置",
+    "职工基本医疗补助缴费": "职工基本医疗保险缴费",
 }
-_SUFFIX = re.compile(r"(?:支出|预算|决算)$")
+# 费用/费也是规范名称的有机部分（“因公出国（境）费用”）；只在同段唯一
+# 候选时用于定位，逐字比对仍按原文报告差异。
+_SUFFIX = re.compile(r"(?:预算支出|决算支出|支出决算|支出|预算|决算|费用|费)$")
+
+
+def _bind_stem(value):
+    """逐层剥离规范后缀，供“其他交通费用支出”这类多一层后缀的定位使用。"""
+    key = normalize_text(value)
+    while True:
+        stripped = _SUFFIX.sub("", key)
+        if stripped == key:
+            return key
+        key = stripped
 _BASIC = re.compile(r"六、一般公共预算(?:财政拨款)?基本支出决算情况说明")
 _NEXT = re.compile(r"七、(?:财政拨款)?[“\"]?三公")
 _ENUM = re.compile(r"(?:主要包括|包括)[:：](?P<items>[^。；]{2,550})")
@@ -80,13 +100,28 @@ class N07_SubjectSpelling(Rule):
         text = final_text(doc)
         economic = defaultdict(dict)
         mirrors = defaultdict(lambda: defaultdict(dict))
+        truncated_economic = set()
         for page, kind, title, _, table in usable_tables(doc):
+            row_names = []
             for row in table:
-                for code, segments, name in table_code_rows(row):
+                entries = table_code_rows(row)
+                if entries:
+                    row_names.append("".join(name for _, _, name in entries))
+                for code, segments, name in entries:
                     ref = row_ref(doc, page, segments, name)
                     if ref is not None:
                         target = economic[name] if kind == "economic" else mirrors[code][name]
                         target[(page, title, code)] = ref
+            if kind == "economic":
+                # 双栏经济分类表把“公务用车运行维护/费”拆到相邻两行时，短名只是
+                # 取数截断；不能反过来判正文“公务用车运行维护费”多字。
+                for left, right in zip(row_names, row_names[1:], strict=False):
+                    if left and right.startswith("费") and not left.endswith("费"):
+                        truncated_economic.add(left)
+        # 表内名称保留原文（含全角括号）；匹配键去掉括号/空格等排版差异。
+        economic_keys = {normalize_text(name) for name in economic}
+        known_economic_keys = {normalize_text(name) for name in _KNOWN_ECONOMIC_NAMES}
+
         issues = []
         for heading in _BASIC.finditer(text.compact):
             following = _NEXT.search(text.compact, heading.end())
@@ -96,12 +131,54 @@ class N07_SubjectSpelling(Rule):
                 for part in [*_SEP.finditer(clause["items"]), None]:
                     stop = clause.start("items") + part.start() if part else clause.end("items")
                     term = text.compact[start:stop]
-                    if term and term not in economic and re.fullmatch(r"[\u4e00-\u9fff()]{2,35}", term):
+                    term_key = normalize_text(term)
+                    if (term and term_key not in economic_keys
+                            and re.fullmatch(r"[\u4e00-\u9fff()]{2,35}", term)):
                         expected = _SUBJECT_VARIANTS.get(term)
                         if expected is None and not term.endswith("等"):
-                            stem = _SUFFIX.sub("", term)
-                            candidates = [v for v in economic if _SUFFIX.sub("", v) == stem]
+                            stem = _bind_stem(term_key)
+                            candidates = [
+                                v for v in economic
+                                if v not in truncated_economic
+                                and normalize_text(v) in known_economic_keys
+                                and _bind_stem(v) == stem
+                            ]
+                            if len(candidates) == 1:
+                                candidate_key = normalize_text(candidates[0])
+                                if candidate_key == term_key:
+                                    candidates = []
                             expected = candidates[0] if len(candidates) == 1 else None
+                        if expected is None and len(term_key) >= 4 and not term.endswith("等"):
+                            # 漏字/多字（“其他商品服务支出”“办公设备购置费”）
+                            # 只在同段表内候选唯一时定位；多候选一律不报。
+                            from .native_final_disclosure import _is_near_subject_name_candidate
+                            near = []
+                            for candidate in economic:
+                                if candidate in truncated_economic:
+                                    continue
+                                candidate_key = normalize_text(candidate)
+                                # 只把全国规范经济分类名作为改法目标；表内截断短名
+                                # （“职工基本医疗保险”“其他工资福利”）不反改正文。
+                                if candidate_key not in known_economic_keys:
+                                    continue
+                                # 同名首二字是防止把“其他…”项名并到上级“商品和服务支出”
+                                # 的关键；跨级前缀差异不是同科目漏字。
+                                if term_key[:2] != candidate_key[:2]:
+                                    continue
+                                # 表名比正文短时不反推正文多字：多数是表单元格被抽断，
+                                # “办公设备购置费”等已证词形在 _SUBJECT_VARIANTS 单独处理。
+                                if len(candidate_key) < len(term_key):
+                                    continue
+                                if len(candidate_key) - len(term_key) > 1:
+                                    continue
+                                # 表名比正文长一个字时只接受词中插入（“其他商品服务支出”
+                                # →“其他商品和服务支出”）；整词前缀更像正文合法简称。
+                                if candidate_key.startswith(term_key) and candidate_key != term_key:
+                                    continue
+                                if not _is_near_subject_name_candidate(term_key, candidate_key):
+                                    continue
+                                near.append(candidate)
+                            expected = near[0] if len(near) == 1 else None
                         sources = economic.get(expected) or {}
                         if len(sources) == 1:
                             (_, _, code), source = next(iter(sources.items()))
@@ -152,7 +229,7 @@ class N07_SubjectSpelling(Rule):
             evidence=[ref], remediation_edit={"original": term, "replacement": expected, "kind": "subject"},
             suggestion=f"将‘{term}’改为‘{expected}’。" if expected == _VEHICLE_OPERATION else None,
         )
-        if issue and _SUFFIX.sub("", term) == _SUFFIX.sub("", expected):
+        if issue and _bind_stem(term) == _bind_stem(expected):
             issue.severity = "low"
         return issue
 
