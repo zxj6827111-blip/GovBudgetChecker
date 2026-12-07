@@ -10092,6 +10092,56 @@ class R33222_Narrative5_T5(Rule):
         return issues
 
 
+#: 同码对照用的其他功能分类表。T5 单元格折行被 PDF 按字符交错抽取时
+#: （“缴机费关支事出业单位职业年金缴费”），不能拿该串当表内规范名去改正文；
+#: 同码表若给出更接近正文的名称，说明 T5 行只是取数失真。
+_CROSS_NAME_TABLES: Tuple[str, ...] = (
+    "收入决算表",
+    "支出决算表",
+    "财政拨款收入支出决算总表",
+)
+
+
+def _cross_table_functional_entries(doc: Document) -> Dict[str, List[Dict[str, str]]]:
+    """收集其他功能分类表的同编码条目，仅供 T5 名称失真判定，不替代 T5。"""
+    entries: Dict[str, List[Dict[str, str]]] = defaultdict(list)
+    for table_name in _CROSS_NAME_TABLES:
+        try:
+            rows = _get_table_rows(doc, table_name, anchor_extent=True)
+        except RuleDeferred:
+            continue
+        if not rows:
+            continue
+        for code, entry in _extract_functional_name_index(rows).items():
+            entries[code].append(entry)
+    return entries
+
+
+def _cross_table_corroborates_narrative(
+    code: str,
+    level: str,
+    table_name: str,
+    narrative_name: str,
+    cross_entries: Mapping[str, Sequence[Mapping[str, str]]],
+) -> bool:
+    """同码同级其他表明显更接近正文时，判定 T5 名称取数失真。
+
+    只有相似度 ≥95 且比 T5 自身高至少 5 分才抑制。真实名称差异时其他表
+    通常与 T5 一致（两者同分），不会被误抑制。
+    """
+    t5_ratio = fuzz.ratio(normalize_text(table_name), normalize_text(narrative_name))
+    for other in cross_entries.get(code, []):
+        if str(other.get("level") or "") != str(level or ""):
+            continue
+        other_ratio = fuzz.ratio(
+            normalize_text(str(other.get("name") or "")),
+            normalize_text(narrative_name),
+        )
+        if other_ratio >= 95 and other_ratio >= t5_ratio + 5:
+            return True
+    return False
+
+
 class R33227_Narrative5_T5_NameConsistency(Rule):
     """说明5（一般公共预算财政拨款支出决算具体情况）↔ T5 类款项名称一致性"""
     code, severity = "V33-227", "warn"
@@ -10120,6 +10170,8 @@ class R33227_Narrative5_T5_NameConsistency(Rule):
                 detail="T5未提取到功能分类科目条目",
                 unresolved_reasons=["T5未提取到功能分类科目条目"],
             )
+        # 同码其他表只用于识别 T5 单元格折行交错取数，不替代 T5 名称。
+        cross_entries = _cross_table_functional_entries(doc)
 
         narrative_mentions = _extract_final_functional_narrative_mentions(doc, table_entries)
         if not narrative_mentions:
@@ -10171,6 +10223,13 @@ class R33227_Narrative5_T5_NameConsistency(Rule):
                     or t5_page
                 )
                 level = table_entry.get("level", mention.get("level", "类"))
+                if _cross_table_corroborates_narrative(
+                    code, level, table_entry_name, narrative_name, cross_entries
+                ):
+                    # T5 单元格被 PDF 折行交错抽取（“缴机费关支事出业单位职业年
+                    # 金缴费”），同码同级的其他决算表明显更接近正文；不以该
+                    # 失真串为准改正文，也不把它报成名称差异。
+                    continue
 
                 location = _make_issue_location(
                     _make_location_ref(
