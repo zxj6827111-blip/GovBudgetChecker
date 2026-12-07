@@ -527,6 +527,13 @@ export function CorrectionsTab({ jobId, disabled, onFocus, onSubmitted, pickedRe
     void load();
   }, [load]);
 
+  useEffect(() => {
+    // 切换任务或分析版本后，旧版本的框选不能当作新版本证据继续提交。
+    onClearRegion();
+    // 只在任务/版本变化时清框；onClearRegion 由父组件每次渲染新建，不能进依赖。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [jobId, revisionFilter]);
+
   const selectCell = (cell: SelectedCell) => {
     setSelected(cell);
     const table = targets?.tables.find((item) => item.fragment_uid === cell.tableUid);
