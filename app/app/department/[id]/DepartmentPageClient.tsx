@@ -1273,10 +1273,11 @@ export default function DepartmentPageClient() {
             if (jobIds.length === 0) {
               return;
             }
-            // 单份直接进当前复核工作台；多份回到当前队列页，不再跳旧演示路由。
+            // 刚上传完成的任务仍在排队/分析中，先回队列看实时进度；
+            // 直接进 /task/<id> 会落入“尚未分析完成”空态。
             const targetPath =
               jobIds.length === 1
-                ? `/task/${encodeURIComponent(jobIds[0])}`
+                ? `/queue?job=${encodeURIComponent(jobIds[0])}`
                 : "/queue";
             router.push(targetPath as Route);
           }}
