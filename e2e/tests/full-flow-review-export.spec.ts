@@ -262,8 +262,8 @@ test.describe("关键流程：上传 → 等待 → 复核 → 导出", () => {
 
     await page.goto(`/task/${reviewJobId}`);
 
-    // 正例：新状态被如实展示（任务页已改为复核工作台，徽标文案为「需要人工复核」）
-    await expect(page.getByText("需要人工复核").first()).toBeVisible({ timeout: 30_000 });
+    // 正例：新状态被如实展示（/task 默认旧版任务页，徽标文案为「需人工复核」）
+    await expect(page.getByText(/需人工复核/).first()).toBeVisible({ timeout: 30_000 });
     // 反例：绝不能出现"分析完成"字样——那正是整改前的虚假成功
     await expect(page.getByText("分析完成", { exact: false })).toHaveCount(0);
   });
