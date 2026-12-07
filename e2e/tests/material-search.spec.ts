@@ -194,7 +194,7 @@ test("Ctrl+K opens the search panel on any workspace page and Escape closes it",
 test("Meta+K opens the panel too (macOS behaviour)", async ({ page }) => {
   await page.context().addCookies([sessionCookie]);
   await installSearchMocks(page);
-  await page.goto("/upload");
+  await page.goto("/materials");
   await expect(page.getByTestId("gbc-global-search-trigger")).toBeVisible();
   await page.waitForLoadState("networkidle");
 

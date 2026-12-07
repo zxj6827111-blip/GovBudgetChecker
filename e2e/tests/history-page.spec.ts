@@ -169,7 +169,7 @@ test.describe("History page (Task 8.2)", () => {
 
     const row = page.getByTestId("gbc-workbench-queue-row-job-review");
     await expect(row).toContainText("已生成结果");
-    await expect(row.getByRole("link", { name: /查看核对状态/ })).toHaveAttribute("href", /[?&]tab=checks/);
+    await expect(row.getByRole("link", { name: /查看核对状态/ })).toHaveAttribute("href", "/task/job-review");
   });
 
   test("non-admin reviewer can access the history page", async ({ page }) => {
