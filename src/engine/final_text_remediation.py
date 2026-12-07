@@ -604,7 +604,17 @@ class N09_TemplateResidue(Rule):
             issue = text_issue(self, text, *match.span(), "书名号内包含“制定的”，请补全文件名称并核对书名号范围。")
             if issue:
                 issues.append(issue)
-        if subject_scope(doc) == "unit" and _DEPT_NO_UNITS.search(text.compact):
+        is_single_unit = (
+            subject_scope(doc) == "unit"
+            and (
+                _DEPT_NO_UNITS.search(text.compact)
+                or (
+                    not re.search(r"部门决算单位构成|下属(?:行政|事业)?预算?单位", text.compact)
+                    and not re.search(r"[（(]本级[)）]", cover)
+                )
+            )
+        )
+        if is_single_unit:
             for match in re.finditer(r"所属各预算单位", text.compact):
                 start, stop = sentence_bounds(text.compact, match.start(), match.end())
                 if "共有车辆" in text.compact[start:stop]:

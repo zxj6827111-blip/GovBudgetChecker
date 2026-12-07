@@ -132,6 +132,24 @@ def name_mentions(doc: Document) -> List[Tuple[str, int, str, int, int]]:
                 start, end = match.span('n')
                 if not any((n, p, a, b) == (name, page, start, end) for n, p, _t, a, b in mentions):
                     mentions.append((name, page, text, start, end))
+        # 表下说明、截至某日车辆数与绩效机制建立声明常出现跨行折行或机构简称。
+        flat_page, flat_pos = page_flat(doc, page, text)
+        flat_patterns = (
+            re.compile(r"说明[:：]\s*(?P<n>[\u4e00-\u9fff（）()]{4,45}?)(?=本年度|20\d{2}年度?(?:无|没有))"),
+            re.compile(r"截至20\d{2}年\d{1,2}月\d{1,2}日[，,]?\s*(?P<n>[\u4e00-\u9fff（）()]{4,45}?)(?=共有|实有)"),
+            re.compile(r"建立了(?P<n>[\u4e00-\u9fff（）()]{4,45}?)的(?=预算绩效管理)"),
+        )
+        for pat in flat_patterns:
+            for match in pat.finditer(flat_page):
+                name = _TRAILING_SCOPE_RE.sub("", _LEADING_VERBS_RE.sub("", match.group("n")))
+                if len(name) < 4 or not _ORG_START_RE.match(name):
+                    continue
+                lead = len(match.group("n")) - len(_LEADING_VERBS_RE.sub("", match.group("n")))
+                s_idx = match.start("n") + lead
+                e_idx = min(len(flat_page), s_idx + len(name))
+                start, end = flat_span(flat_pos, s_idx, e_idx)
+                if not any(n == name and p == page and not (end <= a or b <= start) for n, p, _t, a, b in mentions):
+                    mentions.append((name, page, text, start, end))
     return mentions
 
 
@@ -219,19 +237,33 @@ class CMM017_OrgNameConsistency(Rule):
                     severity="warn", checklist_item="B-01", expected=canonical, actual=name,
                 ))
         template_suffixes = ("（部门）", "(部门)", "（单位）", "(单位)", "部门", "单位")
+        canon_primary = re.split(r"[（(]", canonical, 1)[0] if ("（" in canonical or "(" in canonical) else ""
+        canon_without_level = re.sub(r"[（(](?:本级|本部)[)）]$", "", canonical)
         for name, page, text, start, end in mentions:
+            if name == canon_without_level:
+                continue
+            if name.endswith(("（本部）", "(本部)")) and re.sub(r"[（(]本部[)）]$", "", name) == canonical:
+                continue
+            if name.endswith("本") and name[:-1] == canonical:
+                continue  # “本本年度”类叠字由 CMM-002 处理，不按主体多字错报
             stripped = next((name[: -len(suffix)] for suffix in template_suffixes
                              if name.endswith(suffix) and name[: -len(suffix)] == canonical), None)
             if stripped is not None:
                 continue  # 规范全称后多“（部门）/（单位）”：模板标签，不按名称错报
             kind = _variant_kind(name, canonical)
+            expected_name = canonical
+            if not kind and canon_primary and len(canon_primary) >= 5 and name != canon_primary:
+                clean_sub = name.removesuffix("部门").removesuffix("单位")
+                if clean_sub != canon_primary and abs(len(clean_sub) - len(canon_primary)) <= 2:
+                    kind = _variant_kind(clean_sub, canon_primary)
+                    expected_name = canon_primary
             if not kind or name in reported:
                 continue
             reported.add(name)
             issues.append(issue_at(
-                self, f"单位名称与规范全称不一致（{kind}）：此处写作“{name}”，全文规范全称为“{canonical}”。",
+                self, f"单位名称与规范全称不一致（{kind}）：此处写作“{name}”，全文规范全称为“{expected_name}”。",
                 page, text, start, end, severity="warn", checklist_item="B-01",
-                expected=canonical, actual=name,
+                expected=expected_name, actual=name,
             ))
         return issues
 
