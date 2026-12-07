@@ -63,6 +63,7 @@ import {
   formatUploadFailureText,
   mapWithConcurrency,
   summarizeSubmitOutcome,
+  uploadLandingPath,
   validateAttribution,
   type ManualConfirmationOverride,
   type PreflightResponseLike,
@@ -534,11 +535,9 @@ export function UploadCenterPage() {
       if (summary.summaryText) {
         // 有失败：留在本页如实呈现，不跳转（跳转会让失败信息随着页面卸载丢失）。
         setSubmitError(summary.summaryText);
-      } else if (summary.uploadedJobIds.length === 1) {
-        // 上传即入队已完成：client-side 跳转，保留应用外壳，不再整页刷新。
-        router.push(`/queue?job=${encodeURIComponent(summary.uploadedJobIds[0])}` as Route);
-      } else if (summary.uploadedJobIds.length > 1) {
-        router.push("/queue" as Route);
+      } else if (summary.uploadedJobIds.length >= 1) {
+        // 上传即入队已完成：统一回队列看实时进度；单份带 job 关键词高亮。
+        router.push(uploadLandingPath(summary.uploadedJobIds) as Route);
       }
     } catch (error) {
       setSubmitError(error instanceof Error ? error.message : "上传失败");

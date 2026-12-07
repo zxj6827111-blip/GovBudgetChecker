@@ -3602,10 +3602,13 @@ class BUD107_TextTableConsistency(Rule):
         owner_aliases = _document_org_aliases(all_text, primary_org, report_year)
 
         def extract_for_subject(patterns: Sequence[str], **kwargs: Any):
+            # 空表分支可用认证到的 fiscal_year 覆盖弱推断，避免把本年金额
+            # 当成“上年/历史口径”排除后漏掉正文正数。
+            year = kwargs.pop("year", report_year)
             return _extract_text_strict_by_patterns_for_year(
                 all_text,
                 patterns,
-                report_year,
+                year,
                 default_unit="万元",
                 excluded_org_names=other_org_names,
                 owner_aliases=owner_aliases,
@@ -3807,22 +3810,90 @@ class BUD107_TextTableConsistency(Rule):
         fact_t9_blocked: Dict[str, str] = {}
         t9_rows: Optional[List[List[str]]] = None
         t9_page: Optional[int] = None
+
+        def _value_sv(label: str, value: Decimal, reason: str) -> StrictValue:
+            return StrictValue(
+                raw_text=str(value), status=STATUS_ZERO if value == 0 else STATUS_VALID,
+                decimal_val=value, raw_decimal=value,
+                unit="万元", scale_digits=2, col_name=label, reason=reason,
+            )
+
+        def _zero_sv(label: str) -> StrictValue:
+            return _value_sv(label, Decimal(0), "说明明示该项为零")
+
         if t9_empty_proof is not None:
-            # 空表说明已证实本年度无三公经费和机关运行经费预算：四条表文关系
-            # 均无金额可比，按不适用留痕，不再把“空表”误报成取数失败。
-            _terms, _sources = t9_empty_proof
+            # 空表说明证实表侧金额为 0，但正文仍可能残留上年/他项正数：
+            # 逐项提取正文并与 0 比对，正文未提或明示零时才记不适用/通过。
+            _terms, empty_sources = t9_empty_proof
+            # 空表认证已把 fiscal_year 与原件网格绑定，正文取数沿用同一口径。
+            certified_year = getattr(fact_ctx, "fiscal_year", None) or report_year
+            if empty_sources:
+                try:
+                    t9_page = int(empty_sources[0].get("page") or 0) or None
+                except (TypeError, ValueError):
+                    t9_page = None
+            from .three_public_zero import explicit_zero_fields
+
+            zero_fields = explicit_zero_fields(all_text)
+            text_values: Dict[str, Any] = {}
+            text_values["total"] = extract_for_subject(
+                [r"三公”?\s*经费预算数(?:为)?\s*([0-9,]+(?:\.[0-9]+)?)\s*万元"],
+                forbidden_tokens=_STAGE_FORBIDDEN_TOKENS,
+                year=certified_year,
+            )[0]
+            text_values["abroad"] = extract_for_subject(
+                [r"因公出国（?境）?费\s*([0-9,]+(?:\.[0-9]+)?)\s*万元"],
+                forbidden_tokens=_STAGE_FORBIDDEN_TOKENS,
+                year=certified_year,
+            )[0]
+            text_values["reception"] = extract_for_subject(
+                [r"公务接待费\s*([0-9,]+(?:\.[0-9]+)?)\s*万元"],
+                forbidden_tokens=_STAGE_FORBIDDEN_TOKENS,
+                year=certified_year,
+            )[0]
+            text_values["org_run"] = extract_for_subject(
+                [r"机关运行经费预算(?:为)?\s*([0-9,]+(?:\.[0-9]+)?)\s*万元"],
+                forbidden_tokens=_STAGE_FORBIDDEN_TOKENS,
+                year=certified_year,
+            )[0]
             for key, label in (
                 ("total", "三公合计"),
                 ("abroad", "因公出国费"),
                 ("reception", "公务接待费"),
                 ("org_run", "机关运行经费"),
             ):
+                text_sv = text_values.get(key)
+                if text_sv is None and key in zero_fields:
+                    text_sv = _zero_sv(key)
+                if text_sv is None or not text_sv.is_numeric:
+                    _append_relation_receipt(
+                        doc, self.code, f"T9:{key}:text_vs_table",
+                        formula=f"text.{label}预算数 == table.T9.{label} (万元)",
+                        status="not_applicable",
+                        incomplete_reason=(
+                            "原表明确无三公经费和机关运行经费预算，正文未写该项金额或金额无法唯一确认"
+                        ),
+                        tolerance=_portable_amount_tolerance(),
+                    )
+                    continue
+                table_zero = _zero_sv(key)
+                env = _text_vs_table_envelope(text_sv, table_zero)
+                diff_l, diff_v, rounded = _classify_text_vs_table(text_sv, table_zero, env)
+                if diff_l == "mismatch":
+                    issues.append(
+                        self._issue(
+                            f"文字说明与T9不一致({label}): 文本={text_sv.decimal_val:.2f}, 表=0.00 (差额={diff_v:.2f})"
+                            f"{_rounding_note(diff_l, rounded)}",
+                            {"page": t9_page or 1, "table": "BUD_T9"},
+                            severity="warn",
+                            check_relation_id=f"{self.code}:T9:{key}:text_vs_table",
+                        )
+                    )
                 _append_relation_receipt(
                     doc, self.code, f"T9:{key}:text_vs_table",
                     formula=f"text.{label}预算数 == table.T9.{label} (万元)",
-                    status="not_applicable",
-                    incomplete_reason="原表明确无三公经费和机关运行经费预算，金额格均经原件认证为空白",
-                    tolerance=_portable_amount_tolerance(),
+                    status="fail" if diff_l == "mismatch" else "pass",
+                    tolerance=_portable_amount_tolerance(env),
                 )
         else:
             for key, tokens in self._T9_FACT_SUBJECTS.items():
@@ -3860,16 +3931,6 @@ class BUD107_TextTableConsistency(Rule):
             from .three_public_zero import derived_components, explicit_zero_fields
 
             zero_fields = explicit_zero_fields(all_text)
-
-            def _value_sv(label: str, value: Decimal, reason: str) -> StrictValue:
-                return StrictValue(
-                    raw_text=str(value), status=STATUS_ZERO if value == 0 else STATUS_VALID,
-                    decimal_val=value, raw_decimal=value,
-                    unit="万元", scale_digits=2, col_name=label, reason=reason,
-                )
-
-            def _zero_sv(label: str) -> StrictValue:
-                return _value_sv(label, Decimal(0), "说明明示该项为零")
 
             if t9_rows and t9_page:
                 for key in ("reception", "org_run"):
@@ -4629,41 +4690,41 @@ class BUD115_ThreePublicCountDisclosure(Rule):
         from .native_no_activity import budget_empty_three_public_evidence
 
         empty_proof = budget_empty_three_public_evidence(doc)
-        if empty_proof is not None:
-            _terms, sources = empty_proof
-            reason = "原表明确本年度无三公经费和机关运行经费预算，表内金额格均经原件认证为空白，数量要素披露不适用"
-            from .native_table_arithmetic import receipt
-
-            receipt(self, doc, "three_public:explicit_empty", [], status="not_applicable",
-                    formula="literal no-activity disclosure + certified native blank grid",
-                    reason=reason, disclosure_sources=sources)
-            raise RuleNotApplicable(self.code, reason)
-
-        found = find_section_scope_with_title(merge_page_texts(doc.page_texts), ["三公"])
-        if not found:
+        pages_text = merge_page_texts(doc.page_texts)
+        found = find_section_scope_with_title(pages_text, ["三公"])
+        if found:
+            section_title, scope, _start, _end = found
+        elif empty_proof is not None:
+            # 空表说明成立但无独立三公章节：仅豁免购置数量，车辆保有量仍在
+            # 全文（含国有资产占有使用情况）核查，不能整条规则静默放行。
+            section_title, scope = "三公经费（空表说明）", pages_text
+        else:
             raise RuleDeferred(self.code, detail="未找到三公经费预算情况说明章节")
-        section_title, scope, _start, _end = found
         # 同表小计与运行费相等时，购置费虽无金额行也按 0 处理，不要求购置数量。
+        # 空表说明已证实无三公预算，购置数量同样按 0 豁免；保有量继续查。
         zero_items: set[str] = set()
-        try:
-            anchors = find_budget_anchors(doc)
-            rows, page = _get_budget_table_rows(doc, anchors, "BUD_T9", include_continuation=False)
-            if rows:
-                unit = _resolve_table_unit(doc, page) if page else "万元"
-                strict = _extract_t9_strict_values(rows, default_unit=unit or "万元")
-                from .three_public_zero import derived_components
-                derived = derived_components({
-                    "car_total": strict["car_sub"].decimal_val if strict["car_sub"].is_numeric else None,
-                    "car_buy": strict["car_buy"].decimal_val if strict["car_buy"].is_numeric else None,
-                    "car_run": strict["car_run"].decimal_val if strict["car_run"].is_numeric else None,
-                })
-                purchase_is_zero = (
-                    strict["car_buy"].is_numeric and strict["car_buy"].decimal_val == 0
-                ) or derived.get("car_buy") == 0
-                if purchase_is_zero:
-                    zero_items.add("vehicle_purchase")
-        except Exception:  # noqa: BLE001 - 推导失败时保持原有无把握态
-            zero_items = set()
+        if empty_proof is not None:
+            zero_items.add("vehicle_purchase")
+        else:
+            try:
+                anchors = find_budget_anchors(doc)
+                rows, page = _get_budget_table_rows(doc, anchors, "BUD_T9", include_continuation=False)
+                if rows:
+                    unit = _resolve_table_unit(doc, page) if page else "万元"
+                    strict = _extract_t9_strict_values(rows, default_unit=unit or "万元")
+                    from .three_public_zero import derived_components
+                    derived = derived_components({
+                        "car_total": strict["car_sub"].decimal_val if strict["car_sub"].is_numeric else None,
+                        "car_buy": strict["car_buy"].decimal_val if strict["car_buy"].is_numeric else None,
+                        "car_run": strict["car_run"].decimal_val if strict["car_run"].is_numeric else None,
+                    })
+                    purchase_is_zero = (
+                        strict["car_buy"].is_numeric and strict["car_buy"].decimal_val == 0
+                    ) or derived.get("car_buy") == 0
+                    if purchase_is_zero:
+                        zero_items.add("vehicle_purchase")
+            except Exception:  # noqa: BLE001 - 推导失败时保持原有无把握态
+                zero_items = set()
         return count_issues(
             self, doc, report_kind="budget", scope=scope, section_title=section_title,
             locate_page=lambda d, snippet: _find_text_page_after(d, snippet) or 1,

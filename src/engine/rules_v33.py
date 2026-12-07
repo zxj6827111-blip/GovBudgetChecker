@@ -1139,7 +1139,7 @@ def _map_normalized_pos_to_original(original: str, normalized: str, norm_pos: in
             return 0
         ratio = norm_pos / len(normalized)
         return int(ratio * len(original))
-    except:
+    except Exception:
         return 0
 
 def _split_text_segments(text: str, num_segments: int) -> List[str]:

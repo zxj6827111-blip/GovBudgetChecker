@@ -214,7 +214,7 @@ def _parse_location(location_str: str) -> Dict[str, Any]:
         import json
         if location_str.startswith("{"):
             return json.loads(location_str)
-    except:
+    except Exception:
         pass
     
     # 默认位置格式

@@ -55,6 +55,35 @@ def test_host_embedded_queue_budget():
     assert budget["within_limit"] is True
 
 
+def test_worker_role_counts_explicit_api_processes():
+    budget = compute_connection_budget(
+        role="worker",
+        api_processes=4,
+        worker_processes=1,
+        pool_max_size=16,
+        queue_workers=5,
+        pg_max_connections=100,
+        reserved_connections=10,
+    )
+
+    assert budget["api_pool_total"] == 64
+    assert budget["total_connections"] == 90
+    assert budget["within_limit"] is True
+
+
+def test_validate_worker_budget_reads_explicit_api_processes(monkeypatch):
+    monkeypatch.setenv("GOVBUDGET_API_PROCESSES", "4")
+    monkeypatch.setenv("GOVBUDGET_WORKER_PROCESSES", "1")
+    monkeypatch.setenv("GOVBUDGET_POOL_MAX_SIZE", "16")
+    monkeypatch.setenv("GOVBUDGET_PG_MAX_CONNECTIONS", "100")
+    monkeypatch.setenv("GOVBUDGET_PG_RESERVED_CONNECTIONS", "10")
+
+    budget = validate_connection_budget("worker")
+
+    assert budget["api_pool_total"] == 64
+    assert budget["total_connections"] == 90
+
+
 def test_validate_connection_budget_raises_when_over_limit(monkeypatch):
     monkeypatch.setenv("JOB_QUEUE_ROLE", "api")
     monkeypatch.setenv("GOVBUDGET_API_PROCESSES", "4")

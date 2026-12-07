@@ -18,6 +18,7 @@ import {
   needsTableIdentity,
   parseDraftRows,
   pendingKey,
+  resolveCellEvidenceLocation,
   tableLocation,
   toCorrectionChanges,
   unmappedColumns,
@@ -191,7 +192,11 @@ function TableCard({
       setError(problem);
       return;
     }
-    const location = draftLocation ?? cellLocation(table, selectedRow, selectedColumn) ?? pickedRegion;
+    const location = resolveCellEvidenceLocation(
+      pickedRegion,
+      draftLocation,
+      cellLocation(table, selectedRow, selectedColumn),
+    );
     if (!location) {
       setError("这一格拿不到原页位置，无法作为证据提交");
       return;
@@ -521,6 +526,13 @@ export function CorrectionsTab({ jobId, disabled, onFocus, onSubmitted, pickedRe
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    // 切换任务或分析版本后，旧版本的框选不能当作新版本证据继续提交。
+    onClearRegion();
+    // 只在任务/版本变化时清框；onClearRegion 由父组件每次渲染新建，不能进依赖。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [jobId, revisionFilter]);
 
   const selectCell = (cell: SelectedCell) => {
     setSelected(cell);

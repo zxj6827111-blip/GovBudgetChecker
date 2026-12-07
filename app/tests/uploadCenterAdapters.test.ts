@@ -23,6 +23,7 @@ import {
   type OrganizationRecordLike,
   describeAnalyzeStartFailure,
   summarizeSubmitOutcome,
+  uploadLandingPath,
   type SubmitFileOutcome,
 } from "../app/components/workspace/uploadCenterAdapters";
 
@@ -671,6 +672,17 @@ async function testMapWithConcurrency(): Promise<void> {
     "R6: 换选组织后旧复核结论失效，保持 needs_confirmation 等待新复核",
   );
 }
+
+
+// --- uploadLandingPath：刚入队的任务统一回队列，不得跳尚未分析完成的 /task/<id> ---
+assert.equal(uploadLandingPath(["job-1"]), "/queue?job=job-1", "单份上传应回队列并高亮该任务");
+assert.equal(
+  uploadLandingPath(["job/a b"]),
+  "/queue?job=job%2Fa%20b",
+  "任务 ID 必须 URL 编码，不得把特殊字符直接拼进查询串",
+);
+assert.equal(uploadLandingPath(["job-1", "job-2"]), "/queue", "多份上传回队列列表");
+assert.equal(uploadLandingPath([]), "/queue", "没有成功任务时回队列，不得拼出空 job 参数");
 
 
 testMapWithConcurrency()

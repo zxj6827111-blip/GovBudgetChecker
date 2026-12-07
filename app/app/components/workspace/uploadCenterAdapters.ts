@@ -850,6 +850,16 @@ export function summarizeSubmitOutcome(outcomes: SubmitFileOutcome[]): SubmitOut
 /** 批量上传的默认并发数：避免串行把总时长乘 N，也避免一次性打满后端。 */
 export const UPLOAD_CONCURRENCY = 3;
 
+/**
+ * 上传完成后的落地页：任务刚入队，统一回处理队列看实时进度。
+ *
+ * 单份带 `job` 关键词高亮该任务；多份回队列列表。不得直接跳 `/task/<id>`：
+ * 分析未完成时该路由会显示“尚未分析完成”空态，且丢失部门页上下文。
+ */
+export function uploadLandingPath(jobIds: readonly string[]): string {
+  return jobIds.length === 1 ? `/queue?job=${encodeURIComponent(jobIds[0])}` : "/queue";
+}
+
 /** 按固定并发跑完一批异步任务，结果按输入顺序返回。 */
 export async function mapWithConcurrency<T, R>(
   items: T[],

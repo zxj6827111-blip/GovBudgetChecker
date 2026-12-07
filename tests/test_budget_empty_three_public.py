@@ -128,10 +128,18 @@ def test_bud104_treats_certified_empty_t9_as_not_applicable():
     assert '本表为空表' in receipt['disclosure_sources'][0]['span']
 
 
-def test_bud115_treats_certified_empty_t9_as_not_applicable():
+def test_bud115_empty_t9_still_checks_vehicle_stock():
     doc = _budget_empty_t9()
-    with pytest.raises(RuleNotApplicable):
-        BUD115_ThreePublicCountDisclosure().apply(doc)
+    issues = BUD115_ThreePublicCountDisclosure().apply(doc)
+    messages = [str(getattr(issue, "message", "")) for issue in issues]
+    assert any("保有量" in message for message in messages)
+    assert not any("购置数量" in message for message in messages)
+
+
+def test_bud115_empty_t9_passes_when_vehicle_stock_disclosed():
+    doc = _budget_empty_t9()
+    doc.page_texts[1] += "\n截至2023年8月31日，本单位共有车辆0辆。"
+    assert BUD115_ThreePublicCountDisclosure().apply(doc) == []
 
 
 def test_budget_empty_t9_accepts_blank_row_merged_into_header():
@@ -147,7 +155,27 @@ def test_bud107_skips_t9_relations_without_marking_unresolved():
     # 本夹具没有 T1/T4，规则仍应如实报缺；但不得再把空 T9 记为未完成。
     assert "BUD_T9" not in str(exc.value.detail)
     t9_receipts = [r for r in doc.fact_receipts if str(r.get('sub_check_id', '')).startswith('T9:')]
-    assert t9_receipts and all(r['status'] == 'not_applicable' for r in t9_receipts)
+    assert t9_receipts and all(r['status'] in {"pass", "not_applicable"} for r in t9_receipts)
+
+
+def test_bud107_reports_nonzero_org_run_against_certified_empty_t9():
+    doc = _budget_empty_t9()
+    doc.page_texts[1] += "\n机关运行经费预算为12.50万元。"
+    with pytest.raises(RuleDeferred) as exc:
+        BUD107_TextTableConsistency().apply(doc)
+    messages = [str(getattr(issue, "message", "")) for issue in exc.value.partial_issues]
+    assert any("机关运行经费" in message and "不一致" in message for message in messages)
+
+
+def test_bud107_reports_nonzero_total_against_certified_empty_t9():
+    doc = _budget_empty_t9()
+    doc.page_texts[1] = doc.page_texts[1].replace(
+        "“三公”经费预算数为0.00万元", "“三公”经费预算数为3.00万元"
+    )
+    with pytest.raises(RuleDeferred) as exc:
+        BUD107_TextTableConsistency().apply(doc)
+    messages = [str(getattr(issue, "message", "")) for issue in exc.value.partial_issues]
+    assert any("三公合计" in message and "不一致" in message for message in messages)
 
 
 def test_cmm001_compares_zero_narrative_against_certified_empty_table():

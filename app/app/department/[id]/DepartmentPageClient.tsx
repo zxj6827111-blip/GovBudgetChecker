@@ -35,6 +35,7 @@ import {
   normalizeSearchValue,
   readErrorMessage,
 } from "./helpers";
+import { uploadLandingPath } from "@/components/workspace/uploadCenterAdapters";
 
 type OrganizationSummary = {
   id: string;
@@ -1273,9 +1274,9 @@ export default function DepartmentPageClient() {
             if (jobIds.length === 0) {
               return;
             }
-            const targetPage = jobIds.length === 1 ? "detail" : "tasks";
-            const jobQuery = jobIds.length === 1 ? `&job=${encodeURIComponent(jobIds[0])}` : "";
-            router.push(`/viewer/gbc-ui-demo?page=${targetPage}${jobQuery}` as Route);
+            // 刚上传完成的任务仍在排队/分析中，先回队列看实时进度；
+            // 直接进 /task/<id> 会落入“尚未分析完成”空态。
+            router.push(uploadLandingPath(jobIds) as Route);
           }}
         />
       ) : null}
