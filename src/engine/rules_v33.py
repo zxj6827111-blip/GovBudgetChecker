@@ -10525,7 +10525,9 @@ def _structure_class_name_issues(rule, doc, table_entries):
     detail_at = scope.find("支出决算具体情况", structure_at)
     if detail_at < 0:
         detail_at = len(scope)
-    scope_start = begin + structure_at
+    # 跳过“结构情况[说明]”标题本身，防止无标点换行后“结构情况”被拼入首条科目名。
+    header_tail = re.match(r"结构情况(?:说明)?[:：]?", scope[structure_at:])
+    scope_start = begin + structure_at + (header_tail.end() if header_tail else 0)
     structure = merged[scope_start:begin + detail_at]
     facts = [f for f in getattr(context, "facts", []) or []
              if getattr(f, "table_code", None) == "FIN_05_general_public_expenditure"
@@ -10546,8 +10548,10 @@ def _structure_class_name_issues(rule, doc, table_entries):
         return []
     amount_re = re.compile(
         r"(?P<name>[\u4e00-\u9fff]{2,40}?)\s*(?:[（(]类(?:代码\d{3})?[）)])?\s*"
+        r"(?:决算数|预算数)?\s*"
         r"(?P<amount>\d[\d,]*(?:\.\d+)?)\s*(?P<unit>万元|元|亿元)\s*[，,]?\s*占")
     issues = []
+    seen_struct = set()
     # 页/行软换行会切断“卫生健康”（卫生|健康），匹配前去掉空白并保留原位置映射，
     # 否则名称会被截成后半段，制造“说明写健康”的假差异。
     compact_chars, compact_positions = [], []
@@ -10556,6 +10560,40 @@ def _structure_class_name_issues(rule, doc, table_entries):
             compact_chars.append(char)
             compact_positions.append(index)
     compact_structure = "".join(compact_chars)
+    from src.services.fiscal_subject_names import subject_name_candidates as _snc_struct, subject_suffix_key as _ssk_struct
+    from .native_final_disclosure import _is_near_subject_name_candidate as _near_struct
+    from .checklist_support import unique_quote as _uq_struct
+    from .final_remediation_rules import row_ref as _row_ref_struct
+
+    def _strip_zhichu(name_text: str) -> str:
+        s = re.sub(r"\s+", "", str(name_text or ""))
+        return s[:-2] if s.endswith("支出") else s
+
+    t5_page_hint = 1
+    if not derived:
+        if getattr(doc, "anchors", None):
+            t5_page_hint = _get_first_anchor_page(doc, "一般公共预算财政拨款支出决算表") or 1
+        elif (
+            getattr(doc, "parse_artifact", None) is None
+            or getattr(doc.parse_artifact, "table_fragments", None) is not None
+        ):
+            t5_page_hint = _get_first_anchor_page(doc, "一般公共预算财政拨款支出决算表") or 1
+
+    fact_pool = {
+        str(c): re.sub(r"\s+", "", str(e.get("name") or "").strip())
+        for c, e in (table_entries or {}).items()
+        if isinstance(e, dict) and e.get("level") == "类" and e.get("name")
+    }
+    for f in facts:
+        if getattr(f, "subject_code", None) and getattr(f, "subject_name", None):
+            fact_pool[str(f.subject_code)] = re.sub(r"\s+", "", str(f.subject_name or "").strip())
+    if not derived and fact_pool:
+        from types import SimpleNamespace as _SNS_struct
+        facts_by_code = {str(f.subject_code): f for f in facts if getattr(f, "subject_code", None)}
+        for c_code, t_name in sorted(fact_pool.items()):
+            if c_code not in facts_by_code:
+                facts.append(_SNS_struct(subject_code=c_code, subject_name=t_name, normalized_value=None))
+
     for match in amount_re.finditer(compact_structure):
         try:
             amount = Decimal(match.group("amount").replace(",", ""))
@@ -10566,10 +10604,39 @@ def _structure_class_name_issues(rule, doc, table_entries):
             amount /= Decimal(10000)
         elif unit == "亿元":
             amount *= Decimal(10000)
-        # 名称检查也必须先有业务身份；同额不是科目对应证据。仅允许按逐字
-        # 相同的名称主干定位，后缀差异仍按既有严格名称规则报告。
+        # 名称检查也必须先有业务身份；同额不是科目对应证据。仅允许按名称主干、
+        # 权威历史别名或高确定性近名（禁止金额配对）唯一定位。
         narrative_name = match.group("name").strip()
         hits = [f for f in facts if _functional_name_matches(f.subject_name, narrative_name)]
+        if len(hits) != 1 and not derived and fact_pool:
+            cands = _snc_struct(narrative_name, fact_pool)
+            if len(cands) == 1:
+                hits = [f for f in facts if str(f.subject_code) == cands[0]]
+            else:
+                nk_core = _strip_zhichu(narrative_name)
+                near_codes = []
+                for c_code, t_name in fact_pool.items():
+                    tk_core = _strip_zhichu(t_name)
+                    if len(narrative_name) >= 4 and t_name == narrative_name + "出":
+                        near_codes.append(c_code)
+                        continue
+                    if len(nk_core) < 4 or len(tk_core) < 4:
+                        continue
+                    if (
+                        sorted(nk_core) == sorted(tk_core)
+                        or _near_struct(nk_core, tk_core)
+                        or _name_edit_distance(nk_core, tk_core) <= 2
+                        or (
+                            len(nk_core) >= 6
+                            and len(tk_core) >= 6
+                            and abs(len(nk_core) - len(tk_core)) <= 2
+                            and _name_edit_distance(nk_core, tk_core) <= 3
+                            and len(set(nk_core) & set(tk_core)) >= max(len(nk_core), len(tk_core)) - 2
+                        )
+                    ):
+                        near_codes.append(c_code)
+                if len(near_codes) == 1:
+                    hits = [f for f in facts if str(f.subject_code) == near_codes[0]]
         if len(hits) != 1 and derived:
             # 结构段把项名写成类名时，按表内逐字唯一的项名定位所属类，金额不参与配对。
             leaf_matches = {code for code, entry in derived.items()
@@ -10605,35 +10672,61 @@ def _structure_class_name_issues(rule, doc, table_entries):
             continue
         code = str(fact.subject_code)
         page = _txt_fund_page_for(offsets, scope_start + compact_positions[match.start()])
+        dedup_k = (code, page, narrative_name)
+        if dedup_k in seen_struct:
+            continue
+        seen_struct.add(dedup_k)
+        p_start = offsets[page - 1]
+        p_end = (offsets[page] - 1) if page < len(offsets) else len(merged)
+        m_abs_s = max(p_start, scope_start + compact_positions[match.start()])
+        m_abs_e = min(p_end, scope_start + compact_positions[match.end() - 1] + 1)
+        page_text = merged[p_start:p_end]
+        raw_span = (_uq_struct(page_text, m_abs_s - p_start, m_abs_e - p_start)
+                    or page_text[m_abs_s - p_start:m_abs_e - p_start]
+                    or match.group(0))
+        t5_row_page = None
+        t5_ref = None
+        if not derived:
+            t5_row_page = _find_text_page_after(doc, f"{code}", start_page=t5_page_hint) or t5_page_hint
+            t5_ref = _row_ref_struct(doc, t5_row_page, [code], table_key)
+            if t5_ref is None and t5_row_page:
+                t5_ref = {"role": "T5", "table": "一般公共预算财政拨款支出决算表",
+                          "page": t5_row_page, "row": code, "code": code,
+                          "field": "功能分类科目名称", "subject": table_key}
+        refs = [{"page": page, "span": raw_span, "role": "说明5结构段",
+                 "section": "说明5（一般公共预算财政拨款支出结构情况）",
+                 "row": code, "field": "功能分类科目名称", "code": code,
+                 "subject": narrative_name}]
+        if t5_ref is not None:
+            if "role" not in t5_ref or t5_ref.get("role") == "原表对应行":
+                t5_ref = {**t5_ref, "role": "T5", "table": "一般公共预算财政拨款支出决算表", "code": code, "subject": table_key}
+            refs.append(t5_ref)
         location = {
             "page": page,
+            "pages": sorted({r["page"] for r in refs if r.get("page")}),
             "section": "说明5（一般公共预算财政拨款支出结构情况）",
             "table": "一般公共预算财政拨款支出决算表",
             "row": code,
             "code": code,
             "code_level": "类",
-            "expected_name": table_name,
+            "expected_name": table_key,
             "actual_name": narrative_name,
             "source_of_truth": "T5",
             "field": "功能分类科目名称",
+            "table_refs": refs,
         }
-        span = match.group(0)
-        if _span_unique_on_page(doc, page, span):
-            location["table_refs"] = [{"page": page, "span": span, "role": "说明5结构段",
-                                       "section": location["section"], "row": code,
-                                       "field": "功能分类科目名称", "code": code,
-                                       "subject": narrative_name}]
-            location["pages"] = [page]
         if code in derived:
             issues.append(_leaf_class_name_issue(rule, doc, location, derived[code], code,
-                                                 narrative_name, match.group(0)))
+                                                 narrative_name, raw_span))
             continue
+        suffix_only_cls = _ssk_struct(table_key) == _ssk_struct(narrative_name)
         issues.append(rule._issue(
-            f"说明5类级科目名称与T5不一致（{code}）：表格“{table_name}”，说明“{narrative_name}”",
+            f"说明5类级科目名称与T5不一致（{code}）：表格“{table_key}”，说明“{narrative_name}”"
+            + ("（名称多/少“支出/决算”等字）" if suffix_only_cls else ""),
             location,
-            severity="warn",
-            evidence_text=(f"编码：{code}\n表格名称：{table_name}\n说明名称：{narrative_name}\n"
-                           f"说明片段：{match.group(0)}"),
+            severity="low" if suffix_only_cls else "warn",
+            evidence_text=(f"编码：{code}\n表格名称：{table_key}\n说明名称：{narrative_name}\n"
+                           f"说明片段：{raw_span}"),
         ))
     return issues
 
@@ -15020,8 +15113,14 @@ def _txt_fund_match_item(
             continue
         if hierarchy.get(item["code"][:3]) != klass:
             continue
+        # 表内若已列示该款下的 7 位子项，且文档其他表又不能证明该款只有与说明项
+        # 同名的唯一子项（如 b9f929c8 把款名误抄进项名），则交由下方近名/单子项定位
+        # 并报项名不一致；若其他功能分类表已证明唯一子项同名为说明项（8ff8c793），仍允许闭环核额。
+        has_7_children = any(
+            len(it["code"]) == 7 and it["code"].startswith(item["code"]) for it in items
+        )
         child_names = {_txt_fund_name_key(name) for name in (children or {}).get(item["code"], set())}
-        if _txt_fund_name_key(xiang) == _txt_fund_name_key(kuan) or child_names == {
+        if (not has_7_children and _txt_fund_name_key(xiang) == _txt_fund_name_key(kuan)) or child_names == {
             _txt_fund_name_key(xiang)
         }:
             closed.append(item)
@@ -15063,6 +15162,45 @@ def _txt_fund_match_item(
         }
         return found, ""
 
+    # 2026-12-07 对偶兜底：(款, 项) 均逐字命中且类名为同科目近名笔误（如字序调换或
+    # 单字误写，排除“城乡社区支出”vs“住房保障支出”这类完全不同的跨类误配），
+    # 独立报出类级名称差异并继续核对金额。
+    from .native_final_disclosure import _is_near_subject_name_candidate as _fund_near_class
+    nk_klass = _txt_fund_name_key(klass)
+    klass_anchored: List[Dict[str, Any]] = []
+    for item in items:
+        if len(item["code"]) != 7:
+            continue
+        if _txt_fund_name_key(item["name"]) != _txt_fund_name_key(xiang):
+            continue
+        item_kuan_name = hierarchy.get(item["code"][:5])
+        if item_kuan_name is None:
+            continue
+        klass_name = hierarchy.get(item["code"][:3])
+        if klass_name is None:
+            continue
+        tk_klass = _txt_fund_name_key(klass_name)
+        if _txt_fund_name_key(item_kuan_name) != _txt_fund_name_key(kuan) or tk_klass == nk_klass:
+            continue
+        if (
+            sorted(nk_klass) == sorted(tk_klass)
+            or _fund_near_class(nk_klass, tk_klass)
+            or (min(len(nk_klass), len(tk_klass)) >= 4 and _name_edit_distance(nk_klass, tk_klass) <= 1)
+        ):
+            klass_anchored.append(item)
+    if len(klass_anchored) == 1:
+        found = dict(klass_anchored[0])
+        found["identity_basis"] = {
+            "kind": "kuan_xiang_unique",
+            "unconfirmed_level": "klass",
+            "narrative_klass": klass,
+            "table_klass": hierarchy.get(found["code"][:3]) or "",
+            "klass_code": found["code"][:3],
+            "kuan": kuan,
+            "xiang": xiang,
+        }
+        return found, ""
+
     # 2026-11-22 解耦核对：类与款均精确命中同一 5 位款，且该款下存在唯一近名项级行
     # （如多字“和其他交通运输支出” vs 表内“其他交通运输支出”），解耦核对金额，
     # 原文项名差异由调用方独立报出。
@@ -15087,6 +15225,14 @@ def _txt_fund_match_item(
                 _txt_fund_name_key(item["name"]),
             )
         ]
+        if not near_items and _txt_fund_name_key(xiang) == _txt_fund_name_key(kuan):
+            # 说明把款名重复填进项名位，而表内该款下恰有唯一 1 条 7 位子项（b9f929c8）。
+            kuan_children = [
+                item for item in items
+                if len(item["code"]) == 7 and item["code"].startswith(kuan_code)
+            ]
+            if len(kuan_children) == 1:
+                near_items = kuan_children
         if len(near_items) == 1:
             found = dict(near_items[0])
             found["identity_basis"] = {
@@ -15573,11 +15719,16 @@ class R33TxtFundDetail(Rule):
                 )
                 continue
             basis = item.get("identity_basis") or {}
-            if basis.get("kind") == "klass_xiang_unique":
-                # 款名差异按原文独立报告（口径同 V33-227：非后缀差异 warn），
-                # 金额关系继续比对——名称问题不抵销金额核对，金额核对也不
-                # 吞掉名称差异。
-                diff_key = (basis.get("kuan_code"), basis.get("narrative_kuan"), basis.get("table_kuan"))
+            if basis.get("kind") in ("klass_xiang_unique", "kuan_xiang_unique"):
+                is_kuan = basis.get("kind") == "klass_xiang_unique"
+                code_k, nar_k, tbl_k = (
+                    ("kuan_code", "narrative_kuan", "table_kuan")
+                    if is_kuan else ("klass_code", "narrative_klass", "table_klass")
+                )
+                lvl_text = "款" if is_kuan else "类"
+                name_kind = "kuan_name_difference" if is_kuan else "klass_name_difference"
+                prefix_len = 5 if is_kuan else 3
+                diff_key = (basis.get(code_k), basis.get(nar_k), basis.get(tbl_k))
                 if diff_key not in name_diff_reported:
                     name_diff_reported.add(diff_key)
                     narrative_page = _txt_fund_page_for(
@@ -15587,8 +15738,8 @@ class R33TxtFundDetail(Rule):
                         doc,
                         int(item["page"]),
                         (
-                            str(item.get("code") or "")[:5],
-                            str(basis.get("table_kuan") or ""),
+                            str(item.get("code") or "")[:prefix_len],
+                            str(basis.get(tbl_k) or ""),
                             str(item.get("name") or ""),
                         ),
                     )
@@ -15596,7 +15747,7 @@ class R33TxtFundDetail(Rule):
                         doc,
                         narrative_page,
                         (
-                            str(basis.get("narrative_kuan") or ""),
+                            str(basis.get(nar_k) or ""),
                             str(binding.get("span") or "")[:40],
                         ),
                     )
@@ -15623,16 +15774,16 @@ class R33TxtFundDetail(Rule):
                         "pages": sorted({int(item["page"]), narrative_page}),
                         "row": f"{item['code']} {item['name']}",
                         "code": item["code"],
-                        "field": "款级科目名称",
+                        "field": f"{lvl_text}级科目名称",
                         "fund_scope": scope_label,
                         "obligation_id": _TXT_FUND_OBLIGATION_ID,
-                        "name_kind": "kuan_name_difference",
+                        "name_kind": name_kind,
                     }
                     if diff_refs:
                         diff_loc["table_refs"] = diff_refs
                     issues.append(self._issue(
-                        f"{scope_label}：说明款级科目名称与表内不一致（{basis['kuan_code']}）："
-                        f"表格“{basis['table_kuan']}”，说明“{basis['narrative_kuan']}”",
+                        f"{scope_label}：说明{lvl_text}级科目名称与表内不一致（{basis[code_k]}）："
+                        f"表格“{basis[tbl_k]}”，说明“{basis[nar_k]}”",
                         diff_loc,
                         severity="warn",
                         evidence_text=nar_quote or tbl_quote,

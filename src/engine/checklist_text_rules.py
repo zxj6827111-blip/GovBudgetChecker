@@ -657,15 +657,22 @@ _SIBLING_WAN_RE = re.compile(r"\d[\d,]*(?:\.\d+)?\s*万元")
 _MISSING_UNIT_SUBJECT_RE = re.compile(r"(?:支出|收入|预算|决算)[^，。；]{0,12}$")
 # 2A：零值金额写作“0 元”，但同段其余金额以万元列示。
 _ZERO_YUAN_RE = re.compile(r"(?<![\d.,，])0(?:\.0+)?\s*元")
-_ZERO_UNIT_BEFORE_RE = re.compile(r"(?:年初预算|预算数|支出决算|决算数)为?\s*$")
+_ZERO_UNIT_BEFORE_RE = re.compile(
+    r"(?:年初预算|预算数|支出决算|收入决算|决算数|经费支出|费支出)为?\s*$"
+    r"|(?:均为|因公出国[（(]境[）)]费支出|公务用车购置(?:及运行(?:维护)?费)?支出|公务接待费支出)\s*$"
+)
 # D0 RC-3b：带小数的金额直接跟在“年初预算为/支出决算为/决算数为”等金额
 # 语境词后且不带任何单位——同段其余金额以万元列示时判漏写“万元”
 # （宜川部门决算 P29"支出决算为 4.19。"实证）。
 # R3（2026-11-20 复审）：小数组 + 允许捕获完整异常字串（"5,465.41.00"），
 # 引文不得停在第一个小数点截成合法前缀。
+# 2026-12-07：扩展整数 0 与三公经费头（如“年初预算为 0”“公务接待费为 0.00”），
+# 以及项目延期/追加后的小数裸金额（“项目延期 3,795.25。”）。
 _AFTER_HEAD_AMOUNT_RE = re.compile(
-    r"(?:年初预算|预算数|支出决算|收入决算|决算数|决算|预算)为?是?\s*"
-    r"(?P<amount>\d[\d,]*(?:\.\d+)+)(?![\d%．])"
+    r"(?:(?:年初预算|预算数|支出决算|收入决算|决算数|决算|预算"
+    r"|公务接待费|因公出国[（(]境[）)]费|公务用车购置及运行(?:维护)?费)为?是?"
+    r"|(?:延期|追加|压减|调增|调减))\s*"
+    r"(?P<amount>\d[\d,]*(?:\.\d+)+|0)(?![\d.%．])"
 )
 
 
@@ -674,11 +681,29 @@ _DUPLICATED_UNIT_RE = re.compile(
 )
 
 # 2026-12-07：金额后只写“万”再接标点（司法干部学校 P21“国内公务接待支出
-# 0.08 万（含外宾接待支出 0 万元）”）。只认“万”后紧跟标点或句末；完整
-# “万元/万人/万件/万吨”等不在此列。跨页把“元”切到下一页时另行排除。
+# 0.08 万（含外宾接待支出 0 万元）”），或明确金额语境后单写“万”再接“以上/以下/经费/采购”。
+# 完整“万元/万人/万件/万吨”及非金额人口/面积/数量场景不在此列；跨页把“元”切到下一页时另行排除。
 _LONE_WAN_RE = re.compile(
     r"(?<![\d.,，])(?P<amount>\d[\d,]*(?:\.\d+)?)万"
     r"(?=\s*(?:[，,。．.；;、：:！!？?）)\]】」』”\"’'（(《》〈〉]|$))"
+)
+_LONE_WAN_CONTEXT_RE = re.compile(
+    r"(?:"
+    r"(?:单价|设备|价值|资产|金额)\s*(?P<a1>\d[\d,]*(?:\.\d+)?)万(?=\s*(?:[（(]?含[）)]?)?(?:以上|以下|以内))"
+    r"|(?:项目|新增|追加|节约|安排|经费|资金|支出|预算|决算)[^。；，：:\n]{0,26}?(?<![\d.,，])(?P<a2>\d[\d,]*(?:\.\d+)?)万"
+    r"(?=\s*(?:出国经费|经费|政府采购|采购|资金|预算|决算|支出))"
+    r")"
+)
+_NON_MONETARY_BEFORE_RE = re.compile(
+    r"(?:人口|人数|人次|面积|平方米|平米|公顷|亩|馆藏|藏书|图书|件数|访问量|点击量|"
+    r"浏览量|阅读量|用户|观众|游客|学生|学员|病人|患者|病例|里程|公里|千米|吨|千瓦时|"
+    r"度电|立方米|册|份|条|项(?!目)|笔|次|(?<![个法])人(?!员|民))\S{0,8}$"
+)
+_MONETARY_HINT_RE = re.compile(
+    r"(?:支出|预算|决算|金额|经费|费用|收入|拨款|资金|资产|价值|单价|采购|总额|合计|节约|减少|增加|拨付|补助)"
+)
+_MISPLACED_WAN_RE = re.compile(
+    r"(?:金额|预算|决算|支出|收入|经费|费用)万\s*(?P<amount>\d[\d,]*(?:\.\d+)?)\s*元"
 )
 
 
@@ -710,13 +735,40 @@ class CMM011_AmountUnitWan(Rule):
                 # 页末“万”接下一页“元/人/件…”时属于跨页折行，不是漏“元”。
                 if match.end() == len(flat) and next_flat[:1] in {"元", "人", "件", "吨", "亩", "台", "辆", "次"}:
                     continue
+                before = flat[max(0, match.start() - 24):match.start()]
+                if _NON_MONETARY_BEFORE_RE.search(before) and not _MONETARY_HINT_RE.search(before):
+                    continue
                 start, end = flat_span(positions, match.start(), match.end())
                 literal = text[start:end].strip()
                 issues.append(issue_at(
                     self, f"金额单位漏写“元”字：“{literal}”，金额应以“万元”为单位。",
                     page, text, start, end, severity="warn", checklist_item="C-14",
                 ))
+            for match in _LONE_WAN_CONTEXT_RE.finditer(flat):
+                num_group = "a1" if match.group("a1") else "a2"
+                val_start = match.start(num_group)
+                val_end = match.end()
+                before = flat[max(0, val_start - 24):val_start]
+                if _NON_MONETARY_BEFORE_RE.search(before) and not _MONETARY_HINT_RE.search(before):
+                    continue
+                start, end = flat_span(positions, val_start, val_end)
+                literal = text[start:end].strip()
+                issues.append(issue_at(
+                    self, f"金额单位漏写“元”字：“{literal}”，金额应以“万元”为单位。",
+                    page, text, start, end, severity="warn", checklist_item="C-14",
+                ))
+            misplaced_spans: List[Tuple[int, int]] = []
+            for match in _MISPLACED_WAN_RE.finditer(flat):
+                misplaced_spans.append((match.start(), match.end()))
+                start, end = flat_span(positions, match.start(), match.end())
+                literal = text[start:end].strip()
+                issues.append(issue_at(
+                    self, f"金额单位位置错置：“{literal}”，应将“万”字置于“元”之前写作“{match.group('amount')}万元”。",
+                    page, text, start, end, severity="warn", checklist_item="C-14",
+                ))
             for match in _YUAN_AMOUNT_RE.finditer(flat):
+                if any(ms <= match.start() < me for ms, me in misplaced_spans):
+                    continue
                 before = flat[max(0, match.start() - 12):match.start()]
                 if re.search(r"[万亿千百]$", before) or _YUAN_RATE_CONTEXT_RE.search(before):
                     continue
@@ -763,8 +815,10 @@ class CMM011_AmountUnitWan(Rule):
                         self, f"金额缺少单位“万元”：“{literal}”，同段其余金额均以万元列示。",
                         page, text, start, end, severity="warn", checklist_item="C-14",
                     ))
-                # D0 RC-3b：金额语境词后的小数金额缺单位（同段有万元依据）
+                # D0 RC-3b：金额语境词后的小数金额或“0”缺单位（同段有万元依据）
                 for match in _AFTER_HEAD_AMOUNT_RE.finditer(chunk):
+                    if match.group(0).startswith(("延期", "追加", "压减", "调增", "调减")) and "." not in match.group("amount"):
+                        continue
                     before = chunk[max(0, match.start() - 14):match.start()]
                     if re.search(r"[万亿千百]$", before):
                         continue
@@ -778,7 +832,8 @@ class CMM011_AmountUnitWan(Rule):
                     # 由重复单位检查独立报出；同一处不能再追加一条“缺少万元”。
                     if re.match(
                         r"\s*(?:万万元|亿亿元|元元|万元万|元|万元|亿元|％|%"
-                        r"|万(?=\s*[，,。．.；;、：:！!？?）)\]】」』”\"’'（(《》〈〉]|$))",
+                        r"|万(?=\s*[，,。．.；;、：:！!？?）)\]】」』”\"’'（(《》〈〉]|$)"
+                        r"|辆|个|台|次|批|人|名|项|件|份)",
                         after,
                     ):
                         # “支出决算为 0.13 万（…”由 CMM-011 漏“元”检查
@@ -794,7 +849,7 @@ class CMM011_AmountUnitWan(Rule):
                         page, text, head_start, end, severity="warn", checklist_item="C-14",
                     ))
                 for match in _ZERO_YUAN_RE.finditer(chunk):
-                    before = chunk[max(0, match.start() - 18):match.start()]
+                    before = chunk[max(0, match.start() - 24):match.start()]
                     if not _ZERO_UNIT_BEFORE_RE.search(before):
                         continue
                     start, end = flat_span(positions, paragraph.start() + match.start(),

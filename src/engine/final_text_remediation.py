@@ -10,6 +10,9 @@ from src.services.fiscal_table_rules import ECONOMIC_CODES
 
 #: 全国经济分类规范名，仅用于识别“表行短名 + 费=规范名”的取数截断，不作为判错依据。
 _KNOWN_ECONOMIC_NAMES = frozenset(ECONOMIC_CODES.values())
+_KNOWN_ECONOMIC_KEYS = {normalize_text(name): name for name in _KNOWN_ECONOMIC_NAMES}
+_WRAPPED_ECON_CLASS_CELL = {"1\n30": "301", "2\n30": "302", "30\n1": "301", "30\n2": "302", "31\n0": "310"}
+_CELL_GLUE_PREFIX_RE = re.compile(r"^(?:护费|支出|费用|补助|保险缴费|缴费|费|用)")
 
 # 仅列主方案已经给出纠字依据的词形。候选词频不参与判定。
 _SUBJECT_VARIANTS = {
@@ -23,8 +26,10 @@ _SUBJECT_VARIANTS = {
     "维护费": "维修（护）费",
     "专业材料费": "专用材料费",
     "办公设备购置费": "办公设备购置",
+    "专用设备购置费": "专用设备购置",
     "职工基本医疗补助缴费": "职工基本医疗保险缴费",
 }
+_SUBJECT_VARIANT_KEYS = {normalize_text(k): v for k, v in _SUBJECT_VARIANTS.items()}
 # 费用/费也是规范名称的有机部分（“因公出国（境）费用”）；只在同段唯一
 # 候选时用于定位，逐字比对仍按原文报告差异。
 _SUFFIX = re.compile(r"(?:预算支出|决算支出|支出决算|支出|预算|决算|费用|费)$")
@@ -40,7 +45,7 @@ def _bind_stem(value):
         key = stripped
 _BASIC = re.compile(r"六、一般公共预算(?:财政拨款)?基本支出决算情况说明")
 _NEXT = re.compile(r"七、(?:财政拨款)?[“\"]?三公")
-_ENUM = re.compile(r"(?:主要包括|包括)[:：](?P<items>[^。；]{2,550})")
+_ENUM = re.compile(r"(?:主要包括|包括)[:：](?P<items>[^。；;]{2,1200})")
 _SEP = re.compile(r"[、,]|以及|和(?=其他)")
 _DEPT_NO_UNITS = re.compile(r"无所属(?:预算)?单位|无下属(?:预算)?单位|无纳入编报范围的下属单位")
 _CITATION = re.compile(r"《[^《》]{0,100}》")
@@ -89,6 +94,48 @@ def _vehicle_non_expenditure(doc, text, section, enum_start, term_start, table_r
     return blank, text.refs(*match.span(), "同期三公经费无支出说明", unique_context=True)
 
 
+def _economic_table_rows(row):
+    """在标准 table_code_rows 基础上补充 T6 双栏折行类码（1\\n30 -> 301）与粘连尾字清理。"""
+    from .checklist_content_rules import table_code_rows
+
+    entries = []
+    # 先跳过被“2\\n30 -> 230”等折行粘连导致的伪经济编码（合法经济类码仅 301/302/303/310）。
+    for code, segments, name in table_code_rows(row):
+        if code[:3] not in {"301", "302", "303", "310"}:
+            continue
+        entries.append((code, segments, name))
+    raw_cells = [str(c or "").strip() for c in row]
+    idx = 0
+    seen_codes = {c for c, _, _ in entries}
+    while idx < len(raw_cells):
+        raw = raw_cells[idx]
+        if raw in _WRAPPED_ECON_CLASS_CELL and idx + 2 < len(raw_cells):
+            cls_code = _WRAPPED_ECON_CLASS_CELL[raw]
+            sub = re.sub(r"\s+", "", raw_cells[idx + 1])
+            name = re.sub(r"\s+", "", raw_cells[idx + 2])
+            if re.fullmatch(r"\d{2}", sub) and name and re.search(r"[\u4e00-\u9fff]", name):
+                full_code = cls_code + sub
+                if full_code not in seen_codes:
+                    entries.append((full_code, [cls_code, sub], name))
+                    seen_codes.add(full_code)
+                    idx += 3
+                    continue
+        idx += 1
+    cleaned = []
+    for code, segments, name in entries:
+        # 双栏换行粘连了上一行尾字（如“护费其他交通费用”），去掉 1-3 字粘连前缀后精确匹配
+        # 全国规范经济分类名时，还原为真实规范名（保留编码与定位，不把粘连串当表名）。
+        norm = normalize_text(name)
+        if norm not in _KNOWN_ECONOMIC_KEYS:
+            m = _CELL_GLUE_PREFIX_RE.match(name)
+            if m:
+                rest = name[m.end():]
+                if normalize_text(rest) in _KNOWN_ECONOMIC_KEYS:
+                    name = rest
+        cleaned.append((code, segments, name))
+    return cleaned
+
+
 class N07_SubjectSpelling(Rule):
     code, severity = "N-07", "warn"
     desc = "决算原表同一科目名称逐字比对"
@@ -104,7 +151,7 @@ class N07_SubjectSpelling(Rule):
         for page, kind, title, _, table in usable_tables(doc):
             row_names = []
             for row in table:
-                entries = table_code_rows(row)
+                entries = _economic_table_rows(row) if kind == "economic" else table_code_rows(row)
                 if entries:
                     row_names.append("".join(name for _, _, name in entries))
                 for code, segments, name in entries:
@@ -120,21 +167,36 @@ class N07_SubjectSpelling(Rule):
                         truncated_economic.add(left)
         # 表内名称保留原文（含全角括号）；匹配键去掉括号/空格等排版差异。
         economic_keys = {normalize_text(name) for name in economic}
+        economic_by_key = {}
+        for name, srcs in economic.items():
+            key = normalize_text(name)
+            if key not in economic_by_key or len(srcs) == 1:
+                economic_by_key[key] = (name, srcs)
         known_economic_keys = {normalize_text(name) for name in _KNOWN_ECONOMIC_NAMES}
 
         issues = []
         for heading in _BASIC.finditer(text.compact):
             following = _NEXT.search(text.compact, heading.end())
-            end = min(following.start() if following else len(text.compact), heading.end() + 1600)
+            end = min(following.start() if following else len(text.compact), heading.end() + 2800)
             for clause in _ENUM.finditer(text.compact, heading.end(), end):
                 start = clause.start("items")
                 for part in [*_SEP.finditer(clause["items"]), None]:
                     stop = clause.start("items") + part.start() if part else clause.end("items")
                     term = text.compact[start:stop]
+                    # 2026-12-07：支持“办公费 253.35 万元”这类带金额枚举项，剥离尾部金额后仅框定科目名。
+                    amt_tail = re.match(
+                        r"^(?P<name>[\u4e00-\u9fff()（）]{2,35}?)(?=\d[\d,]*(?:\.\d+)?(?:亿元|万元|元)$)",
+                        term,
+                    )
+                    if amt_tail:
+                        term = amt_tail.group("name")
+                        term_stop = start + len(term)
+                    else:
+                        term_stop = stop
                     term_key = normalize_text(term)
                     if (term and term_key not in economic_keys
-                            and re.fullmatch(r"[\u4e00-\u9fff()]{2,35}", term)):
-                        expected = _SUBJECT_VARIANTS.get(term)
+                            and re.fullmatch(r"[\u4e00-\u9fff()（）]{2,35}", term)):
+                        expected = _SUBJECT_VARIANTS.get(term) or _SUBJECT_VARIANT_KEYS.get(term_key)
                         if expected is None and not term.endswith("等"):
                             stem = _bind_stem(term_key)
                             candidates = [
@@ -180,14 +242,19 @@ class N07_SubjectSpelling(Rule):
                                 near.append(candidate)
                             expected = near[0] if len(near) == 1 else None
                         sources = economic.get(expected) or {}
+                        expected_actual = expected
+                        if not sources and expected:
+                            pair = economic_by_key.get(normalize_text(expected))
+                            if pair:
+                                expected_actual, sources = pair
                         if len(sources) == 1:
                             (_, _, code), source = next(iter(sources.items()))
                             zero, narrative = (None, [])
-                            if expected == _VEHICLE_OPERATION:
+                            if expected_actual == _VEHICLE_OPERATION:
                                 zero, narrative = _vehicle_non_expenditure(
                                     doc, text, following, clause.start(), start, source, code,
                                 )
-                            issue = self._edit(text, start, stop, term, expected, source, zero, narrative)
+                            issue = self._edit(text, start, term_stop, term, expected_actual, source, zero, narrative)
                             if issue:
                                 issues.append(issue)
                     if part:
@@ -209,6 +276,49 @@ class N07_SubjectSpelling(Rule):
                             severity="low" if abs(len(invalid) - len(expected)) == 1 else None,
                             evidence_text=source["span"],
                         ))
+        # T1（收入支出决算总表）非零行出现“资源勘探信息等支出”（漏“工业”），而同材料
+        # 功能分类明细表（T3/T4/T5）同为“资源勘探工业信息等支出”时，仅针对有发生额的 T1 行报出表间名称差。
+        t1_ref_pool = mirrors.get("215", {}).get("资源勘探工业信息等支出") or {}
+        canon_ref = next(iter(t1_ref_pool.values()), None)
+        if canon_ref is None:
+            for p_idx, tables_on_page in enumerate(doc.page_tables or [], 1):
+                for table in tables_on_page or []:
+                    for row in table or []:
+                        for code, segs, name in table_code_rows(row):
+                            if code == "215" and normalize_text(name) == "资源勘探工业信息等支出":
+                                canon_ref = row_ref(doc, p_idx, segs, name)
+                                if canon_ref is not None:
+                                    break
+                        if canon_ref is not None:
+                            break
+                    if canon_ref is not None:
+                        break
+                if canon_ref is not None:
+                    break
+        if canon_ref is not None:
+            from .checklist_support import unique_quote
+            for p_idx, page_text in enumerate(doc.page_texts or [], 1):
+                head = compact("\n".join(str(page_text or "").splitlines()[:4]))
+                if "收入支出决算总表" not in head:
+                    continue
+                offset = 0
+                for line in str(page_text or "").splitlines(keepends=True):
+                    line_s, offset = offset, offset + len(line)
+                    cl = compact(line)
+                    if "资源勘探信息等支出" in cl and "资源勘探工业信息等支出" not in cl:
+                        m_val = re.search(r"资源勘探信息等支出([\d,.]+)", cl)
+                        if m_val and re.search(r"[1-9]", m_val.group(1)):
+                            t1_span = unique_quote(page_text, line_s, line_s + len(line.rstrip("\r\n"))) or line.strip()
+                            t1_ref = {"page": p_idx, "span": t1_span, "role": "原表对应行", "table": "收入支出决算总表"}
+                            issues.append(self._issue(
+                                f"《收入支出决算总表》科目名称写为“资源勘探信息等支出”，第{canon_ref['page']}页同科目215为“资源勘探工业信息等支出”（漏“工业”二字）。",
+                                {"page": p_idx, "table": "收入支出决算总表", "subject_code": "215",
+                                 "table_refs": [t1_ref, canon_ref], "remediation_rule_version": VERSION,
+                                 "remediation_edit": {"original": "资源勘探信息等支出", "replacement": "资源勘探工业信息等支出", "kind": "subject"}},
+                                severity="warn",
+                                evidence_text=t1_span,
+                            ))
+        issues.extend(_sec89_fund_name_issues(self, doc, VERSION))
         return issues
 
     def _edit(self, text, start, stop, term, expected, ref, zero, narrative):
@@ -232,6 +342,194 @@ class N07_SubjectSpelling(Rule):
         if issue and _bind_stem(term) == _bind_stem(expected):
             issue.severity = "low"
         return issue
+
+
+def _sec89_fund_name_issues(rule, doc, version):
+    """补充核对说明八/九（基金/国资决算）表文科目名称差异，避免与 V33-TXT-FUND-DETAIL 重复。
+
+    - 后缀少/多字（如“土地出让业务”vs“土地出让业务支出”）：V33-TXT-FUND-DETAIL 按
+      _txt_fund_name_key 归一豁免以保金额比对，此处固定按 low 报出。
+    - 非后缀差异：仅当对应基金/国资表存在解析失败或缺列导致 V33-TXT-FUND-DETAIL 无法
+      完成核对时，退回原始 page_tables 补报（仍要求 3 级中至少 2 级唯一锚定）。
+    """
+    if not getattr(doc, "page_texts", None) or not getattr(doc, "page_tables", None):
+        return []
+    from .checklist_content_rules import table_code_rows
+    from .checklist_support import unique_quote
+    from .final_remediation_rules import row_ref, usable_tables
+    from .rules_v33 import (
+        _LEADING_FUNC_CODE_RE,
+        _TXT_FUND_BREAKDOWN_RE,
+        _TXT_FUND_DASH_REFUSE,
+        _TXT_FUND_SCOPES,
+        _ensure_parsed_tables,
+        _txt_fund_body_without_page_footers,
+        _txt_fund_item_occurrences,
+        _txt_fund_merged_pages,
+        _txt_fund_name_key,
+        _txt_fund_norm,
+        _txt_fund_page_for,
+        _txt_fund_section,
+        _txt_fund_table_columns,
+        _txt_fund_tables_by_alias,
+    )
+
+    _ensure_parsed_tables(doc)
+    merged, offsets = _txt_fund_merged_pages(doc)
+    usable_pages = {"gov_fund": set(), "state_capital": set()}
+    for page, kind, title, _, _ in usable_tables(doc):
+        if kind != "functional":
+            continue
+        if "政府性基金" in title:
+            usable_pages["gov_fund"].add(page)
+        elif "国有资本经营" in title:
+            usable_pages["state_capital"].add(page)
+
+    issues = []
+    seen = set()
+    for scope_key, scope_label, table_title, aliases, section_keywords in _TXT_FUND_SCOPES:
+        section = _txt_fund_section(merged, offsets, section_keywords)
+        if section is None:
+            continue
+        matched = _txt_fund_tables_by_alias(doc, aliases)
+        v33_can_check = (
+            len(matched) == 1
+            and not list(getattr(matched[0], "parse_errors", None) or [])
+            and _txt_fund_table_columns(matched[0])[0] is not None
+        )
+        pages_for_scope = set(usable_pages[scope_key])
+        if len(matched) == 1 and getattr(matched[0], "page_span", None):
+            p_lo, p_hi = matched[0].page_span
+            if p_lo and p_hi and p_hi >= p_lo:
+                pages_for_scope.update(range(int(p_lo), int(p_hi) + 1))
+        if not pages_for_scope:
+            continue
+
+        raw_nodes = {}  # code -> (name, ref)
+        raw_items_7 = []  # [(c3, c5, c7)]
+        for p_idx in sorted(pages_for_scope):
+            if p_idx < 1 or p_idx > len(doc.page_tables or []):
+                continue
+            for table in doc.page_tables[p_idx - 1] or []:
+                for row in table or []:
+                    for code, segs, name in table_code_rows(row):
+                        clean_name = re.sub(r"\s+", "", str(name or ""))
+                        if not clean_name or code not in (code if len(code) in (3, 5, 7) else ""):
+                            continue
+                        ref = row_ref(doc, p_idx, segs, clean_name)
+                        if ref is None:
+                            ref = {"page": p_idx, "span": f"{code} {clean_name}", "role": "表格", "table": table_title}
+                        raw_nodes.setdefault(code, (clean_name, ref))
+                        if len(code) == 7:
+                            raw_items_7.append((code[:3], code[:5], code))
+        if not raw_items_7:
+            continue
+
+        binding_body = _txt_fund_body_without_page_footers(doc, section, offsets)
+        markers = [m.start() for m in _TXT_FUND_BREAKDOWN_RE.finditer(binding_body)]
+        if not markers:
+            continue
+        breakdown_start = markers[0]
+        for occ in _txt_fund_item_occurrences(binding_body):
+            if occ["start"] < breakdown_start:
+                continue
+            m = occ["match"]
+            klass = _LEADING_FUNC_CODE_RE.sub("", _txt_fund_norm(m.group("klass")))
+            kuan = _LEADING_FUNC_CODE_RE.sub("", _txt_fund_norm(m.group("kuan")))
+            xiang = _LEADING_FUNC_CODE_RE.sub("", _txt_fund_norm(m.group("xiang")))
+            if not klass or not kuan or not xiang or klass in _TXT_FUND_DASH_REFUSE:
+                continue
+
+            abs_start = section["body_start"] + occ["start"]
+            nar_page = _txt_fund_page_for(offsets, abs_start)
+            p_start = offsets[nar_page - 1]
+            p_end = (offsets[nar_page] - 1) if nar_page < len(offsets) else len(merged)
+            page_text = str(doc.page_texts[nar_page - 1] or "")
+            raw_slice = re.sub(r"\s+", "", m.group(0))[:80]
+            local_l = max(0, abs_start - p_start)
+            local_r = min(len(page_text), local_l + min(len(m.group(0)), 140))
+            nar_span = unique_quote(page_text, local_l, local_r, max_len=240) or page_text[local_l:local_r].strip() or raw_slice
+            nar_ref = {"role": "情况说明", "section": section["title"], "page": nar_page, "span": nar_span}
+
+            # 精确三级骨架定位（允许规范后缀差）：检查仅后缀不同的级别
+            key_hits = [
+                (c3, c5, c7) for c3, c5, c7 in raw_items_7
+                if c3 in raw_nodes and c5 in raw_nodes and c7 in raw_nodes
+                and _txt_fund_name_key(raw_nodes[c3][0]) == _txt_fund_name_key(klass)
+                and _txt_fund_name_key(raw_nodes[c5][0]) == _txt_fund_name_key(kuan)
+                and _txt_fund_name_key(raw_nodes[c7][0]) == _txt_fund_name_key(xiang)
+            ]
+            if len(key_hits) == 1:
+                c3, c5, c7 = key_hits[0]
+                for lvl_label, nar_v, node_code in (("类", klass, c3), ("款", kuan, c5), ("项", xiang, c7)):
+                    tbl_v, tbl_ref = raw_nodes[node_code]
+                    if _txt_fund_norm(nar_v) == _txt_fund_norm(tbl_v):
+                        continue
+                    dedup = (node_code, nar_page, _txt_fund_norm(nar_v))
+                    if dedup in seen:
+                        continue
+                    seen.add(dedup)
+                    issues.append(rule._issue(
+                        f"{scope_label}：说明{lvl_label}级科目名称写为“{nar_v}”，"
+                        f"第{tbl_ref['page']}页原表对应科目{node_code}为“{tbl_v}”（名称多/少“支出”等字）。",
+                        {"page": nar_page, "pages": sorted({nar_page, tbl_ref["page"]}),
+                         "table": table_title, "subject_code": node_code, "name_kind": "suffix_diff",
+                         "table_refs": [nar_ref, tbl_ref], "remediation_rule_version": version,
+                         "remediation_edit": {"original": nar_v, "replacement": tbl_v, "kind": "subject"}},
+                        severity="low", evidence_text=nar_span,
+                    ))
+                continue
+
+            # 仅当 V33-TXT-FUND-DETAIL 因表解析异常无法比对时，按 2-of-3 唯一锚定补报非后缀差
+            if v33_can_check:
+                continue
+            for lvl_label, match_mode in (("类", "kuan_xiang"), ("款", "klass_xiang"), ("项", "klass_kuan")):
+                if match_mode == "kuan_xiang":
+                    cands = [
+                        (c3, c5, c7) for c3, c5, c7 in raw_items_7
+                        if c3 in raw_nodes and c5 in raw_nodes and c7 in raw_nodes
+                        and _txt_fund_name_key(raw_nodes[c5][0]) == _txt_fund_name_key(kuan)
+                        and _txt_fund_name_key(raw_nodes[c7][0]) == _txt_fund_name_key(xiang)
+                        and _txt_fund_name_key(raw_nodes[c3][0]) != _txt_fund_name_key(klass)
+                    ]
+                    nar_v, idx_pick = klass, 0
+                elif match_mode == "klass_xiang":
+                    cands = [
+                        (c3, c5, c7) for c3, c5, c7 in raw_items_7
+                        if c3 in raw_nodes and c5 in raw_nodes and c7 in raw_nodes
+                        and _txt_fund_name_key(raw_nodes[c3][0]) == _txt_fund_name_key(klass)
+                        and _txt_fund_name_key(raw_nodes[c7][0]) == _txt_fund_name_key(xiang)
+                        and _txt_fund_name_key(raw_nodes[c5][0]) != _txt_fund_name_key(kuan)
+                    ]
+                    nar_v, idx_pick = kuan, 1
+                else:
+                    cands = [
+                        (c3, c5, c7) for c3, c5, c7 in raw_items_7
+                        if c3 in raw_nodes and c5 in raw_nodes and c7 in raw_nodes
+                        and _txt_fund_name_key(raw_nodes[c3][0]) == _txt_fund_name_key(klass)
+                        and _txt_fund_name_key(raw_nodes[c5][0]) == _txt_fund_name_key(kuan)
+                        and _txt_fund_name_key(raw_nodes[c7][0]) != _txt_fund_name_key(xiang)
+                    ]
+                    nar_v, idx_pick = xiang, 2
+                if len(cands) != 1:
+                    continue
+                node_code = cands[0][idx_pick]
+                tbl_v, tbl_ref = raw_nodes[node_code]
+                dedup = (node_code, nar_page, _txt_fund_norm(nar_v))
+                if dedup in seen:
+                    continue
+                seen.add(dedup)
+                issues.append(rule._issue(
+                    f"{scope_label}：说明{lvl_label}级科目名称与原表不一致（{node_code}）："
+                    f"表格“{tbl_v}”，说明“{nar_v}”。",
+                    {"page": nar_page, "pages": sorted({nar_page, tbl_ref["page"]}),
+                     "table": table_title, "subject_code": node_code,
+                     "table_refs": [nar_ref, tbl_ref], "remediation_rule_version": version,
+                     "remediation_edit": {"original": nar_v, "replacement": tbl_v, "kind": "subject"}},
+                    severity="warn", evidence_text=nar_span,
+                ))
+                break
+    return issues
 
 
 _FIXED = (

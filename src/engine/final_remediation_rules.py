@@ -113,6 +113,40 @@ def row_ref(doc, page, segments, name, *, raw_value=None):
     hits = list(re.finditer(code_pattern + escaped, original))
     if len(hits) == 1:
         begin, end = hits[0].span()
+    elif not hits and segments and raw_value is None:
+        # 2026-12-07：双栏表单元格折行时（如 e65197ed P13“因公出国（境）\n费用”被夹到编码行上下，
+        # 或 403b070d P21 类码折行），在编码所在行 ±1 行窗口内检查能否唯一拼出完整 name。
+        offsets = list(re.finditer(r"[^\n]+", original))
+        candidates = []
+        sub_code_pattern = code_pattern
+        code_lines = [idx for idx, ln in enumerate(offsets) if re.search(sub_code_pattern, ln[0])]
+        if not code_lines and len(segments) >= 2 and re.fullmatch(r"\d{2}", segments[-1]):
+            tail_re = r"(?<!\d)" + re.escape(segments[-1]) + r"\s*" + r"\s*".join(map(re.escape, name[:2]))
+            code_lines = [idx for idx, ln in enumerate(offsets) if re.search(tail_re, ln[0])]
+        for idx in code_lines:
+            win_lo = max(0, idx - 1)
+            win_hi = min(len(offsets), idx + 2)
+            win_text = compact("\n".join(offsets[k][0] for k in range(win_lo, win_hi)))
+            if name in win_text:
+                candidates.append((offsets[win_lo].start(), offsets[win_hi - 1].end()))
+                continue
+            # 另一栏文字插在两行折行之间时（左栏在中间，右栏头部在上一行末尾、尾部在下一行末尾）：
+            # 要求 name 可拆为 ≥2 字非空前缀与非空后缀，前缀在 idx-1/idx 行、后缀在 idx/idx+1 行。
+            matched_split = False
+            for cut in range(2, len(name) - 1):
+                head_part, tail_part = name[:cut], name[cut:]
+                row_head = [k for k in range(win_lo, idx + 1) if head_part in compact(offsets[k][0])]
+                row_tail = [k for k in range(idx, win_hi) if tail_part in compact(offsets[k][0])]
+                if row_head and row_tail and row_head[-1] <= row_tail[0]:
+                    s_idx, e_idx = row_head[-1], row_tail[0]
+                    candidates.append((offsets[s_idx].start(), offsets[e_idx].end()))
+                    matched_split = True
+                    break
+            if matched_split:
+                continue
+        if len(candidates) != 1:
+            return None
+        begin, end = candidates[0]
     elif not hits and segments and raw_value is not None:
         # 三行中的名称头、名称尾与中间的编码/金额必须共同还原同一个表格行。
         offsets = list(re.finditer(r"[^\n]+", original))
