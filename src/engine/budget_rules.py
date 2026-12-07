@@ -3602,10 +3602,13 @@ class BUD107_TextTableConsistency(Rule):
         owner_aliases = _document_org_aliases(all_text, primary_org, report_year)
 
         def extract_for_subject(patterns: Sequence[str], **kwargs: Any):
+            # 空表分支可用认证到的 fiscal_year 覆盖弱推断，避免把本年金额
+            # 当成“上年/历史口径”排除后漏掉正文正数。
+            year = kwargs.pop("year", report_year)
             return _extract_text_strict_by_patterns_for_year(
                 all_text,
                 patterns,
-                report_year,
+                year,
                 default_unit="万元",
                 excluded_org_names=other_org_names,
                 owner_aliases=owner_aliases,
@@ -3822,28 +3825,37 @@ class BUD107_TextTableConsistency(Rule):
             # 空表说明证实表侧金额为 0，但正文仍可能残留上年/他项正数：
             # 逐项提取正文并与 0 比对，正文未提或明示零时才记不适用/通过。
             _terms, empty_sources = t9_empty_proof
-            t9_page = int(empty_sources[0].get("page") or 0) or None if empty_sources else None
+            # 空表认证已把 fiscal_year 与原件网格绑定，正文取数沿用同一口径。
+            certified_year = getattr(fact_ctx, "fiscal_year", None) or report_year
+            if empty_sources:
+                try:
+                    t9_page = int(empty_sources[0].get("page") or 0) or None
+                except (TypeError, ValueError):
+                    t9_page = None
             from .three_public_zero import explicit_zero_fields
 
             zero_fields = explicit_zero_fields(all_text)
             text_values: Dict[str, Any] = {}
-            text_notes: Dict[str, List[str]] = {}
-            text_values["total"], text_notes["total"] = extract_for_subject(
+            text_values["total"] = extract_for_subject(
                 [r"三公”?\s*经费预算数(?:为)?\s*([0-9,]+(?:\.[0-9]+)?)\s*万元"],
                 forbidden_tokens=_STAGE_FORBIDDEN_TOKENS,
-            )
-            text_values["abroad"], text_notes["abroad"] = extract_for_subject(
+                year=certified_year,
+            )[0]
+            text_values["abroad"] = extract_for_subject(
                 [r"因公出国（?境）?费\s*([0-9,]+(?:\.[0-9]+)?)\s*万元"],
                 forbidden_tokens=_STAGE_FORBIDDEN_TOKENS,
-            )
-            text_values["reception"], text_notes["reception"] = extract_for_subject(
+                year=certified_year,
+            )[0]
+            text_values["reception"] = extract_for_subject(
                 [r"公务接待费\s*([0-9,]+(?:\.[0-9]+)?)\s*万元"],
                 forbidden_tokens=_STAGE_FORBIDDEN_TOKENS,
-            )
-            text_values["org_run"], text_notes["org_run"] = extract_for_subject(
+                year=certified_year,
+            )[0]
+            text_values["org_run"] = extract_for_subject(
                 [r"机关运行经费预算(?:为)?\s*([0-9,]+(?:\.[0-9]+)?)\s*万元"],
                 forbidden_tokens=_STAGE_FORBIDDEN_TOKENS,
-            )
+                year=certified_year,
+            )[0]
             for key, label in (
                 ("total", "三公合计"),
                 ("abroad", "因公出国费"),
@@ -3859,7 +3871,7 @@ class BUD107_TextTableConsistency(Rule):
                         formula=f"text.{label}预算数 == table.T9.{label} (万元)",
                         status="not_applicable",
                         incomplete_reason=(
-                            "原表明确无三公经费和机关运行经费预算，正文未写该项金额"
+                            "原表明确无三公经费和机关运行经费预算，正文未写该项金额或金额无法唯一确认"
                         ),
                         tolerance=_portable_amount_tolerance(),
                     )

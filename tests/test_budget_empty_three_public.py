@@ -167,6 +167,17 @@ def test_bud107_reports_nonzero_org_run_against_certified_empty_t9():
     assert any("机关运行经费" in message and "不一致" in message for message in messages)
 
 
+def test_bud107_reports_nonzero_total_against_certified_empty_t9():
+    doc = _budget_empty_t9()
+    doc.page_texts[1] = doc.page_texts[1].replace(
+        "“三公”经费预算数为0.00万元", "“三公”经费预算数为3.00万元"
+    )
+    with pytest.raises(RuleDeferred) as exc:
+        BUD107_TextTableConsistency().apply(doc)
+    messages = [str(getattr(issue, "message", "")) for issue in exc.value.partial_issues]
+    assert any("三公合计" in message and "不一致" in message for message in messages)
+
+
 def test_cmm001_compares_zero_narrative_against_certified_empty_table():
     doc = _budget_empty_t9()
     assert CMM001_ThreePublicNarrativeConsistency().apply(doc) == []
