@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -71,10 +72,11 @@ def _budget_empty_t9(*, report_kind: str = "budget", note: str = NOTE, headers: 
         [], 'a' * 64, 'run', org_name='甲局', fiscal_year=2024,
         report_kind=report_kind,
     )
+    page_tables: list[list[list[Any]]] = [[rows], [[]]]
     doc = build_document(
         'native.pdf',
         [f"单位“三公”经费和机关运行经费预算表\n{note}", NARRATIVE],
-        [[rows], [[]]],
+        page_tables,
         0,
     )
     doc.report_kind = 'budget'
