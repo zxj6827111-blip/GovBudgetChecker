@@ -80,6 +80,30 @@ def test_incomplete_suppression_basis_never_deletes_failure():
     assert getattr(doc, "delivery_suppression_ledger", []) == []
 
 
+def test_missing_location_values_do_not_break_ordering():
+    """定位缺失只能影响排序，不能中断整份材料的规则回执。
+
+    2026-12-07 两份市级决算（上海市人社局、长三角医疗器械审评检查分中心）
+    均在显式 ``page=None`` 处触发 None/int 比较异常。缺失/非法定位统一排
+    最后，且不得回写原始 location（复核台据此识别“未定位”）。
+    """
+    doc = _doc()
+    no_page = SimpleNamespace(rule="V33-900", message="无页码告警", desc=None,
+                              location={"page": None, "pos": None})
+    missing = SimpleNamespace(rule="V33-901", message="缺键告警", desc=None, location={})
+    text_page = SimpleNamespace(rule="V33-902", message="文本页码", desc=None,
+                                location={"page": "3", "pos": "5"})
+    first = _issue("V33-903", "首页告警", page=1, pos=10)
+
+    out = order_and_number_issues(doc, [no_page, first, missing, text_page])
+
+    assert len(out) == 4, "定位异常不得丢弃任何告警"
+    assert [item.rule for item in out] == ["V33-903", "V33-902", "V33-900", "V33-901"]
+    assert no_page.location == {"page": None, "pos": None}
+    assert missing.location == {}
+    assert text_page.location == {"page": "3", "pos": "5"}
+
+
 def test_suppression_ledger_reaches_canonical_report_export():
     """R2-06：抑制台账进入标准报告导出（JSON 读回可对账）。"""
     from src.schemas.review_report import build_review_report

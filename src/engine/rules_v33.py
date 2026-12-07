@@ -83,6 +83,24 @@ def apply_delivery_suppressions(doc, issues):
     return kept
 
 
+def _sortable_location_int(value, default: int) -> int:
+    """把定位字段转成可比较整数；None/缺键/非法值回退默认值。
+
+    只影响排序键，不回写 ``Issue.location``——无页码告警的原始定位状态
+    （缺键或显式 None）必须原样保留，供复核台区分“未定位”和“第 0 页”。
+    """
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        if isinstance(value, str):
+            value = value.strip()
+            if not value:
+                return default
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def order_and_number_issues(doc, issues):
     """按 (page, pos) 排序，并把 message 前面加上 "一、二、三…"
 
@@ -93,12 +111,19 @@ def order_and_number_issues(doc, issues):
 
     R2-06：抑制判定收敛到 ``apply_delivery_suppressions``，双模式入口
     使用同一函数；依据不完整一律交付。
+
+    2026-12-07：定位缺失（显式 None/空串/非数值）只能影响排序位置，不能
+    让整份材料的规则回执失败。无页码告警统一排最后，原始 location 不改写。
     """
     filtered_issues = apply_delivery_suppressions(doc, issues)
 
     def sort_key(it):
-        p = it.location.get("page", 10**9)   # 没页码的排在最后
-        s = it.location.get("pos", 0)        # 没 pos 的当 0 处理
+        location = getattr(it, "location", None)
+        if not isinstance(location, dict):
+            location = {}
+        # 没页码的排在最后；没 pos 的当 0 处理。只转排序键，不改原始定位。
+        p = _sortable_location_int(location.get("page"), 10**9)
+        s = _sortable_location_int(location.get("pos"), 0)
         return (p, s)
 
     sorted_issues = sorted(filtered_issues, key=sort_key)

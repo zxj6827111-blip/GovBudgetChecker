@@ -59,6 +59,44 @@ def test_missing_unit_negative_controls():
         "合计1,000.00万元；自然资源海洋气象等支出623.91万元，占0.57%。")))
 
 
+def test_lone_wan_missing_yuan_detected_at_punctuation():
+    """司法干部学校 P21：“0.08 万（含外宾接待支出 0 万元）”只缺“元”。"""
+    issues = _issues("国内公务接待支出 0.08 万（含外宾接待支出 0 万元）。")
+    hits = [issue for issue in issues if "漏写“元”" in issue.message]
+    assert len(hits) == 1
+    assert "0.08 万" in hits[0].message
+    assert "0 万元" not in hits[0].message
+    assert hits[0].location["checklist_item"] == "C-14"
+
+
+def test_lone_wan_negative_controls():
+    # 完整单位、计数单位、合法以元计价均不报。
+    for text in (
+        "公务接待支出 0.08 万元（含外宾接待支出 0 万元）。",
+        "全年接待 3 万人次，支出 10.00 万元。",
+        "采购设备 5 万件，支出 100.00 万元。",
+        "单价 500 元，合计 10.00 万元。",
+    ):
+        messages = _messages(_issues(text))
+        assert not any("漏写“元”" in message for message in messages), text
+
+
+def test_lone_wan_does_not_duplicate_after_head_missing_unit():
+    # “支出决算为 0.13 万”只报一条漏“元”，不再叠加“缺少单位”。
+    issues = _issues("年初预算为 0.20 万元，支出决算为 0.13 万。")
+    assert not any("缺少单位" in issue.message for issue in issues)
+    assert sum("漏写“元”" in issue.message for issue in issues) == 1
+
+
+def test_lone_wan_page_split_is_not_missing_yuan():
+    # “万”在页末、“元”在下一页页首，属于跨页折行。
+    issues = _issues("", pages=[
+        "国内公务接待支出 0.08 万",
+        "元（含外宾接待支出 0 万元）。",
+    ])
+    assert not any("漏写“元”" in issue.message for issue in issues)
+
+
 def test_zero_value_negative_when_no_wan_context():
     assert not any("零值金额单位" in m for m in _messages(_issues(
         "年初预算为0 元，本年无此支出。")))

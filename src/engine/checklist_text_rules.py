@@ -673,6 +673,14 @@ _DUPLICATED_UNIT_RE = re.compile(
     r"(\d[\d,]*(?:\.\d+)?)\s*(万万元|亿亿元|元元|万元万)"
 )
 
+# 2026-12-07：金额后只写“万”再接标点（司法干部学校 P21“国内公务接待支出
+# 0.08 万（含外宾接待支出 0 万元）”）。只认“万”后紧跟标点或句末；完整
+# “万元/万人/万件/万吨”等不在此列。跨页把“元”切到下一页时另行排除。
+_LONE_WAN_RE = re.compile(
+    r"(?<![\d.,，])(?P<amount>\d[\d,]*(?:\.\d+)?)万"
+    r"(?=\s*(?:[，,。．.；;、：:！!？?）)\]】」』”\"’'（(《》〈〉]|$))"
+)
+
 
 class CMM011_AmountUnitWan(Rule):
     code, severity = "CMM-011", "warn"
@@ -696,6 +704,16 @@ class CMM011_AmountUnitWan(Rule):
                 literal = text[start:end].strip()
                 issues.append(issue_at(
                     self, f"金额单位书写有误（重复单位）：“{literal}”，请核对并修正原文单位。",
+                    page, text, start, end, severity="warn", checklist_item="C-14",
+                ))
+            for match in _LONE_WAN_RE.finditer(flat):
+                # 页末“万”接下一页“元/人/件…”时属于跨页折行，不是漏“元”。
+                if match.end() == len(flat) and next_flat[:1] in {"元", "人", "件", "吨", "亩", "台", "辆", "次"}:
+                    continue
+                start, end = flat_span(positions, match.start(), match.end())
+                literal = text[start:end].strip()
+                issues.append(issue_at(
+                    self, f"金额单位漏写“元”字：“{literal}”，金额应以“万元”为单位。",
                     page, text, start, end, severity="warn", checklist_item="C-14",
                 ))
             for match in _YUAN_AMOUNT_RE.finditer(flat):
@@ -758,7 +776,13 @@ class CMM011_AmountUnitWan(Rule):
                         after = flat[abs_end:abs_end + 8]
                     # 2026-11-16：后接“万万元/元元”等重复单位时，缺单位问题
                     # 由重复单位检查独立报出；同一处不能再追加一条“缺少万元”。
-                    if re.match(r"\s*(?:万万元|亿亿元|元元|万元万|元|万元|亿元|％|%)", after):
+                    if re.match(
+                        r"\s*(?:万万元|亿亿元|元元|万元万|元|万元|亿元|％|%"
+                        r"|万(?=\s*[，,。．.；;、：:！!？?）)\]】」』”\"’'（(《》〈〉]|$))",
+                        after,
+                    ):
+                        # “支出决算为 0.13 万（…”由 CMM-011 漏“元”检查
+                        # 精确指向“0.13 万”，此处不再重复报“缺单位”。
                         continue
                     # 引文含金额语境词起点，能说明是哪个槽位漏了万元
                     head_start, end = flat_span(positions,
