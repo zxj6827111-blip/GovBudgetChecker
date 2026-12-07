@@ -23,6 +23,9 @@ x-app-env: &app-env
   GBC_TEMPLATE_STORAGE: ${GBC_TEMPLATE_STORAGE:-/app/uploads/.templates}
   GBC_TEMPLATE_EXPORT: ${GBC_TEMPLATE_EXPORT:-}
   GBC_TEMPLATE_EXPORT_SHA256: ${GBC_TEMPLATE_EXPORT_SHA256:-}
+  # 决算共同发现归组默认关闭；显式置 1 才在新分析后自动生成映射。
+  # 关闭开关只停新分析归组，存量已发布映射与既有决定仍有效。
+  GBC_REVIEW_SOURCE_GROUPING: ${GBC_REVIEW_SOURCE_GROUPING:-}
   DOCUMENT_STORAGE_BACKEND: filesystem
   RULES_FILE: /app/rules/v3_3.yaml
   GOVBUDGET_AUTH_ENABLED: "true"
@@ -123,6 +126,8 @@ services:
     environment:
       BACKEND_URL: http://backend:8000
       GOVBUDGET_API_KEY: ${GOVBUDGET_API_KEY:?Set GOVBUDGET_API_KEY in .env}
+      # 轻详情默认按需选择；显式置 full 时 Next 运行时强制完整视图（回退用）。
+      GBC_REVIEW_DETAIL_VIEW: ${GBC_REVIEW_DETAIL_VIEW:-}
     depends_on:
       backend:
         condition: service_healthy

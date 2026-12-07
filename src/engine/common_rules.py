@@ -931,6 +931,10 @@ class CMM001_ThreePublicNarrativeConsistency(Rule):
         }
         check_keys = tuple(labels)
 
+        from .native_no_activity import budget_empty_three_public_evidence
+
+        empty_proof = budget_empty_three_public_evidence(doc) if is_budget else None
+
         def _record_missing_relations(reason: str) -> None:
             for key, label in labels.items():
                 _append_relation_receipt(
@@ -982,21 +986,27 @@ class CMM001_ThreePublicNarrativeConsistency(Rule):
             )
 
         fact_ctx = getattr(doc, "fact_context", None)
-        table_page, table_values = _find_three_public_table(doc)
-        if table_values is None:
-            if is_budget and fact_ctx is not None:
-                # 事实表可独立提供带身份的操作数；部分原生/表格解析失败时
-                # 继续事实检查，剩余缺项仍以 insufficient_data 留痕。
-                table_values = {
-                    key: None for key in ("total", "abroad", "reception", "car_total", "car_buy", "car_run")
-                }
-            else:
-                _record_missing_relations("三公表缺失或没有可解析数值")
-                raise RuleDeferred(
-                    self.code,
-                    detail="未定位到三公经费表格数值",
-                    unresolved_reasons=["未定位到三公经费表格数值"],
-                )
+        if empty_proof is not None:
+            # 空表说明已证实 T9 无金额：表侧六个操作数按 0 参与比对，
+            # 不再把“原件空白”误报成分项未披露。
+            table_page = empty_proof[1][0].get('page') if empty_proof[1] else None
+            table_values = {key: 0.0 for key in labels}
+        else:
+            table_page, table_values = _find_three_public_table(doc)
+            if table_values is None:
+                if is_budget and fact_ctx is not None:
+                    # 事实表可独立提供带身份的操作数；部分原生/表格解析失败时
+                    # 继续事实检查，剩余缺项仍以 insufficient_data 留痕。
+                    table_values = {
+                        key: None for key in ("total", "abroad", "reception", "car_total", "car_buy", "car_run")
+                    }
+                else:
+                    _record_missing_relations("三公表缺失或没有可解析数值")
+                    raise RuleDeferred(
+                        self.code,
+                        detail="未定位到三公经费表格数值",
+                        unresolved_reasons=["未定位到三公经费表格数值"],
+                    )
 
         # 预算路径也优先消费同一批财政事实。事实已存在但被识别风险阻断时
         # 不能回退到旧表格解析值，避免风险值被旧路径“洗成”确定结果。
@@ -1004,7 +1014,7 @@ class CMM001_ThreePublicNarrativeConsistency(Rule):
         fact_evidence_ids_by_key: Dict[str, List[str]] = {}
         fact_blocked: List[str] = []
         fact_blocked_by_key: Dict[str, str] = {}
-        if fact_ctx is not None and _infer_report_kind(doc) == "budget":
+        if fact_ctx is not None and _infer_report_kind(doc) == "budget" and empty_proof is None:
             from src.engine.fact_context import resolve_operand
 
             fact_subjects = {
