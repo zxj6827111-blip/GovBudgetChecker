@@ -313,20 +313,20 @@ test.describe("Queue page (Task 8.1)", () => {
   });
 
   // -------------------------------------------------------------------------
-  // 修复 B：审核工作台入口。此前 /review?job= 在 UI 上完全不可达（只能手敲
-  // URL），本用例验证处理队列页的入口存在且只对已分析出结果的任务开放。
+  // 修复 B：审核入口。新版复核工作台已下线，入口统一指向旧版任务页
+  // /task/<job>，本用例验证处理队列页的入口存在且只对已分析出结果的任务开放。
   // -------------------------------------------------------------------------
-  test("REGRESSION (fix B): review entry links finished jobs to /review and disables running/failed ones with a reason", async ({
+  test("REGRESSION (fix B): review entry links finished jobs to /task and disables running/failed ones with a reason", async ({
     page,
   }) => {
     await page.context().addCookies([sessionCookie]);
     await installQueueMocks(page, BASE_JOBS);
     await page.goto("/queue");
 
-    // 已分析出结果（review_required）的任务：可点链接，指向 /review?job=
+    // 已分析出结果（review_required）的任务：可点链接，指向旧版任务页
     const reviewEntry = page.getByTestId("gbc-workbench-queue-review-job-review");
     await expect(reviewEntry).toBeVisible();
-    await expect(reviewEntry).toHaveAttribute("href", /\/review\?job=job-review/);
+    await expect(reviewEntry).toHaveAttribute("href", /\/task\/job-review/);
 
     // 还在跑的任务：禁用按钮（不是链接），并说明原因
     const analyzingEntry = page.getByTestId("gbc-workbench-queue-review-job-analyzing-1");

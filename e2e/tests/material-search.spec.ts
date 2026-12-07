@@ -183,7 +183,7 @@ test("Ctrl+K opens the search panel on any workspace page and Escape closes it",
   await expect(page.getByTestId("gbc-global-search-trigger")).toBeFocused();
 
   // 另一个 workspace 页面同样有效
-  await page.goto("/workbench");
+  await page.goto("/upload");
   // 新页面要等组件挂载完（快捷键监听在 effect 里注册），否则按键会丢。
   await expect(page.getByTestId("gbc-global-search-trigger")).toBeVisible();
   await page.waitForLoadState("networkidle");
@@ -194,7 +194,7 @@ test("Ctrl+K opens the search panel on any workspace page and Escape closes it",
 test("Meta+K opens the panel too (macOS behaviour)", async ({ page }) => {
   await page.context().addCookies([sessionCookie]);
   await installSearchMocks(page);
-  await page.goto("/workbench");
+  await page.goto("/materials");
   await expect(page.getByTestId("gbc-global-search-trigger")).toBeVisible();
   await page.waitForLoadState("networkidle");
 
@@ -207,7 +207,7 @@ test("Meta+K opens the panel too (macOS behaviour)", async ({ page }) => {
 test("the topbar search button opens the same panel", async ({ page }) => {
   await page.context().addCookies([sessionCookie]);
   await installSearchMocks(page);
-  await page.goto("/workbench");
+  await page.goto("/upload");
 
   await openPanel(page);
   await expect(page.getByTestId("gbc-global-search-hint")).toContainText("可搜索文件名");
@@ -219,7 +219,7 @@ test("the topbar search button opens the same panel", async ({ page }) => {
 test("an empty query shows the hint and never calls the API", async ({ page }) => {
   await page.context().addCookies([sessionCookie]);
   const requests = await installSearchMocks(page);
-  await page.goto("/workbench");
+  await page.goto("/upload");
   await openPanel(page);
 
   await expect(page.getByTestId("gbc-global-search-hint")).toBeVisible();
@@ -232,7 +232,7 @@ test("an empty query shows the hint and never calls the API", async ({ page }) =
 test("a too-short query is rejected locally without a request", async ({ page }) => {
   await page.context().addCookies([sessionCookie]);
   const requests = await installSearchMocks(page);
-  await page.goto("/workbench");
+  await page.goto("/upload");
   await openPanel(page);
 
   await typeQuery(page, "普");
@@ -243,7 +243,7 @@ test("a too-short query is rejected locally without a request", async ({ page })
 test("empty results show the non-leaking empty state", async ({ page }) => {
   await page.context().addCookies([sessionCookie]);
   await installSearchMocks(page, { fallback: { status: 200, body: searchBody([]) } });
-  await page.goto("/workbench");
+  await page.goto("/upload");
   await openPanel(page);
   await typeQuery(page, "不存在的主体");
 
@@ -260,7 +260,7 @@ test("a failing request shows the error state, not an empty list", async ({ page
   await installSearchMocks(page, {
     fallback: { status: 503, body: { detail: "material ledger database unavailable" } },
   });
-  await page.goto("/workbench");
+  await page.goto("/upload");
   await openPanel(page);
   await typeQuery(page, "规划和自然资源局");
 
@@ -275,7 +275,7 @@ test("a 403 from the backend is surfaced as an error, not as 'no materials'", as
   await installSearchMocks(page, {
     fallback: { status: 403, body: { detail: "no organization authorized for this account" } },
   });
-  await page.goto("/workbench");
+  await page.goto("/upload");
   await openPanel(page);
   await typeQuery(page, "规划和自然资源局");
 
@@ -296,7 +296,7 @@ test("the target query finds the head-unit material and opens its slot detail", 
       },
     },
   });
-  await page.goto("/workbench");
+  await page.goto("/upload");
   await openPanel(page);
 
   await typeQuery(page, "规划和自然资源局 本部 2024 决算");
@@ -331,7 +331,7 @@ test("ArrowDown moves the selection and Enter opens the selected material", asyn
       ]),
     },
   });
-  await page.goto("/workbench");
+  await page.goto("/upload");
   await openPanel(page);
   await typeQuery(page, "规划和自然资源局");
 
@@ -377,7 +377,7 @@ test("a historical filename hit is flagged and does not change the current versi
     },
     fallback: { status: 200, body: searchBody([]) },
   });
-  await page.goto("/workbench");
+  await page.goto("/upload");
   await openPanel(page);
   await typeQuery(page, "old-final.pdf");
 
@@ -428,26 +428,26 @@ test("a current job id offers the review entry, a historical job id does not", a
     },
     fallback: { status: 200, body: searchBody([]) },
   });
-  await page.goto("/workbench");
+  await page.goto("/upload");
   await openPanel(page);
 
   await typeQuery(page, "job-current-001");
   await expect(page.getByTestId("gbc-global-search-enter-review")).toBeVisible();
   await page.getByTestId("gbc-global-search-enter-review").click();
-  await expect(page).toHaveURL(/\/review\?job=job-current-001$/);
+  await expect(page).toHaveURL(/\/task\/job-current-001$/);
 
   // 历史版本的 job：能找到材料，但标注为历史，且复核候选仍是当前运行
-  await page.goto("/workbench");
+  await page.goto("/upload");
   await openPanel(page);
   await typeQuery(page, "job-history-001");
   await expect(page.getByTestId("gbc-global-search-historical-job")).toContainText("历史版本");
   await expect(page.getByTestId("gbc-global-search-enter-review")).toHaveAttribute(
     "href",
-    "/review?job=job-current-001",
+    "/task/job-current-001",
   );
 
   // legacy 任务（没有精确关联字段）：不猜槽位，结果是空的
-  await page.goto("/workbench");
+  await page.goto("/upload");
   await openPanel(page);
   await typeQuery(page, "job-legacy-001");
   await expect(page.getByTestId("gbc-global-search-empty")).toBeVisible();
@@ -469,7 +469,7 @@ test("a review candidate whose status forbids entry shows the reason instead of 
       ]),
     },
   });
-  await page.goto("/workbench");
+  await page.goto("/upload");
   await openPanel(page);
   await typeQuery(page, "job-running-001");
 
@@ -492,7 +492,7 @@ test("REGRESSION: an unauthorized unit never appears in results (no name, filena
     // 后端在 SQL 层就过滤掉了：越权查询返回空列表（与"没命中"同形）
     fallback: { status: 200, body: searchBody([]) },
   });
-  await page.goto("/workbench");
+  await page.goto("/upload");
   await openPanel(page);
   await typeQuery(page, "事务中心");
 
@@ -528,7 +528,7 @@ test("REGRESSION: a slow earlier response never overwrites the newer query resul
       },
     },
   });
-  await page.goto("/workbench");
+  await page.goto("/upload");
   await openPanel(page);
 
   // 查询串必须 >= 2 个字符，否则会被本地校验拦下（那是另一个用例覆盖的路径）
@@ -553,7 +553,7 @@ test("debounce collapses rapid typing into a single request", async ({ page }) =
   const requests = await installSearchMocks(page, {
     fallback: { status: 200, body: searchBody([]) },
   });
-  await page.goto("/workbench");
+  await page.goto("/upload");
   await openPanel(page);
 
   const input = page.getByTestId("gbc-global-search-input");

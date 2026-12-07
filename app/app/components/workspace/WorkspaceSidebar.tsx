@@ -115,7 +115,7 @@ export function WorkspaceSidebar({ isAdmin, collapsed = false, isReadOnly = fals
   return (
     <div className="flex h-full flex-col">
       <div className={cn("flex items-center gap-2 border-b border-border", collapsed ? "h-12 justify-center px-2" : "h-16 px-5")}>
-        <Link href={(supervisorMode ? "/supervision" : "/workbench") as Route} data-testid="gbc-workspace-logo-home" className="flex items-center gap-2.5">
+        <Link href={(supervisorMode ? "/supervision" : "/viewer/gbc-ui-demo") as Route} data-testid="gbc-workspace-logo-home" className="flex items-center gap-2.5">
           <div className="flex h-8 w-8 items-center justify-center rounded bg-brand-900 text-sm font-bold text-white">
             GBC
           </div>
@@ -197,7 +197,7 @@ export function WorkspaceSidebar({ isAdmin, collapsed = false, isReadOnly = fals
           );
         })}
       </nav>
-      {supervisorMode && !isReadOnly ? <Link href="/workbench" title="返回工作人员工作台" className="flex items-center justify-center border-t border-border p-4 text-xs text-slate-500"><ArrowLeft className="h-4 w-4 shrink-0" /><span className={collapsed ? "sr-only" : "ml-2"}>返回工作人员工作台</span></Link> : null}
+      {supervisorMode && !isReadOnly ? <Link href="/viewer/gbc-ui-demo" title="返回工作人员工作台" className="flex items-center justify-center border-t border-border p-4 text-xs text-slate-500"><ArrowLeft className="h-4 w-4 shrink-0" /><span className={collapsed ? "sr-only" : "ml-2"}>返回工作人员工作台</span></Link> : null}
     </div>
   );
 }
