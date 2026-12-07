@@ -5715,18 +5715,24 @@ class R33110_BudgetVsFinal_TextConsistency(Rule):
                 unresolved_reasons=["未找到一般公共预算财政拨款支出决算情况说明章节"],
             )
         next_sec = self._NEXT_SEC.search(merged, start_match.end())
-        sec_start = start_match.end()
-        sec_text = merged[sec_start: next_sec.start() if next_sec else len(merged)]
+        sections_to_scan: List[Tuple[int, int]] = [
+            (start_match.end(), next_sec.start() if next_sec else len(merged))
+        ]
+        # 2026-12-07：同步覆盖八、政府性基金 / 九、国有资本经营决算支出明细段的方向表述（062cbf64 P29、ce462594 P22）。
+        _FUND_START = re.compile(
+            r"(?m)^[ \t]*(?:[八九]、)\s*(?:政府性基金|国有资本经营)预算财政拨款收入支出决算情况说明"
+        )
+        _FUND_END = re.compile(
+            r"(?m)^[ \t]*(?:[九十]、|十一、|预算绩效|其他重要事项|名词解释)"
+        )
+        for f_match in _FUND_START.finditer(merged, next_sec.start() if next_sec else start_match.end()):
+            f_next = _FUND_END.search(merged, f_match.end())
+            sections_to_scan.append((f_match.end(), f_next.start() if f_next else len(merged)))
 
-        # 分句 + 分句在 merged 中的绝对偏移（split_clauses 同口径切分）
-        clauses: List[str] = []
-        clause_positions: List[int] = []
-        for m in re.finditer(r"[^。；;！!？?\n，、]+", sec_text):
-            token = m.group(0).strip()
-            if token:
-                clauses.append(token)
-                clause_positions.append(sec_start + m.start())
-        _BUDGET_MARKS = ("年初预算为", "年初预算数为", "预算数为", "预算为", "年初预算")
+        _BUDGET_MARKS = (
+            "年初部门预算为", "年初部门预算数为", "年初部门预算",
+            "年初预算为", "年初预算数为", "预算数为", "预算为", "年初预算",
+        )
         _FINAL_MARKS = ("支出决算为", "决算数为", "决算为", "支出决算")
         _DIRECTION_WORDS = ("大于", "小于", "等于", "持平")
 
@@ -5747,131 +5753,204 @@ class R33110_BudgetVsFinal_TextConsistency(Rule):
             return amounts[0] if len(amounts) == 1 else None
 
         matched_comparisons = 0
-        i = 0
-        while i < len(clauses):
-            clause = clauses[i]
-            budget_idx = i
-            budget_info = clause_amount(clause, _BUDGET_MARKS)
-            if budget_info is None and any(mark in clause for mark in _BUDGET_MARKS):
-                # 分页可能把金额切到下一分句：预算标记单独成句时向后取一个裸金额。
-                for k in range(i + 1, min(i + 3, len(clauses))):
-                    candidate = bare_amount(clauses[k])
-                    if candidate is not None:
-                        budget_info, budget_idx = candidate, k
-                        break
-                    if any(mark in clauses[k] for mark in (*_BUDGET_MARKS, *_FINAL_MARKS)):
-                        break
-            if budget_info is None:
-                i += 1
+        for s_idx, (sec_start, sec_end) in enumerate(sections_to_scan):
+            sec_text = merged[sec_start:sec_end]
+            # 分句 + 分句在 merged 中的绝对偏移（保留“：”切分，使“决算数大于预算数的主要原因：持平”可拆出前置方向）
+            clauses: List[str] = []
+            clause_positions: List[int] = []
+            for m in re.finditer(r"[^。；;！!？?\n，、：:]+", sec_text):
+                token = m.group(0).strip()
+                if token:
+                    clauses.append(token)
+                    clause_positions.append(sec_start + m.start())
+
+            i = 0
+            while i < len(clauses):
+                clause = clauses[i]
+                budget_idx = i
+                budget_info = clause_amount(clause, _BUDGET_MARKS)
+                if budget_info is None and any(mark in clause for mark in _BUDGET_MARKS):
+                    # 分页可能把金额切到下一分句：预算标记单独成句时向后取一个裸金额。
+                    for k in range(i + 1, min(i + 3, len(clauses))):
+                        candidate = bare_amount(clauses[k])
+                        if candidate is not None:
+                            budget_info, budget_idx = candidate, k
+                            break
+                        if any(mark in clauses[k] for mark in (*_BUDGET_MARKS, *_FINAL_MARKS)):
+                            break
+                if budget_info is None:
+                    i += 1
+                    continue
+                budget_val, budget_unit = budget_info
+
+                # 向后有限窗口找决算金额与方向词
+                final_info = None
+                final_val = None
+                final_clause_idx = -1
+                direction = None
+                direction_clause_idx = -1
+                window = 0
+                j = i + 1
+                while j < len(clauses) and window < 6:
+                    nxt = clauses[j]
+                    if final_info is None:
+                        candidate = clause_amount(nxt, _FINAL_MARKS)
+                        if candidate is None and any(mark in nxt for mark in _FINAL_MARKS):
+                            # “支出决算为\n95.28 万元”跨行拆句时向后取裸金额（749ed717 P19）。
+                            for k in range(j + 1, min(j + 3, len(clauses))):
+                                bare_cand = bare_amount(clauses[k])
+                                if bare_cand is not None:
+                                    candidate = bare_cand
+                                    j = k
+                                    window += k - j + 1
+                                    break
+                                if any(mark in clauses[k] for mark in (*_BUDGET_MARKS, *_FINAL_MARKS)):
+                                    break
+                        if candidate is not None:
+                            final_info = candidate
+                            final_val = candidate[0]
+                            final_clause_idx = j
+                            j += 1
+                            window += 1
+                            continue
+                        # 遇到新的预算金额配对起点 → 当前窗口作废（缺决算，不判定）
+                        if clause_amount(nxt, _BUDGET_MARKS) is not None:
+                            break
+                    if final_info is not None:
+                        hit = next((w for w in _DIRECTION_WORDS if w in nxt), None)
+                        if hit:
+                            direction = "等于" if hit in ("持平",) else hit
+                            direction_clause_idx = j
+                            break
+                        if clause_amount(nxt, _BUDGET_MARKS) is not None or clause_amount(nxt, _FINAL_MARKS) is not None:
+                            # 真正进入下一条金额配对仍未见方向词 → 放弃本窗口
+                            break
+                    j += 1
+                    window += 1
+
+                if budget_info is not None and final_info is not None and direction:
+                    final_unit = final_info[1]
+                    if s_idx == 0:
+                        matched_comparisons += 1
+                    actual = "等于"
+                    if final_val > budget_val:
+                        actual = "大于"
+                    elif final_val < budget_val:
+                        actual = "小于"
+                    if actual != direction:
+                        # MR-P5：页码 = 证据（方向表述句）所在页；取不到时回退
+                        # 决算金额分句页、章节起始页
+                        if direction_clause_idx >= 0:
+                            page = _page_of(clause_positions[direction_clause_idx])
+                        elif j - 1 < len(clause_positions):
+                            page = _page_of(clause_positions[j - 1])
+                        else:
+                            page = _page_of(sec_start)
+                        # The direction sentence may repeat for several subjects
+                        # on the same page. Include its own amounts so the source
+                        # binder can distinguish this claim from adjacent items.
+                        claim_start = final_clause_idx
+                        if _page_of(clause_positions[budget_idx]) == page:
+                            claim_start = budget_idx
+                        clip = merged[
+                            clause_positions[claim_start]:
+                            clause_positions[direction_clause_idx] + len(clauses[direction_clause_idx])
+                        ].strip()
+                        clause_pages = {
+                            _page_of(clause_positions[index])
+                            for index in (budget_idx, final_clause_idx, direction_clause_idx)
+                            if index >= 0
+                        }
+                        if len(clause_pages) <= 1:
+                            refs = [{"role": "比较表述", "page": page, "span": clip}]
+                        else:
+                            refs = [{"role": "比较表述", "page": page, "span": clip}] + [
+                                {"role": role, "page": _page_of(clause_positions[index]), "span": clauses[index], "context": clip}
+                                for role, index in [("年初预算", budget_idx), ("支出决算", final_clause_idx)]
+                                if index >= 0 and _page_of(clause_positions[index]) != page
+                            ]
+                        # 2A：一侧“元”、另一侧“万元”时，按万元名义值重算；
+                        # 若原文方向成立，说明差额由单位错解释，下游只记回执。
+                        explained = _unit_error_explains_direction(
+                            budget_val, budget_unit, final_val, final_unit, direction)
+                        if explained:
+                            from .native_table_arithmetic import receipt as relation_receipt
+
+                            relation_receipt(
+                                self, doc, f"V33-110:direction:{page}:{int(clause_positions[i])}",
+                                [], status="fail",
+                                formula="declared direction == comparison of normalized amounts",
+                                reason=(
+                                    f"预算数/决算数一侧以元列示、另一侧以万元列示；按万元名义值重算后"
+                                    f"原文方向“{direction}”成立，差额由单位错解释"
+                                ),
+                                reason_codes=["direction_mismatch", "explained_by_unit_error"],
+                                amount_subcheck_status="executed",
+                                explained_by="unit_error",
+                                residual_difference_wan="0",
+                                cascade_of=_runtime_defect_key(
+                                    doc, page, f"{budget_val}:{final_val}"),
+                            )
+                        else:
+                            issues.append(self._issue(
+                                f"预算数与决算数比较不一致：预算数{budget_val:.2f}，决算数{final_val:.2f}，实际{actual}，但文本表述为{direction}。",
+                                {"page": page, "table_refs": refs},
+                                severity="error",
+                                evidence_text=clip,
+                            ))
+                i = max(j, i + 1)
+
+        # 保守核对“原因完全缺失”：1) “主要原因：”后紧跟“其中：”或空（c4ccf629）；
+        # 2) 不含完成率%且预决算差额>0.01万元的明细项在支出决算后无任何原因文字（不与 V33-234 重叠）。
+        from .native_narrative_checks import _Text
+        from .final_semantic_rules import final_headings
+        from .final_remediation_rules import AMOUNT as _RM_AMT, amount as _rm_amount, text_issue as _rm_text_issue
+
+        c_text = _Text.from_pages(doc.page_texts)
+        empty_colon_re = re.compile(
+            r"决算数(?:大于|小于)(?:年初)?预算数的主要原因[:：]\s*"
+            r"(?:其中[:：]|\d{1,2}[、.．][^。]{2,80}[（(](?:类|款|项)[)）]|$)"
+        )
+        item_head_re = re.compile(r"(?<!\d)(?:\d{1,2}[、．]|\d{1,2}\.(?=[\u4e00-\u9fff]))[^。]{4,105}[（(](?:项|款)[）)]")
+        decl_re = re.compile(rf"(?P<label>年初(?:部门)?预算|支出决算)(?:数)?(?:为|是)?{_RM_AMT}")
+        for sec_obj in final_headings(doc.page_texts):
+            if sec_obj.kind not in {"general_public", "gov_fund", "capital"}:
                 continue
-            budget_val, budget_unit = budget_info
+            s_lo, s_hi = c_text.compact_range(sec_obj.body_start, sec_obj.end)
+            for m_ec in empty_colon_re.finditer(c_text.compact, s_lo, s_hi):
+                miss_iss = _rm_text_issue(
+                    self, c_text, m_ec.start(), m_ec.end(),
+                    "预决算差异“主要原因：”后未填写具体原因即接下一项内容，请补充原因说明。",
+                )
+                if miss_iss:
+                    miss_iss.severity = "warn"
+                    issues.append(miss_iss)
+            items_in_sec = list(item_head_re.finditer(c_text.compact, s_lo, s_hi))
+            for idx_it, m_it in enumerate(items_in_sec):
+                it_end = items_in_sec[idx_it + 1].start() if idx_it + 1 < len(items_in_sec) else s_hi
+                seg_body = c_text.compact[m_it.end():it_end]
+                decls = list(decl_re.finditer(seg_body))
+                if len(decls) != 2:
+                    continue
+                vals = {e["label"].replace("部门", ""): _rm_amount(e["value"], e["unit"]) for e in decls}
+                b_v, a_v = vals.get("年初预算"), vals.get("支出决算")
+                if b_v is None or a_v is None or abs(a_v - b_v) <= Decimal("0.01"):
+                    continue
+                tail_str = seg_body[decls[-1].end():].strip()
+                if re.search(r"完成(?:年初|全年)?预算的?[\d.]+%", tail_str):
+                    continue
+                cleaned_tail = re.sub(r"^[，,。]?(?:占[\d.]+%)?[。；;]?", "", tail_str).strip()
+                if cleaned_tail:
+                    continue
+                miss_iss = _rm_text_issue(
+                    self, c_text, m_it.start(), m_it.end() + decls[-1].end(),
+                    f"该条目预算数（{b_v}万元）与决算数（{a_v}万元）存在差异，但未说明原因，请补充差异原因。",
+                )
+                if miss_iss:
+                    miss_iss.severity = "warn"
+                    issues.append(miss_iss)
 
-            # 向后有限窗口找决算金额与方向词
-            final_info = None
-            final_val = None
-            final_clause_idx = -1
-            direction = None
-            direction_clause_idx = -1
-            window = 0
-            j = i + 1
-            while j < len(clauses) and window < 6:
-                nxt = clauses[j]
-                if final_info is None:
-                    candidate = clause_amount(nxt, _FINAL_MARKS)
-                    if candidate is not None:
-                        final_info = candidate
-                        final_val = candidate[0]
-                        final_clause_idx = j
-                        j += 1
-                        window += 1
-                        continue
-                    # 遇到新的预算金额配对起点 → 当前窗口作废（缺决算，不判定）
-                    if clause_amount(nxt, _BUDGET_MARKS) is not None:
-                        break
-                if final_info is not None:
-                    hit = next((w for w in _DIRECTION_WORDS if w in nxt), None)
-                    if hit:
-                        direction = "等于" if hit in ("持平",) else hit
-                        direction_clause_idx = j
-                        break
-                    if clause_amount(nxt, _BUDGET_MARKS) is not None or clause_amount(nxt, _FINAL_MARKS) is not None:
-                        # 真正进入下一条金额配对仍未见方向词 → 放弃本窗口
-                        break
-                j += 1
-                window += 1
-
-            if budget_info is not None and final_info is not None and direction:
-                final_unit = final_info[1]
-                matched_comparisons += 1
-                actual = "等于"
-                if final_val > budget_val:
-                    actual = "大于"
-                elif final_val < budget_val:
-                    actual = "小于"
-                if actual != direction:
-                    # MR-P5：页码 = 证据（方向表述句）所在页；取不到时回退
-                    # 决算金额分句页、章节起始页
-                    if direction_clause_idx >= 0:
-                        page = _page_of(clause_positions[direction_clause_idx])
-                    elif j - 1 < len(clause_positions):
-                        page = _page_of(clause_positions[j - 1])
-                    else:
-                        page = _page_of(sec_start)
-                    # The direction sentence may repeat for several subjects
-                    # on the same page. Include its own amounts so the source
-                    # binder can distinguish this claim from adjacent items.
-                    claim_start = final_clause_idx
-                    if _page_of(clause_positions[budget_idx]) == page:
-                        claim_start = budget_idx
-                    clip = merged[
-                        clause_positions[claim_start]:
-                        clause_positions[direction_clause_idx] + len(clauses[direction_clause_idx])
-                    ].strip()
-                    clause_pages = {
-                        _page_of(clause_positions[index])
-                        for index in (budget_idx, final_clause_idx, direction_clause_idx)
-                        if index >= 0
-                    }
-                    if len(clause_pages) <= 1:
-                        refs = [{"role": "比较表述", "page": page, "span": clip}]
-                    else:
-                        refs = [{"role": "比较表述", "page": page, "span": clip}] + [
-                            {"role": role, "page": _page_of(clause_positions[index]), "span": clauses[index], "context": clip}
-                            for role, index in [("年初预算", budget_idx), ("支出决算", final_clause_idx)]
-                            if index >= 0 and _page_of(clause_positions[index]) != page
-                        ]
-                    # 2A：一侧“元”、另一侧“万元”时，按万元名义值重算；
-                    # 若原文方向成立，说明差额由单位错解释，下游只记回执。
-                    explained = _unit_error_explains_direction(
-                        budget_val, budget_unit, final_val, final_unit, direction)
-                    if explained:
-                        from .native_table_arithmetic import receipt as relation_receipt
-
-                        relation_receipt(
-                            self, doc, f"V33-110:direction:{page}:{int(clause_positions[i])}",
-                            [], status="fail",
-                            formula="declared direction == comparison of normalized amounts",
-                            reason=(
-                                f"预算数/决算数一侧以元列示、另一侧以万元列示；按万元名义值重算后"
-                                f"原文方向“{direction}”成立，差额由单位错解释"
-                            ),
-                            reason_codes=["direction_mismatch", "explained_by_unit_error"],
-                            amount_subcheck_status="executed",
-                            explained_by="unit_error",
-                            residual_difference_wan="0",
-                            cascade_of=_runtime_defect_key(
-                                doc, page, f"{budget_val}:{final_val}"),
-                        )
-                    else:
-                        issues.append(self._issue(
-                            f"预算数与决算数比较不一致：预算数{budget_val:.2f}，决算数{final_val:.2f}，实际{actual}，但文本表述为{direction}。",
-                            {"page": page, "table_refs": refs},
-                            severity="error",
-                            evidence_text=clip,
-                        ))
-            i = max(j, i + 1)
-
-        if matched_comparisons == 0:
+        if matched_comparisons == 0 and not issues:
             raise RuleDeferred(
                 self.code,
                 detail="一般公共预算财政拨款支出决算情况说明章节内未提取到预算数/决算数对比语句",
@@ -11946,7 +12025,9 @@ def _completion_match_crosses_qizhong(match: "re.Match[str]") -> bool:
     final_rel = match.start("final") - match.start()
     return budget_rel < qizhong_pos < final_rel
 _FINAL_COMPLETION_REASON_RE = re.compile(
-    r"主要原因(?:是|为)?|原因(?:是|为|如下)|由于|主要系|系因|受[^。；;\n]{0,60}影响|"
+    r"主要原因(?:是|为)?[:：]?(?![:：\s]*(?:其中[:：]|\d{1,2}[、.．][^。]{2,80}[（(](?:类|款|项)[)）]|$))|"
+    r"原因(?:是|为|如下)[:：]?(?![:：\s]*(?:其中[:：]|\d{1,2}[、.．][^。]{2,80}[（(](?:类|款|项)[)）]|$))|"
+    r"由于|主要系|系因|受[^。；;\n]{0,60}影响|"
     # R30（2026-11-03）：写了一句原因就算写明原因；“根据年度实际情况”“支出较预算
     # 略有结余”“经费支出有所减少”这类概括性表述也是原因，不再要求具体事项。
     r"根据[^。；;]{0,30}实际情况|"
@@ -11965,14 +12046,14 @@ def _completion_rate_has_reason(
     window_end = min(len(segment), match.end() + 400)
     # PDF 软换行会断开“主要原因”等词（实样“主\n要原因”）；原因识别去空白，
     # 不改原文引文，只避免把已写原因误判为未写。
-    window = re.sub(r"\s+", "", segment[window_start:window_end])
+    combined = segment[window_start:window_end]
+    # MR-P5b：句子在页尾被截断（段尾即页尾，如“主要原因：”位于页末）时，原因句可能续在下一页开头，
+    # 拼接后整句判断并同时兼容下页独立原因句（宜川 p35→p36、c1009252 p20→p21 实证）。
+    if tail and match.end() >= len(segment) - 60:
+        combined = segment[window_start:] + tail[:240]
+    window = re.sub(r"\s+", "", combined)
     if _FINAL_COMPLETION_REASON_RE.search(window):
         return True
-    # MR-P5b：句子在页尾被截断（段尾即页尾）时，原因句可能续在下一页开头，
-    # 续看下页起始避免误报「未说明原因」（宜川 p35→p36 实证）。
-    if tail and match.end() >= len(segment) - 60:
-        if _FINAL_COMPLETION_REASON_RE.search(re.sub(r"\s+", "", tail[:240])):
-            return True
     return False
 _FINAL_ITEM_OPENING_AMOUNT_RE = re.compile(
     r"(?:^|\s)\d+\u3001[\s\S]{0,160}?(?P<front>[0-9][0-9,]*(?:\.[0-9]+)?)\s*万元",
