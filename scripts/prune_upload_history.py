@@ -149,6 +149,12 @@ def build_reference_guard(
         else:
             review_result = _json_mapping(row.get("review_result"))
             revision = str(review_result.get("analysis_revision") or "").strip()
+            if not revision:
+                # 共同发现会话把版本写在 review_source_grouping 内；
+                # 与 reports.py 的历史导出回退保持同一口径。
+                grouping = review_result.get("review_source_grouping")
+                if isinstance(grouping, dict):
+                    revision = str(grouping.get("analysis_revision") or "").strip()
 
         if revision:
             guard.protected_revisions.setdefault(job_id, set()).add(revision)

@@ -141,6 +141,25 @@ def test_build_reference_guard_maps_by_generation_or_review_result():
     assert list(guard.unmapped_jobs) == ["job-3"]
 
 
+def test_build_reference_guard_falls_back_to_source_grouping_revision():
+    sessions = [
+        {
+            "analysis_basis_token": "job-4:2",
+            "status": "invalidated",
+            "review_result": {
+                "review_source_grouping": {"analysis_revision": "rev-group"},
+            },
+        },
+    ]
+    jobs = {"job-4": {"analysis_revision": 9, "current_fact_revision_id": "rev-new"}}
+
+    guard = prune.build_reference_guard(sessions, jobs)
+
+    assert guard.status == "complete"
+    assert guard.protected_revisions == {"job-4": {"rev-group"}}
+    assert not guard.unmapped_jobs
+
+
 def test_load_reference_guard_marks_unavailable_on_db_error(monkeypatch):
     async def _boom(_url):
         raise RuntimeError("database down")
