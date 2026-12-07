@@ -11,7 +11,7 @@ import { expect, test, type Page } from "../../app/node_modules/playwright/test"
  * 4. 反例：无失败任务时失败分布显示空态，不凭空生成分段；
  * 5. 局限声明文案存在性（结构性门禁 ≠ 业务质量达标）；
  * 6. 未启用指标说明渲染；
- * 7. 非管理员被拦（重定向 /workbench）；
+ * 7. 非管理员被拦（重定向 /viewer/gbc-ui-demo）；
  * 8. 指标端点不可用时优雅降级，不报错崩页。
  */
 
@@ -257,7 +257,7 @@ test.describe("Quality management (Task 7)", () => {
     // 超时放宽到 15s：重定向依赖客户端 /api/auth/me 往返 + router.replace，
     // 全量套件并行跑在 next dev 上时首访编译可能占用大部分默认 5s 预算
     // （同一 flake 模式见 playwright.config.ts 顶部注释）。
-    await expect(page).toHaveURL(/\/workbench/, { timeout: 15_000 });
+    await expect(page).toHaveURL(/\/viewer\/gbc-ui-demo/, { timeout: 15_000 });
     // 被拦后不得渲染质量管理内容
     await expect(page.getByTestId("gbc-quality-page")).toHaveCount(0);
   });

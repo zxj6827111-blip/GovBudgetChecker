@@ -1,9 +1,8 @@
 "use client";
 
-import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { usePathname, useSearchParams, useRouter } from "next/navigation";
+import { useEffect, useState, type ReactNode } from "react";
+import { usePathname, useRouter } from "next/navigation";
 
-import { EmbeddedTopbarContext } from "./EmbeddedWorkspaceTopbar";
 import { WorkspaceSidebar } from "./WorkspaceSidebar";
 import { WorkspaceTopbar } from "./WorkspaceTopbar";
 import { WorkspaceUserCard, type WorkspaceUser } from "./WorkspaceUserCard";
@@ -19,11 +18,7 @@ import { WorkspaceUserCard, type WorkspaceUser } from "./WorkspaceUserCard";
 export function WorkspaceShell({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<WorkspaceUser | null>(null);
   const pathname = usePathname();
-  const searchParams = useSearchParams();
   const router = useRouter();
-  const isReviewSection = pathname === "/review" || Boolean(pathname?.startsWith("/review/"));
-  // 清单保留正常导航与滚动；只有单份 PDF 详情采用专注布局。
-  const isReviewPage = isReviewSection && Boolean(searchParams.get("job"));
   const [narrowScreen, setNarrowScreen] = useState(false);
   useEffect(() => {
     const media = window.matchMedia("(max-width: 1023px)");
@@ -31,15 +26,10 @@ export function WorkspaceShell({ children }: { children: ReactNode }) {
     sync(); media.addEventListener("change", sync);
     return () => media.removeEventListener("change", sync);
   }, []);
-  const [reviewSidebarExpanded, setReviewSidebarExpanded] = useState(false);
-  // 部门目录在窄窗口也需要留出正文空间，复用现有可展开的图标导航。
-  const focusNavigation = isReviewPage || ((isReviewSection || pathname === "/reports" || Boolean(pathname?.startsWith("/reports/")) || Boolean(pathname?.startsWith("/supervision"))) && narrowScreen);
-  const collapsed = focusNavigation && !reviewSidebarExpanded;
-  // 单份 PDF 复核页让原文栏从窗口顶端开始：顶栏交给页面画在右栏，这里不再画全宽顶栏。
-  const embeddedTopbar = useMemo(
-    () => isReviewPage ? { sidebarCollapsed: collapsed, onToggleSidebar: () => setReviewSidebarExpanded((value) => !value) } : null,
-    [isReviewPage, collapsed],
-  );
+  const [sidebarExpanded, setSidebarExpanded] = useState(false);
+  // 部门目录在窄窗口也需要留出正文空间，复用可展开的图标导航。
+  const focusNavigation = (pathname === "/reports" || Boolean(pathname?.startsWith("/reports/")) || Boolean(pathname?.startsWith("/supervision"))) && narrowScreen;
+  const collapsed = focusNavigation && !sidebarExpanded;
 
   useEffect(() => {
     let cancelled = false;
@@ -88,17 +78,13 @@ export function WorkspaceShell({ children }: { children: ReactNode }) {
         <WorkspaceUserCard user={user} collapsed={collapsed} />
       </div>
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        {embeddedTopbar ? null : (
-          <WorkspaceTopbar
-            compact={focusNavigation}
-            sidebarCollapsed={collapsed}
-            onToggleSidebar={focusNavigation ? () => setReviewSidebarExpanded((value) => !value) : undefined}
-          />
-        )}
-        <main className={`min-h-0 flex-1 ${isReviewPage ? "overflow-hidden" : "overflow-y-auto"}`}>
-          <EmbeddedTopbarContext.Provider value={embeddedTopbar}>
-            {user?.isReadOnly && !pathname?.startsWith("/supervision") ? <p className="p-6 text-sm text-slate-400">正在进入主管端…</p> : children}
-          </EmbeddedTopbarContext.Provider>
+        <WorkspaceTopbar
+          compact={focusNavigation}
+          sidebarCollapsed={collapsed}
+          onToggleSidebar={focusNavigation ? () => setSidebarExpanded((value) => !value) : undefined}
+        />
+        <main className="min-h-0 flex-1 overflow-y-auto">
+          {user?.isReadOnly && !pathname?.startsWith("/supervision") ? <p className="p-6 text-sm text-slate-400">正在进入主管端…</p> : children}
         </main>
       </div>
     </div>

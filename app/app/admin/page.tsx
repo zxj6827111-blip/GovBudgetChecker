@@ -1,6 +1,6 @@
 import { redirect } from "next/navigation";
 
-// 旧入口：根路由会再重定向到 /workbench 并丢掉 page 参数，所以直接指向新版系统设置页。
+// 旧入口：直接指向系统设置页，不再经过根路由重定向（避免丢失 page 参数）。
 export default function DeprecatedAdminPage() {
   redirect("/settings");
 }

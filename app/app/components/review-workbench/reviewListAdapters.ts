@@ -159,10 +159,11 @@ export function safeReviewReturnPath(value: string | null | undefined): string {
   } catch { return "/review"; }
 }
 export function reviewDetailPath(jobId: string, returnTo = "/review", tab?: "checks", issueId?: string): string {
-  const params = new URLSearchParams({ job: jobId, returnTo: safeReviewReturnPath(returnTo) });
-  if (tab) params.set("tab", tab);
-  if (issueId) params.set("issue", issueId);
-  return `/review?${params}`;
+  // 新版复核工作台已下线：复核详情统一回到旧版任务页。
+  void returnTo;
+  void tab;
+  void issueId;
+  return `/task/${encodeURIComponent(jobId)}`;
 }
 export function nextReviewItem(items: ReviewListItem[], jobId: string, returnTo: string): ReviewListItem | null {
   const path = safeReviewReturnPath(returnTo);
