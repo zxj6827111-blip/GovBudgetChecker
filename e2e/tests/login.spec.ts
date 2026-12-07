@@ -193,7 +193,8 @@ test.describe("Login page (fix C: design-system colors, three states intact)", (
 
 test.describe("Root entry redirects to the workspace entry", () => {
   test("authenticated visit to / redirects to /viewer/gbc-ui-demo", async ({ page }) => {
-    const state: LoginMockState = { loginSucceeded: false, loginFails: false, loginRequests: 0 };
+    // 已登录态：auth/me 必须返回用户，否则旧版入口会按 401 弹回登录页。
+    const state: LoginMockState = { loginSucceeded: true, loginFails: false, loginRequests: 0 };
     await page.context().addCookies([sessionCookie]);
     await installLoginMocks(page, state);
 
