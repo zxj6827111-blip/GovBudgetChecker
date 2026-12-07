@@ -211,6 +211,15 @@ export function cellLocation(table: CorrectionTable, row: number, column: number
   return tableBox && table.page > 0 ? { physical_page: table.page, bbox: tableBox } : null;
 }
 
+/** 单格证据位置：新框选优先于草稿位置，再回退到格自身坐标（框选可纠正旧错坐标）。 */
+export function resolveCellEvidenceLocation(
+  pickedRegion: CorrectionLocation | null,
+  draftLocation: CorrectionLocation | null,
+  cellOwnLocation: CorrectionLocation | null,
+): CorrectionLocation | null {
+  return pickedRegion ?? draftLocation ?? cellOwnLocation;
+}
+
 export function gapsForTable(targets: CorrectionTargets, table: CorrectionTable): ReadingGap[] {
   return (targets.gaps ?? []).filter((gap) => gap.affected_fragment_uids?.includes(table.fragment_uid));
 }

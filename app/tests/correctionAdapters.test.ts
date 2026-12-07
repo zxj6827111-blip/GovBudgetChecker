@@ -6,6 +6,7 @@ import {
   describePending,
   describeReadingReason,
   describeSubmitError,
+  resolveCellEvidenceLocation,
   toCorrectionChanges,
   upsertPending,
   validateCellValue,
@@ -32,6 +33,15 @@ assert.deepEqual(cellLocation(table, 2, 1), { physical_page: 9, bbox: [10, 40, 5
 assert.deepEqual(cellLocation(table, 0, 0), { physical_page: 8, bbox: [10, 10, 500, 700] });
 assert.equal(cellLocation({ ...table, bbox: null }, 0, 0), null);
 
+// 单格证据位置：新框选必须优先于旧解析坐标（旧坐标可能错位/跨行偏移）。
+const picked = { physical_page: 8, bbox: [280, 18, 398, 32] };
+const draftLocation = { physical_page: 8, bbox: [300, 20, 400, 30] };
+const own = cellLocation(table, 1, 2);
+assert.deepEqual(resolveCellEvidenceLocation(picked, draftLocation, own), picked);
+assert.deepEqual(resolveCellEvidenceLocation(null, draftLocation, own), draftLocation);
+assert.deepEqual(resolveCellEvidenceLocation(null, null, own), own);
+assert.equal(resolveCellEvidenceLocation(null, null, null), null);
+
 const cell: PendingCorrection = {
   kind: "cell", tableUid: "t1", tableTitle: "收入决算表", row: 2, column: 1, previous: "", value: " 住房保障支出 ",
   location: { physical_page: 9, bbox: [10, 40, 500, 60] },
@@ -39,6 +49,11 @@ const cell: PendingCorrection = {
 // 同一格只保留最后一次修改。
 const pending = upsertPending(upsertPending([], { ...cell, value: "错" }), cell);
 assert.equal(pending.length, 1);
+// 同页两格同额：按 (表, 行, 列) 区分，不得因金额相同而合并。
+const sameAmountA = { ...cell, row: 1, column: 2, value: "100" };
+const sameAmountB = { ...cell, row: 2, column: 2, value: "100" };
+const twoCells = upsertPending(upsertPending([], sameAmountA), sameAmountB);
+assert.equal(twoCells.length, 2);
 assert.deepEqual(toCorrectionChanges(pending), [{
   target_type: "table_instance", target_id: "t1", field: "cell_value",
   value: { row_idx: 2, col_idx: 1, raw_value: "住房保障支出" }, location: { physical_page: 9, bbox: [10, 40, 500, 60] },

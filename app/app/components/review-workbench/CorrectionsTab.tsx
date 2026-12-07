@@ -18,6 +18,7 @@ import {
   needsTableIdentity,
   parseDraftRows,
   pendingKey,
+  resolveCellEvidenceLocation,
   tableLocation,
   toCorrectionChanges,
   unmappedColumns,
@@ -191,7 +192,11 @@ function TableCard({
       setError(problem);
       return;
     }
-    const location = draftLocation ?? cellLocation(table, selectedRow, selectedColumn) ?? pickedRegion;
+    const location = resolveCellEvidenceLocation(
+      pickedRegion,
+      draftLocation,
+      cellLocation(table, selectedRow, selectedColumn),
+    );
     if (!location) {
       setError("这一格拿不到原页位置，无法作为证据提交");
       return;
