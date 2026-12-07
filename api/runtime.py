@@ -3973,7 +3973,8 @@ async def start_analysis(
     archive_before_reanalysis(job_dir,REANALYZE_EPHEMERAL_FILES)
     try:
         from src.services.ai_model_settings import save_job_snapshot
-        save_job_snapshot(job_dir, ai_runtime)
+        if not ai_reuse_archive:
+            save_job_snapshot(job_dir, ai_runtime)
         write_json_file(status_file, payload)
         from src.services.check_progress import initialize_progress, update_progress
         initialize_progress(job_id, use_local_rules, use_ai_assist, selected_model)
@@ -4091,7 +4092,11 @@ async def reanalyze_job(
         archive = archive_before_reanalysis(source_job_dir, REANALYZE_EPHEMERAL_FILES)
         if not archive:
             raise HTTPException(409, "当前结果无法冻结用于保留 AI 的规则重跑")
-        _clear_reanalyze_ephemeral_files(source_job_dir, protected_source_pdf)
+        _clear_reanalyze_ephemeral_files(
+            source_job_dir,
+            protected_source_pdf,
+            preserve_files={"ai_config_snapshot.json"},
+        )
         started = await start_analysis(source_job_id, body, ai_reuse_archive=archive["archive_sha256"])
         return {
             **started,
@@ -4177,8 +4182,16 @@ async def _invalidate_reviews_before_analysis_start(job_id: str) -> None:
         )
 
 
-def _clear_reanalyze_ephemeral_files(source_job_dir: Path, protected_source_pdf: Path) -> None:
+def _clear_reanalyze_ephemeral_files(
+    source_job_dir: Path,
+    protected_source_pdf: Path,
+    *,
+    preserve_files: set[str] | None = None,
+) -> None:
+    preserved = preserve_files or set()
     for filename in REANALYZE_EPHEMERAL_FILES:
+        if filename in preserved:
+            continue
         target_path = source_job_dir / filename
         if target_path.resolve() == protected_source_pdf:
             continue  # 用户原件可以就叫 report.pdf / annotated.pdf，不能当派生产物删掉。

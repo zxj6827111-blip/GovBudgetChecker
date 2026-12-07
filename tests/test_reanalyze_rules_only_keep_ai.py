@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock
 import fitz
 import pytest
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 
 from api import main as api_main
 from api import runtime
@@ -414,8 +415,10 @@ async def test_end_to_end_reanalyze_job_and_pipeline_preserves_ai(tmp_path, monk
     monkeypatch.setattr(api_main, "pdf_parse_isolation_enabled", lambda: False)
 
     job_dir = _make_dual_job(upload_root, "job-e2e")
+    (job_dir / "ai_config_snapshot.json").write_text('{"encrypted_config":"keep-me"}', encoding="utf-8")
     result = await runtime.reanalyze_job("job-e2e", {"check_method": "rules_only_keep_ai"})
     assert result["check_method"] == "rules_only_keep_ai"
+    assert (job_dir / "ai_config_snapshot.json").read_text(encoding="utf-8") == '{"encrypted_config":"keep-me"}'
 
     cls = analyze_dual.DualModeAnalyzer
     monkeypatch.setattr(cls, "_ai_wait_queue", [])
@@ -473,3 +476,63 @@ async def test_end_to_end_reanalyze_job_and_pipeline_preserves_ai(tmp_path, monk
     # 支持在保留 AI 重跑之后继续二次重跑规则并保留同一份 AI
     reusable_again = saved_reusable_ai(final_status)
     assert reusable_again is not None and len(reusable_again["ai_issues"]) == 1
+    assert (job_dir / "ai_config_snapshot.json").read_text(encoding="utf-8") == '{"encrypted_config":"keep-me"}'
+
+
+def test_http_routes_reanalyze_options_keep_ai_and_targeted_batch(tmp_path, monkeypatch):
+    upload_root = tmp_path / "uploads"
+    upload_root.mkdir()
+    monkeypatch.setattr(runtime, "UPLOAD_ROOT", upload_root)
+    monkeypatch.setattr(runtime, "_pipeline_runner", AsyncMock())
+    monkeypatch.setattr(runtime, "_job_queue", None)
+    monkeypatch.setattr(runtime.queue_runtime, "allow_inline_fallback", lambda: False)
+    _save_settings(tmp_path, monkeypatch, enabled=False, active=None, profiles=[])
+    monkeypatch.setattr(runtime, "get_settings", lambda: SimpleNamespace(is_dual_mode_enabled=lambda: True))
+    monkeypatch.setattr(api_main.settings, "is_dual_mode_enabled", lambda: True)
+
+    _make_dual_job(upload_root, "http-ok", ai_state="succeeded")
+    _make_dual_job(upload_root, "http-done-rev", ai_state="succeeded", review_status="completed")
+    _make_dual_job(upload_root, "http-noai", ai_state="not_requested", ai_findings=[])
+
+    client = TestClient(api_main.app)
+
+    opt_ok = client.get("/api/jobs/http-ok/reanalyze-options")
+    assert opt_ok.status_code == 200
+    assert opt_ok.json()["keep_ai"]["available"] is True
+    assert opt_ok.json()["keep_ai"]["ai_findings_count"] == 1
+
+    opt_noai = client.get("/api/jobs/http-noai/reanalyze-options")
+    assert opt_noai.status_code == 200
+    assert opt_noai.json()["keep_ai"]["available"] is False
+
+    err_noai = client.post("/api/jobs/http-noai/reanalyze", json={"check_method": "rules_only_keep_ai"})
+    assert err_noai.status_code == 409
+
+    err_resume = client.post(
+        "/api/jobs/http-ok/reanalyze",
+        json={"check_method": "rules_only_keep_ai", "resume_failed_ai": True},
+    )
+    assert err_resume.status_code == 422
+
+    err_explicit = client.post(
+        "/api/jobs/http-ok/reanalyze",
+        json={"check_method": "rules_only_keep_ai", "use_ai_assist": False},
+    )
+    assert err_explicit.status_code == 422
+
+    batch = client.post(
+        "/api/jobs/reanalyze-all",
+        json={
+            "job_ids": ["http-ok", "http-done-rev", "http-noai", "http-missing"],
+            "check_method": "rules_only_keep_ai",
+            "skip_completed_reviews": True,
+        },
+    )
+    assert batch.status_code == 200
+    payload = batch.json()
+    assert payload["requested_count"] == 4
+    assert payload["created_count"] == 1
+    assert payload["created"][0]["source_job_id"] == "http-ok"
+    assert payload["skipped_count"] == 1
+    assert payload["skipped"][0]["reason"] == "review_completed"
+    assert payload["failed_count"] == 2

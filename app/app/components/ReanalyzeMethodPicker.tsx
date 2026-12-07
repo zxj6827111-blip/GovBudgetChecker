@@ -159,7 +159,7 @@ export default function ReanalyzeMethodPicker({
           type="radio"
           name={`${testId}-method`}
           checked={value.checkMethod === "rules_only_keep_ai"}
-          disabled={disabled || Boolean(keepBlocked) || (!batch && !preview && !loadError)}
+          disabled={disabled || Boolean(keepBlocked) || (!batch && !preview)}
           onChange={selectKeepAi}
           data-testid={`${testId}-rules-only-keep-ai`}
           className="mt-0.5 h-4 w-4 border-slate-300 text-primary-600 focus:ring-primary-500"

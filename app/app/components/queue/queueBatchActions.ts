@@ -55,7 +55,7 @@ function extractPayloadMessage(payload: unknown): string | null {
 }
 
 function requestErrorMessage(status: number, payload: unknown): string {
-  if (status === 409) return "任务已在运行或状态已变化，请刷新队列后重试。";
+  if (status === 409) return extractPayloadMessage(payload) ?? "任务已在运行或状态已变化，请刷新队列后重试。";
   if (status === 401 || status === 403) return "登录已失效或没有权限操作此任务。";
   if (status === 404) return "任务或原始 PDF 已不存在。";
   return extractPayloadMessage(payload) ?? `提交未成功（HTTP ${status}）。`;

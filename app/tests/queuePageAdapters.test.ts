@@ -236,9 +236,12 @@ async function testBatchRuns() {
   ], "首次分析与重新分析采用各自接口，任务 ID 需要编码；重分析默认按上次方式继承");
   await requestQueueRun({job_id: "done/2", status: "done"}, fetcher, {checkMethod: "ai", aiProfileId: "m1"});
   assert.deepEqual(requests[2], {url: "/api/jobs/done%2F2/reanalyze", body: {check_method: "ai", ai_profile_id: "m1"}}, "显式选择大模型时传递本次模型");
+  await requestQueueRun({job_id: "done/3", status: "done"}, fetcher, {checkMethod: "rules_only_keep_ai", aiProfileId: ""});
+  assert.deepEqual(requests[3], {url: "/api/jobs/done%2F3/reanalyze", body: {check_method: "rules_only_keep_ai"}}, "仅重跑规则并保留 AI 时传递 rules_only_keep_ai");
   await assert.rejects(requestQueueRun({job_id: "busy", status: "processing"}, fetcher), /已跳过/);
-  assert.equal(requests.length, 3, "运行中任务不发起请求");
+  assert.equal(requests.length, 4, "运行中任务不发起请求");
   await assert.rejects(requestQueueRun({job_id: "conflict", status: "done"}, async () => new Response("{}", {status: 409})), /状态已变化/);
+  await assert.rejects(requestQueueRun({job_id: "no-ai-409", status: "done"}, async () => new Response(JSON.stringify({detail: "当前材料没有可复用的已保存大模型检查结果"}), {status: 409})), /没有可复用的已保存大模型检查结果/);
   await assert.rejects(requestQueueRun({job_id: "invalid", status: "done"}, async () => new Response(JSON.stringify({detail: {message: "模型配置不可用"}}), {status: 422})), /模型配置不可用/);
   await assert.rejects(requestQueueRun({job_id: "network", status: "done"}, async () => { throw new Error("offline"); }), /网络请求失败/);
   await assert.rejects(requestQueueRun({job_id: "false-success", status: "done"}, async () => new Response(JSON.stringify({success: false, error: "提交失败"}))), /提交失败/);
