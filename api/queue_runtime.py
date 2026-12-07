@@ -141,8 +141,12 @@ def compute_connection_budget(
     pg_max_connections: int,
     reserved_connections: int,
 ) -> dict:
-    """按进程数 × 池上限 + 运维预留，计算是否落在数据库实配额度内。"""
-    api_pool_total = api_processes * pool_max_size if role in {"api", "all"} else 0
+    """按进程数 × 池上限 + 运维预留，计算是否落在数据库实配额度内。
+
+    API 与 Worker 可能分别部署：无论当前进程承担哪种角色，只要对端进程数
+    被显式配置，就必须计入总预算，否则 worker 侧会把 API 池当成 0。
+    """
+    api_pool_total = api_processes * pool_max_size if api_processes > 0 else 0
     worker_pool_total = (
         worker_processes * pool_max_size if worker_processes > 0 else 0
     )
