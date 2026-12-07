@@ -7,6 +7,8 @@ import {
   DEFAULT_REANALYZE_METHOD,
   canSubmitReanalyze,
   inheritBlockedReason,
+  keepAiBlockedReason,
+  keepAiSummary,
   lastExecutionHint,
   lastRunSummary,
   type ReanalyzeCapabilities,
@@ -89,6 +91,7 @@ export default function ReanalyzeMethodPicker({
   }, [jobId, batch, reloadKey]);
 
   const blockedReason = batch ? null : inheritBlockedReason(preview);
+  const keepBlocked = batch ? null : keepAiBlockedReason(preview);
   const executionHint = batch ? null : lastExecutionHint(preview);
   const aiConfigured = Boolean(capabilities?.enabled);
 
@@ -96,9 +99,10 @@ export default function ReanalyzeMethodPicker({
     onStateChange?.({ preview, capabilities });
   }, [preview, capabilities, onStateChange]);
 
-  // 继承不可用时保持默认选中并禁用提交，等用户主动选择第二项；不替用户改选大模型。
+  // 继承不可用时保持默认选中并禁用提交，等用户主动选择其它可选项；不替用户改选大模型。
 
   const selectInherit = () => onChange({ ...value, checkMethod: "inherit" });
+  const selectKeepAi = () => onChange({ checkMethod: "rules_only_keep_ai", aiProfileId: "" });
   const selectAi = () =>
     onChange({ checkMethod: "ai", aiProfileId: value.aiProfileId || capabilities?.active_profile_id || "" });
 
@@ -141,6 +145,37 @@ export default function ReanalyzeMethodPicker({
           {blockedReason ? (
             <p className="mt-1 text-xs leading-5 text-danger-600" data-testid={`${testId}-inherit-blocked`}>
               {blockedReason}
+            </p>
+          ) : null}
+        </div>
+      </label>
+      <label
+        className={cn(
+          "flex items-start gap-3 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3",
+          disabled || keepBlocked ? "cursor-not-allowed opacity-60" : "cursor-pointer",
+        )}
+      >
+        <input
+          type="radio"
+          name={`${testId}-method`}
+          checked={value.checkMethod === "rules_only_keep_ai"}
+          disabled={disabled || Boolean(keepBlocked) || (!batch && !preview && !loadError)}
+          onChange={selectKeepAi}
+          data-testid={`${testId}-rules-only-keep-ai`}
+          className="mt-0.5 h-4 w-4 border-slate-300 text-primary-600 focus:ring-primary-500"
+        />
+        <div className="min-w-0">
+          <div className="text-sm font-medium text-slate-800">
+            {batch ? "仅重跑本地规则并保留已保存大模型结果（逐条复用）" : "仅重跑本地规则（保留上次大模型结果）"}
+          </div>
+          <p className="mt-1 text-xs leading-5 text-slate-500" data-testid={`${testId}-keep-ai-summary`}>
+            {batch
+              ? "每条材料仅重跑本地规则并无损保留原大模型意见，重新合并与分组，零大模型调用；无可用 AI 结果的条目会单独报错。"
+              : loadError || keepAiSummary(preview)}
+          </p>
+          {keepBlocked ? (
+            <p className="mt-1 text-xs leading-5 text-danger-600" data-testid={`${testId}-keep-ai-blocked`}>
+              {keepBlocked}
             </p>
           ) : null}
         </div>

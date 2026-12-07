@@ -3781,7 +3781,11 @@ def delete_job(job_id: str) -> Dict[str, Any]:
 
 
 async def start_analysis(
-    job_id: str, body: Optional[Dict[str, Any]] = None, *, ai_resume_archive: str | None = None
+    job_id: str,
+    body: Optional[Dict[str, Any]] = None,
+    *,
+    ai_resume_archive: str | None = None,
+    ai_reuse_archive: str | None = None,
 ) -> Dict[str, Any]:
     """Queue a job for async processing and return started status."""
     job_dir = UPLOAD_ROOT / job_id
@@ -3853,10 +3857,21 @@ async def start_analysis(
     use_local_rules = True if local_rules_flag is None else local_rules_flag
     if not use_local_rules and not use_ai_assist:
         raise HTTPException(422, "请至少启用本地检查或大模型检查")
+    if ai_resume_archive and ai_reuse_archive:
+        raise HTTPException(422, "conflicting analysis parameters: cannot combine resume and reuse")
     ai_profile_id = body.get("ai_profile_id") or None
     ai_runtime = None
     selected_model = None
-    if use_ai_assist:
+    stored_ai_config = (
+        existing_status.get("ai_configuration")
+        if isinstance(existing_status.get("ai_configuration"), dict)
+        else None
+    )
+    if ai_reuse_archive:
+        # 保留已保存 AI 重跑规则时跳过在线大模型鉴权/档案校验，保留原配置元数据供报告展示。
+        ai_profile_id = ai_profile_id or existing_status.get("ai_profile_id")
+        selected_model = (stored_ai_config or {}).get("model")
+    elif use_ai_assist:
         from src.services.ai_model_settings import resolve_runtime
         try:
             ai_runtime = resolve_runtime(ai_profile_id)
@@ -3931,6 +3946,7 @@ async def start_analysis(
         **preserved_context,
         "job_id": job_id,
         **({"ai_resume_archive": ai_resume_archive} if ai_resume_archive else {}),
+        **({"ai_reuse_archive": ai_reuse_archive} if ai_reuse_archive else {}),
         "status": "queued",
         "document_scope_request_id": body.get("document_scope_request_id"),
         "writing_scope_request_id": body.get("writing_scope_request_id"),
@@ -3939,7 +3955,11 @@ async def start_analysis(
         "use_local_rules": use_local_rules,
         "use_ai_assist": use_ai_assist,
         "ai_profile_id": ai_profile_id,
-        "ai_configuration": {key: ai_runtime[key] for key in ("id", "name", "model", "revision")} if ai_runtime else None,
+        "ai_configuration": (
+            {key: ai_runtime[key] for key in ("id", "name", "model", "revision")}
+            if ai_runtime
+            else (stored_ai_config if ai_reuse_archive else None)
+        ),
         "mode": mode,
         "fiscal_year": fiscal_year,
         "doc_type": doc_type,
@@ -3955,8 +3975,10 @@ async def start_analysis(
         from src.services.ai_model_settings import save_job_snapshot
         save_job_snapshot(job_dir, ai_runtime)
         write_json_file(status_file, payload)
-        from src.services.check_progress import initialize_progress
+        from src.services.check_progress import initialize_progress, update_progress
         initialize_progress(job_id, use_local_rules, use_ai_assist, selected_model)
+        if ai_reuse_archive:
+            update_progress(job_id, "ai", state="completed", current_step="复用已保存的大模型检查结果（跳过重跑）")
         # WP3-A：任何一次分析启动之前，先让上一次的复核立刻失效。
         # 挂在这里而不是某个具体路由，是为了让"从队列点开始分析"这条路径
         # 也走同一套失效逻辑（详见 _invalidate_reviews_before_analysis_start）。
@@ -4038,7 +4060,8 @@ async def reanalyze_job(
         raise HTTPException(422, "无效的分析模式")
     ai_flag = normalize_request_flag(body.get("use_ai_assist"), "use_ai_assist")
     local_flag = normalize_request_flag(body.get("use_local_rules"), "use_local_rules")
-    if ai_flag:
+    keep_saved_ai = resolved["check_method"] == "rules_only_keep_ai"
+    if ai_flag and not keep_saved_ai:
         if selected_mode != "dual":
             raise HTTPException(422, "大模型检查需要使用 dual 模式")
         from src.services.ai_model_settings import resolve_runtime
@@ -4057,6 +4080,29 @@ async def reanalyze_job(
     if local_flag is False and (selected_mode == "legacy" or not ai_flag):
         raise HTTPException(422, "请至少启用本地检查或大模型检查")
     from src.services.legacy_history_guard import archive_before_reanalysis
+    if keep_saved_ai:
+        from src.services.ai_resume import saved_reusable_ai
+        stored = read_json_file(source_job_dir / "status.json", default={})
+        reusable = saved_reusable_ai(stored)
+        if not reusable:
+            raise HTTPException(409, "当前材料没有可复用的已保存大模型检查结果，无法仅重跑规则并保留 AI")
+        if calculate_file_checksum(protected_source_pdf) != reusable["pdf_sha256"]:
+            raise HTTPException(409, "当前原件与已保存 AI 结果的 PDF 指纹不一致")
+        archive = archive_before_reanalysis(source_job_dir, REANALYZE_EPHEMERAL_FILES)
+        if not archive:
+            raise HTTPException(409, "当前结果无法冻结用于保留 AI 的规则重跑")
+        _clear_reanalyze_ephemeral_files(source_job_dir, protected_source_pdf)
+        started = await start_analysis(source_job_id, body, ai_reuse_archive=archive["archive_sha256"])
+        return {
+            **started,
+            "source_job_id": source_job_id,
+            "job_id": source_job_id,
+            "check_method": "rules_only_keep_ai",
+            "reuse_saved_ai": True,
+            "source_revision": reusable["source_revision"],
+            "preserved_ai_findings_count": len(reusable["ai_issues"]),
+            "inheritance_warnings": [],
+        }
     if resume:
         from src.services.ai_resume import saved_partial
         # 读取未投影的结果，避免漏掉已被工作台归并或筛选的 AI 原始意见。
@@ -4074,15 +4120,8 @@ async def reanalyze_job(
         started = await start_analysis(source_job_id, body, ai_resume_archive=archive["archive_sha256"])
         return {**started, "source_job_id": source_job_id, "check_method": "inherit",
                 "resume_failed_ai": True, "source_revision": partial["source_revision"]}
-    archive_before_reanalysis(source_job_dir,REANALYZE_EPHEMERAL_FILES)
-    for filename in REANALYZE_EPHEMERAL_FILES:
-        target_path = source_job_dir / filename
-        if target_path.resolve()==protected_source_pdf:
-            continue  # 用户原件可以就叫 report.pdf / annotated.pdf，不能当派生产物删掉。
-        try:
-            target_path.unlink(missing_ok=True)
-        except Exception:
-            logger.exception("Failed to clear stale reanalyze artifact %s", target_path)
+    archive_before_reanalysis(source_job_dir, REANALYZE_EPHEMERAL_FILES)
+    _clear_reanalyze_ephemeral_files(source_job_dir, protected_source_pdf)
 
     started = await start_analysis(source_job_id, body)
     return {
@@ -4138,19 +4177,35 @@ async def _invalidate_reviews_before_analysis_start(job_id: str) -> None:
         )
 
 
-async def reanalyze_all_jobs(body: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Clone and requeue all eligible existing jobs."""
-    request_body = dict(body or {})
-    include_active = bool(request_body.pop("include_active", False))
-    latest_per_department = bool(request_body.pop("latest_per_department", True))
-    direct_department_only = bool(request_body.pop("direct_department_only", False))
+def _clear_reanalyze_ephemeral_files(source_job_dir: Path, protected_source_pdf: Path) -> None:
+    for filename in REANALYZE_EPHEMERAL_FILES:
+        target_path = source_job_dir / filename
+        if target_path.resolve() == protected_source_pdf:
+            continue  # 用户原件可以就叫 report.pdf / annotated.pdf，不能当派生产物删掉。
+        try:
+            target_path.unlink(missing_ok=True)
+        except Exception:
+            logger.exception("Failed to clear stale reanalyze artifact %s", target_path)
 
-    source_job_dirs = sorted(iter_job_dirs(), key=get_job_quick_timestamp, reverse=True)
-    created: List[Dict[str, Any]] = []
-    skipped: List[Dict[str, Any]] = []
-    failed: List[Dict[str, Any]] = []
+
+def _is_review_completed_payload(status_payload: Dict[str, Any]) -> bool:
+    if str(status_payload.get("review_status") or "").strip().lower() == "completed":
+        return True
+    rr = status_payload.get("review_report")
+    if isinstance(rr, dict):
+        ob = rr.get("obligation_review")
+        if isinstance(ob, dict) and str(ob.get("session_status") or "").strip().lower() == "completed":
+            return True
+    return False
+
+
+def _collect_default_reanalyze_candidates(
+    source_job_dirs: List[Path],
+    latest_per_department: bool,
+    direct_department_only: bool,
+    skipped: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
     candidates: List[Dict[str, Any]] = []
-
     if latest_per_department and ORG_AVAILABLE:
         seen_scopes = set()
         for job_dir in source_job_dirs:
@@ -4239,6 +4294,52 @@ async def reanalyze_all_jobs(body: Optional[Dict[str, Any]] = None) -> Dict[str,
                     "department": None,
                 }
             )
+    return candidates
+
+
+async def reanalyze_all_jobs(body: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Clone and requeue all eligible existing jobs (or an explicit job_ids subset)."""
+    request_body = dict(body or {})
+    include_active = bool(request_body.pop("include_active", False))
+    latest_per_department = bool(request_body.pop("latest_per_department", True))
+    direct_department_only = bool(request_body.pop("direct_department_only", False))
+    skip_completed_reviews = bool(request_body.pop("skip_completed_reviews", False))
+    targeted_job_ids: Optional[List[str]] = None
+    if "job_ids" in request_body:
+        raw_ids = request_body.pop("job_ids")
+        if raw_ids is not None:
+            valid_ids = _organization_batch_job_ids({"job_ids": raw_ids})
+            seen: set[str] = set()
+            targeted_job_ids = []
+            for item in raw_ids:
+                if item in valid_ids and item not in seen:
+                    seen.add(item)
+                    targeted_job_ids.append(item)
+
+    created: List[Dict[str, Any]] = []
+    skipped: List[Dict[str, Any]] = []
+    failed: List[Dict[str, Any]] = []
+    candidates: List[Dict[str, Any]] = []
+
+    if targeted_job_ids is not None:
+        requested_total = len(targeted_job_ids)
+        for source_job_id in targeted_job_ids:
+            job_dir = UPLOAD_ROOT / source_job_id
+            if not job_dir.is_dir():
+                failed.append({"source_job_id": source_job_id, "status_code": 404, "detail": "source job_id does not exist"})
+                continue
+            candidates.append({
+                "job_dir": job_dir,
+                "job_id": source_job_id,
+                "status_payload": get_job_status_payload(source_job_id),
+                "department": None,
+            })
+    else:
+        source_job_dirs = sorted(iter_job_dirs(), key=get_job_quick_timestamp, reverse=True)
+        requested_total = len(source_job_dirs)
+        candidates = _collect_default_reanalyze_candidates(
+            source_job_dirs, latest_per_department, direct_department_only, skipped
+        )
 
     for candidate in candidates:
         source_job_id = str(candidate["job_id"])
@@ -4258,6 +4359,20 @@ async def reanalyze_all_jobs(body: Optional[Dict[str, Any]] = None) -> Dict[str,
                         "scope_level": selection_scope.get("scope_level"),
                         "status": current_status,
                         "reason": "active_analysis",
+                    }
+                )
+                continue
+            if skip_completed_reviews and _is_review_completed_payload(status_payload):
+                skipped.append(
+                    {
+                        "source_job_id": source_job_id,
+                        "department_id": department.get("department_id"),
+                        "department_name": department.get("department_name"),
+                        "scope_id": selection_scope.get("scope_id"),
+                        "scope_name": selection_scope.get("scope_name"),
+                        "scope_level": selection_scope.get("scope_level"),
+                        "status": current_status,
+                        "reason": "review_completed",
                     }
                 )
                 continue
@@ -4311,7 +4426,7 @@ async def reanalyze_all_jobs(body: Optional[Dict[str, Any]] = None) -> Dict[str,
         "include_active": include_active,
         "latest_per_department": latest_per_department,
         "direct_department_only": direct_department_only,
-        "requested_count": len(source_job_dirs),
+        "requested_count": requested_total,
         "selected_count": len(candidates),
         "created_count": len(created),
         "skipped_count": len(skipped),

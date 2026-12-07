@@ -125,6 +125,8 @@ class DualModeAnalyzer:
         self.ai_service = None  # 延迟初始化
         self._ai_resume: dict[str, Any] | None = None
         self._resume_receipt: dict[str, Any] | None = None
+        self._ai_reuse: dict[str, Any] | None = None
+        self._reuse_receipt: dict[str, Any] | None = None
         self.engine_runner = EngineRuleRunner()
         self.ai_locator = None
         self.ai_sequential_enabled = (
@@ -135,16 +137,19 @@ class DualModeAnalyzer:
     async def analyze(
         self, job_context: JobContext, config: Optional[AnalysisConfig] = None,
         *, ai_resume: dict[str, Any] | None = None,
+        ai_reuse: dict[str, Any] | None = None,
     ) -> DualModeResponse:
         # 配置、调用留痕、规则回执均按任务隔离，切换模型只影响后续任务。
         config = (config or AnalysisConfig()).model_copy(deep=True)
         scoped = copy.copy(self)
         scoped._ai_resume = ai_resume
         scoped._resume_receipt = None
+        scoped._ai_reuse = ai_reuse
+        scoped._reuse_receipt = None
         scoped.engine_runner = copy.copy(self.engine_runner)
         scoped._runtime_ai_config = None
         scoped._runtime_ai_error = None
-        if config.ai_enabled:
+        if config.ai_enabled and not ai_reuse:
             from src.services.ai_model_settings import resolve_job_runtime, create_client
             try:
                 scoped._runtime_ai_config = resolve_job_runtime(job_context.job_id, config.ai_profile_id)
@@ -189,7 +194,7 @@ class DualModeAnalyzer:
         # 按模型单次超时、文本分段和重试计算预算。
         from src.services.ai_model_settings import audit_time_budget
         TIMEOUT_SECONDS = audit_time_budget(config.ai_timeout)
-        if config.enable_ai_analysis and config.ai_enabled:
+        if config.enable_ai_analysis and config.ai_enabled and not self._ai_reuse:
             from src.services.document_profile_resolver import resolve_report_kind_from_path
             if resolve_report_kind_from_path(job_context.pdf_path, job_context.page_texts) == "final":
                 from src.engine.ai.audit_prompts import SPECIALTIES
@@ -234,7 +239,7 @@ class DualModeAnalyzer:
             rule_started_at = time.time()
             
             # 创建任务（并行启动）
-            ai_enabled = bool(config.enable_ai_analysis and config.ai_enabled)
+            ai_enabled = bool(config.enable_ai_analysis and config.ai_enabled and not self._ai_reuse)
             rule_enabled = bool(config.rule_enabled)
 
             ai_task = (
@@ -305,11 +310,15 @@ class DualModeAnalyzer:
             save_snapshot(job_context.job_id, {
                 "status": "processing",
                 "progress": 70,
-                "stage": "本地规则已完成，AI 正在审计..." if ai_task is not None else "本地规则已完成",
+                "stage": (
+                    "本地规则已完成，AI 正在审计..."
+                    if ai_task is not None
+                    else ("本地规则已完成，正在合并已保存的大模型结果" if self._ai_reuse else "本地规则已完成")
+                ),
                 "ai_findings": [],
                 "rule_findings": rule_findings,
                 "meta": {
-                    "ai_status": "processing" if ai_task is not None else "disabled",
+                    "ai_status": "processing" if ai_task is not None else ("reused" if self._ai_reuse else "disabled"),
                     "rule_error": rule_error,
                     "rule_started_at": rule_started_at,
                     "rule_done_at": rule_done_at,
@@ -376,7 +385,17 @@ class DualModeAnalyzer:
                             'calls': len(ai_call_ledger),
                         })
             
-            if self._ai_resume and self._resume_receipt is None:
+            if self._ai_reuse is not None:
+                ai_findings = [IssueItem.model_validate(item) for item in self._ai_reuse["ai_issues"]]
+                completed_ai_findings = list(ai_findings)
+                metrics.provider_stats = list(self._ai_reuse.get("prior_provider_stats") or [])
+                metrics.ai_locator_outcomes = list(self._ai_reuse.get("prior_ai_locator_outcomes") or [])
+                self._reuse_receipt = {
+                    "mode": "rules_only_keep_ai",
+                    "source_revision": self._ai_reuse["source_revision"],
+                    "reused_findings_count": len(ai_findings),
+                }
+            elif self._ai_resume and self._resume_receipt is None:
                 # 续跑超时或未能进入专业窗口时，仍交付原有意见和覆盖回执，
                 # 并把失败归到本次续跑。不能用空结果覆盖上一轮已完成部分。
                 ai_findings = [IssueItem.model_validate(item) for item in self._ai_resume["ai_issues"]]
@@ -412,7 +431,7 @@ class DualModeAnalyzer:
             })
             
             # 4. 处理 AI 定位增强
-            if config.enable_ai_locator:
+            if config.enable_ai_locator and not self._ai_reuse:
                 update_progress(job_context.job_id, "ai", current_step="文本检查已结束，正在完成证据定位")
                 rule_findings = await self._enhance_with_ai_locator(
                     job_context, rule_findings, metrics
@@ -437,9 +456,13 @@ class DualModeAnalyzer:
             
             # 保存最终快照
             ai_coverage = getattr(self.ai_service, "ai_coverage", None) if self.ai_service is not None else None
-            if self._ai_resume and not ai_coverage:
+            if self._ai_reuse is not None and not ai_coverage:
+                ai_coverage = self._ai_reuse.get("coverage")
+            elif self._ai_resume and not ai_coverage:
                 ai_coverage = self._ai_resume["coverage"]
             ai_diagnostics = getattr(self.ai_service, "audit_diagnostics", None) if self.ai_service is not None else None
+            if self._ai_reuse is not None and ai_diagnostics is None:
+                ai_diagnostics = self._ai_reuse.get("prior_ai_audit_diagnostics")
             save_snapshot(job_context.job_id, {
                 "ai_findings": ai_findings,
                 "rule_findings": rule_findings,
@@ -494,9 +517,14 @@ class DualModeAnalyzer:
                     "provider_stats": metrics.provider_stats,
                     "ai_call_ledger": ai_call_ledger,
                     # 覆盖缺口（如审计窗口上限触发）：degraded 判定依据
-                    "ai_window_errors": list(getattr(self.ai_service, "ai_errors", []) or []) if self.ai_service is not None else [],
+                    "ai_window_errors": (
+                        list(self._ai_reuse.get("prior_ai_window_errors") or [])
+                        if self._ai_reuse is not None
+                        else (list(getattr(self.ai_service, "ai_errors", []) or []) if self.ai_service is not None else [])
+                    ),
                     "ai_coverage": ai_coverage,
                     **({"ai_resume": self._resume_receipt} if self._resume_receipt else {}),
+                    **({"ai_reuse": self._reuse_receipt} if self._reuse_receipt else {}),
                     "ai_audit_diagnostics": ai_diagnostics,
                     "ai_locator_outcomes": metrics.ai_locator_outcomes,
                     "rule_execution_summary": rule_execution_summary,

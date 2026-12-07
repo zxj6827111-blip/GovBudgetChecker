@@ -67,6 +67,10 @@ assert.deepEqual(
   { check_method: "ai" },
   "空模型 = 系统当前模型，由后端解析，前端不静默填别的 id",
 );
+assert.deepEqual(
+  buildReanalyzeRequestBody({ checkMethod: "rules_only_keep_ai", aiProfileId: "" }),
+  { check_method: "rules_only_keep_ai" },
+);
 
 // --- 继承可用性判断 -------------------------------------------------------
 
@@ -158,6 +162,32 @@ assert.equal(
   canSubmitReanalyze({ checkMethod: "ai", aiProfileId: "model-b" }, preview({ inherit: { available: false, message: "历史未知" } }), capabilities, false),
   true,
   "用户主动选择第二项后才允许提交",
+);
+
+// --- 仅重跑规则并保留 AI（keep_ai） -----------------------------------------
+
+assert.equal(
+  canSubmitReanalyze(
+    { checkMethod: "rules_only_keep_ai", aiProfileId: "" },
+    { ...preview(), keep_ai: { available: true, message: null, ai_findings_count: 5, source_revision: "rev-1", ai_state: "succeeded" } },
+    { ...capabilities, enabled: false },
+    false,
+  ),
+  true,
+  "即使在线大模型停用，有可复用 AI 结果时仍允许仅重跑规则并保留 AI",
+);
+assert.equal(
+  canSubmitReanalyze(
+    { checkMethod: "rules_only_keep_ai", aiProfileId: "" },
+    { ...preview(), keep_ai: { available: false, message: "无可用大模型结果", ai_findings_count: 0, source_revision: null, ai_state: null } },
+    capabilities,
+    false,
+  ),
+  false,
+);
+assert.match(
+  describeCheckMethod({ checkMethod: "rules_only_keep_ai", aiProfileId: "" }, capabilities),
+  /仅重跑本地规则.*保留上次大模型/,
 );
 
 console.log("reanalyzeOptions: all assertions passed");

@@ -338,8 +338,10 @@ def _safe_write(job_dir: Path, payload: Dict[str, Any]) -> None:
                 merged_payload.setdefault(key, existing[key])
 
         job_status = str(payload.get("status") or "unknown")
-        if job_status in runtime.ACTIVE_ANALYSIS_STATUSES and existing.get("ai_resume_archive"):
-            merged_payload.setdefault("ai_resume_archive", existing["ai_resume_archive"])
+        if job_status in runtime.ACTIVE_ANALYSIS_STATUSES:
+            for archive_key in ("ai_resume_archive", "ai_reuse_archive"):
+                if existing.get(archive_key):
+                    merged_payload.setdefault(archive_key, existing[archive_key])
         if job_status in runtime.TERMINAL_ANALYSIS_STATUSES or job_status == "cancelled":
             from src.services.check_progress import finish_incomplete
             finish_incomplete(job_dir.name, "cancelled" if job_status == "cancelled" else "failed")
@@ -899,11 +901,21 @@ async def _run_pipeline_body(job_dir: Path, *, candidate_only: bool = False) -> 
         # legacy 路径没有 AI 能力：强制按"未请求 AI"执行；原始请求留痕进 ai_execution
         use_ai_assist = raw_use_ai_assist and dual_mode_enabled
         prior_ai = None
+        reused_ai = None
+        if status_data.get("ai_resume_archive") and status_data.get("ai_reuse_archive"):
+            raise ValueError("不能同时启用续跑与保留AI重跑")
         if status_data.get("ai_resume_archive") and not candidate_only:
             from src.services.ai_resume import read_archived_partial
             if not use_ai_assist:
                 raise ValueError("续跑要求启用已保存的大模型检查方式")
             prior_ai = read_archived_partial(job_dir, status_data["ai_resume_archive"])
+        if status_data.get("ai_reuse_archive") and not candidate_only:
+            from src.services.ai_resume import read_archived_reusable_ai
+            if not dual_mode_enabled:
+                raise ValueError("保留AI重跑需要启用双模式")
+            reused_ai = read_archived_reusable_ai(job_dir, status_data["ai_reuse_archive"])
+            use_ai_assist = True
+            ai_requested = True
 
         # 标记 processing
         _safe_write(
@@ -926,8 +938,9 @@ async def _run_pipeline_body(job_dir: Path, *, candidate_only: bool = False) -> 
         )
 
         pdf_path = _find_first_pdf(job_dir)
-        if prior_ai and await asyncio.to_thread(runtime.calculate_file_checksum, pdf_path) != prior_ai["pdf_sha256"]:
-            raise ValueError("续跑开始时原件指纹已变化")
+        expected_ai_hash = (prior_ai or reused_ai or {}).get("pdf_sha256")
+        if expected_ai_hash and await asyncio.to_thread(runtime.calculate_file_checksum, pdf_path) != expected_ai_hash:
+            raise ValueError("重跑开始时原件指纹已变化")
         declared_report_kind = report_kind
         if not report_kind or report_kind == "unknown":
             report_kind = runtime.normalize_report_kind(
@@ -1505,19 +1518,22 @@ async def _run_pipeline_body(job_dir: Path, *, candidate_only: bool = False) -> 
                 },
             )
 
+            run_live_ai = bool(use_ai_assist and not reused_ai)
             analysis_config = AnalysisConfig(
                 dual_mode=True,
-                ai_enabled=use_ai_assist,
+                ai_enabled=run_live_ai,
                 ai_profile_id=status_data.get("ai_profile_id"),
                 rule_enabled=use_local_rules,
                 merge_enabled=True,
-                enable_ai_analysis=use_ai_assist,
-                enable_ai_locator=use_ai_assist and not prior_ai,
+                enable_ai_analysis=run_live_ai,
+                enable_ai_locator=run_live_ai and not prior_ai,
                 ai_fallback_on_error=True,
             )
 
             # 执行双模式分析
-            if prior_ai:
+            if reused_ai:
+                dual_result = await dual_analyzer.analyze(job_context, analysis_config, ai_reuse=reused_ai)
+            elif prior_ai:
                 dual_result = await dual_analyzer.analyze(job_context, analysis_config, ai_resume=prior_ai)
             else:
                 dual_result = await dual_analyzer.analyze(job_context, analysis_config)
@@ -1527,22 +1543,35 @@ async def _run_pipeline_body(job_dir: Path, *, candidate_only: bool = False) -> 
             ai_error = str(dual_result.meta.get("ai_error") or "").strip()
             if use_local_rules and rule_error:
                 raise RuntimeError(f"local_rules_failed:{rule_error}")
-            if use_ai_assist and (ai_error or dual_result.meta.get("fallback")):
-                analysis_quality_status = "degraded"
 
             # 组装最终返回体（双模式结构）
             dual_ai_findings = [item.dict() for item in dual_result.ai_findings]
             dual_rule_findings = [item.dict() for item in dual_result.rule_findings]
-            # AI 执行状态机（P0）：从调用留痕推导，无留痕禁止呈现为已执行
-            ai_execution = build_ai_execution(
-                ai_requested,
-                ai_error=str(dual_result.meta.get("ai_error") or ""),
-                fallback=dual_result.meta.get("fallback"),
-                call_ledger=dual_result.meta.get("ai_call_ledger") or [],
-                provider_stats=dual_result.meta.get("provider_stats") or [],
-                window_errors=dual_result.meta.get("ai_window_errors") or [],
-                coverage=dual_result.meta.get("ai_coverage"),
-            )
+            if reused_ai:
+                ai_execution = dict(reused_ai.get("prior_execution") or {})
+                ai_execution.setdefault("version", 1)
+                ai_execution["requested"] = True
+                if ai_execution.get("state") not in {"succeeded", "degraded"}:
+                    cov = dual_result.meta.get("ai_coverage") or {}
+                    win_err = dual_result.meta.get("ai_window_errors") or []
+                    ai_execution["state"] = "degraded" if (cov.get("status") == "partial" or win_err) else "succeeded"
+                ai_execution["reused"] = True
+                ai_execution["reused_from_revision"] = reused_ai["source_revision"]
+                if ai_execution.get("state") == "degraded":
+                    analysis_quality_status = "degraded"
+            else:
+                if use_ai_assist and (ai_error or dual_result.meta.get("fallback")):
+                    analysis_quality_status = "degraded"
+                # AI 执行状态机（P0）：从调用留痕推导，无留痕禁止呈现为已执行
+                ai_execution = build_ai_execution(
+                    ai_requested,
+                    ai_error=str(dual_result.meta.get("ai_error") or ""),
+                    fallback=dual_result.meta.get("fallback"),
+                    call_ledger=dual_result.meta.get("ai_call_ledger") or [],
+                    provider_stats=dual_result.meta.get("provider_stats") or [],
+                    window_errors=dual_result.meta.get("ai_window_errors") or [],
+                    coverage=dual_result.meta.get("ai_coverage"),
+                )
             from src.services.ai_execution import summarize_ai_diagnostics
             ai_diagnostics = summarize_ai_diagnostics(dual_result.meta)
             # R4/R5（2026-11-20 复审）：正文校正消费回执（规则进程收割）随
@@ -1620,15 +1649,16 @@ async def _run_pipeline_body(job_dir: Path, *, candidate_only: bool = False) -> 
                     "report_year": report_year,
                     "report_kind": report_kind,
                     "elapsed_ms": dual_result.meta.get("elapsed_ms", {}),
-                    "tokens": dual_result.meta.get("tokens", {}),
+                    "tokens": dual_result.meta.get("tokens") or (reused_ai.get("prior_tokens") if reused_ai else {}) or {},
                     "page_extraction": page_assessment,
                     "ai_execution": ai_execution,
                     **ai_diagnostics,
                     "ai_coverage": dual_result.meta.get("ai_coverage"),
                     **({"ai_resume": dual_result.meta["ai_resume"]} if "ai_resume" in dual_result.meta else {}),
+                    **({"ai_reuse": dual_result.meta["ai_reuse"]} if "ai_reuse" in dual_result.meta else {}),
                     "ai_audit_diagnostics": dual_result.meta.get("ai_audit_diagnostics"),
                     "ai_locator_outcomes": dual_result.meta.get("ai_locator_outcomes") or [],
-                    "ai_configuration": status_data.get("ai_configuration"),
+                    "ai_configuration": status_data.get("ai_configuration") or (reused_ai.get("prior_ai_configuration") if reused_ai else None),
                     "rule_execution_summary": dual_result.meta.get(
                         "rule_execution_summary"
                     )
