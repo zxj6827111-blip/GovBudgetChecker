@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -829,12 +830,9 @@ async def test_targeted_batch_org_filters_corrupt_status_isolation_cancel_retry_
     _make_dual_job(upload_root, "dept-old", ai_state="succeeded")
     _make_dual_job(upload_root, "dept-latest", ai_state="succeeded")
     _make_dual_job(upload_root, "sub-1", ai_state="succeeded")
-    st_old = json.loads((upload_root / "dept-old" / "status.json").read_text())
-    st_old["ts"] = 100.0
-    (upload_root / "dept-old" / "status.json").write_text(json.dumps(st_old), encoding="utf-8")
-    st_latest = json.loads((upload_root / "dept-latest" / "status.json").read_text())
-    st_latest["ts"] = 200.0
-    (upload_root / "dept-latest" / "status.json").write_text(json.dumps(st_latest), encoding="utf-8")
+    # 批量筛选按状态文件修改时间排序，显式设置时间以避免文件系统时钟精度影响。
+    os.utime(upload_root / "dept-old" / "status.json", (100, 100))
+    os.utime(upload_root / "dept-latest" / "status.json", (200, 200))
 
     scopes = {
         "dept-old": {"department_id": "d-1", "department_name": "机关事务局", "scope_id": "d-1", "scope_name": "机关事务局", "scope_level": "department"},
