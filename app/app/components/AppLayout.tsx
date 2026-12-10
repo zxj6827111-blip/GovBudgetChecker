@@ -16,8 +16,8 @@ interface AppLayoutProps {
 // Task 2 新增的 8+1 项导航路由前缀（app/app/(workspace)/ 路由组）。
 // 这些页面自带完整的新版 Header + 侧栏导航（见 (workspace)/layout.tsx），
 // 因此必须让旧版 AppLayout 在这些路径下不渲染旧 Header/Sidebar，
-// 否则会出现新旧两套导航同屏叠加。旧入口（gbc-ui-demo、task/[job_id] 等）
-// 保持不动，仍走旧版 chrome，直到 Task 10 统一收尾时再下线。
+// 否则会出现新旧两套导航同屏叠加。其余非工作台页面（如 /department、[task] 兼容页等）
+// 继续沿用旧版外框，避免影响未迁移路由。
 const WORKSPACE_ROUTE_PREFIXES = [
   "/supervision",
   "/workbench",
@@ -48,7 +48,6 @@ export default function AppLayout({ children }: AppLayoutProps) {
   const shouldHideChrome =
     pathname === "/" ||
     pathname === "/login" ||
-    pathname?.startsWith("/viewer/") ||
     isWorkspaceRoute(pathname);
   const shouldAutoHideSidebar = pathname?.startsWith("/task/") ?? false;
   const lastNonTaskSidebarStateRef = useRef(true);

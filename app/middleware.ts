@@ -100,17 +100,46 @@ function requestOriginUrl(request: NextRequest): URL {
   return url;
 }
 
+function safeDecodeSegment(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
 export function middleware(request: NextRequest) {
   const { pathname, search } = request.nextUrl;
 
-  // Task 9 旧 URL 重定向：旧单体「导出归档」深链（/viewer/gbc-ui-demo?page=archive）
-  // 已由新 UI 的 /archive 承接（能力迁移完成），老链接不得 404 也不得留在旧页。
-  // 其余旧单体入口（默认页/上传/任务等）保持可访问，Task 10 收尾时统一处理。
-  if (pathname === "/viewer/gbc-ui-demo" && request.nextUrl.searchParams.get("page") === "archive") {
-    const archiveUrl = requestOriginUrl(request);
-    archiveUrl.pathname = "/archive";
-    archiveUrl.search = "";
-    return withSecurityHeaders(NextResponse.redirect(archiveUrl));
+  // 旧单体 Demo（/viewer/gbc-ui-demo）及旧 PDF 预览路由（/viewer/<job_id>）已下线，
+  // 统一由正式工作台路由承接，避免历史收藏链接或深链 404。
+  if (pathname === "/viewer/gbc-ui-demo" || pathname === "/viewer/gbc-ui-demo/") {
+    const targetUrl = requestOriginUrl(request);
+    const demoPage = request.nextUrl.searchParams.get("page");
+    targetUrl.search = "";
+    if (demoPage === "archive") {
+      targetUrl.pathname = "/archive";
+    } else if (demoPage === "settings") {
+      targetUrl.pathname = "/settings";
+      const section = request.nextUrl.searchParams.get("section");
+      if (section) {
+        targetUrl.searchParams.set("section", section);
+      }
+    } else if (demoPage === "upload") {
+      targetUrl.pathname = "/upload";
+    } else {
+      targetUrl.pathname = "/workbench";
+    }
+    return withSecurityHeaders(NextResponse.redirect(targetUrl));
+  }
+
+  const legacyViewerMatch = pathname.match(/^\/viewer\/([^/]+)\/?$/);
+  if (legacyViewerMatch) {
+    const targetUrl = requestOriginUrl(request);
+    targetUrl.pathname = "/review";
+    targetUrl.search = "";
+    targetUrl.searchParams.set("job", safeDecodeSegment(legacyViewerMatch[1]));
+    return withSecurityHeaders(NextResponse.redirect(targetUrl));
   }
 
   if (isPublicPath(pathname)) {
