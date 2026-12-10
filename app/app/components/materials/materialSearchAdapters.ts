@@ -331,7 +331,7 @@ export function describeSearchItem(item: MaterialSearchItem): MaterialSearchItem
       status: candidate.status,
     });
     if (decision.canEnter) {
-      reviewHref = `/review?job=${encodeURIComponent(candidate.job_uuid)}`;
+      reviewHref = `/task/${encodeURIComponent(candidate.job_uuid)}`;
     } else {
       reviewBlockedReason = decision.reason;
     }

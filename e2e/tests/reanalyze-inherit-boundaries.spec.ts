@@ -120,11 +120,9 @@ async function installTaskMocks(
   return bodies;
 }
 
-/** 任务页已改为复核工作台（43cb2266）：重新分析入口在「更多」菜单里。 */
-async function openReanalyzeFromWorkbench(page: Page) {
-  await page.goto("/review?job=job-001");
-  await page.getByTestId("gbc-review-tab-more").click();
-  const button = page.getByTestId("gbc-review-reanalyze");
+async function openReanalyzeFromTask(page: Page) {
+  await page.goto("/task/job-001");
+  const button = page.getByTestId("task-reanalyze-button");
   await expect(button).toBeEnabled({ timeout: 20_000 });
   await button.click();
 }
@@ -135,7 +133,7 @@ for (const kind of ["history-unknown", "model-deleted"] as const) {
     await page.context().addCookies([sessionCookie]);
     const bodies = await installTaskMocks(page, kind);
 
-    await openReanalyzeFromWorkbench(page);
+    await openReanalyzeFromTask(page);
 
     const inherit = page.getByTestId("reanalyze-method-picker-inherit");
     const ai = page.getByTestId("reanalyze-method-picker-ai");
@@ -161,7 +159,7 @@ test("继承可用时默认选中按上次方式并可直接提交（对照）",
   await page.context().addCookies([sessionCookie]);
   const bodies = await installTaskMocks(page, "normal");
 
-  await openReanalyzeFromWorkbench(page);
+  await openReanalyzeFromTask(page);
 
   await expect(page.getByTestId("reanalyze-method-picker-inherit")).toBeChecked();
   await expect(page.getByTestId("reanalyze-method-picker-ai")).not.toBeChecked();
@@ -182,7 +180,7 @@ test("当前材料的预览返回前显式大模型选项不能提交", async ({
   const confirm = page.getByTestId("reanalyze-method-confirm");
 
   try {
-    await openReanalyzeFromWorkbench(page);
+    await openReanalyzeFromTask(page);
     await expect(ai).toBeDisabled();
     await expect(confirm).toBeDisabled();
     expect(bodies).toHaveLength(0);

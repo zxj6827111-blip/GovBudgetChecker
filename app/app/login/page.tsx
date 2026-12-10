@@ -12,7 +12,7 @@
  * - 错误提示：danger-*；卡片阴影：shadow-float（令牌阴影，替代硬编码 rgba）。
  * 防回归由 app/tests/hardcodedColorGuard.test.ts 把关。
  *
- * 修复 D（入口切换）：登录成功默认落地 /workbench（新版工作台总览），
+ * 修复 D（入口切换）：登录成功默认落地 /viewer/gbc-ui-demo（旧版工作区入口），
  * 跳转目标的解析与安全校验抽到 lib/loginNextPath.ts（拒绝非 "/" 开头、
  * "//" 协议相对 URL 与 /login 自指，保留 ?next= 深链能力）。
  */
