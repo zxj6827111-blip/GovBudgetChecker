@@ -161,7 +161,7 @@ test("继承可用时默认选中按上次方式并可直接提交（对照）",
   await page.context().addCookies([sessionCookie]);
   const bodies = await installTaskMocks(page, "normal");
 
-  await openReanalyzeFromTask(page);
+  await openReanalyzeFromWorkbench(page);
 
   await expect(page.getByTestId("reanalyze-method-picker-inherit")).toBeChecked();
   await expect(page.getByTestId("reanalyze-method-picker-ai")).not.toBeChecked();
