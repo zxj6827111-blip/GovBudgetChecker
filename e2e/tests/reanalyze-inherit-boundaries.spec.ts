@@ -72,7 +72,11 @@ function optionsPayload(kind: "normal" | "history-unknown" | "model-deleted") {
   return base;
 }
 
-async function installTaskMocks(page: Page, kind: "normal" | "history-unknown" | "model-deleted") {
+async function installTaskMocks(
+  page: Page,
+  kind: "normal" | "history-unknown" | "model-deleted",
+  beforeOptions?: Promise<void>,
+) {
   const bodies: Array<Record<string, unknown>> = [];
   await page.route("**/api/**", async (route) => {
     const request = route.request();
@@ -101,6 +105,7 @@ async function installTaskMocks(page: Page, kind: "normal" | "history-unknown" |
       return json({ status: "done" });
     }
     if (path === "/api/jobs/job-001/reanalyze-options" && method === "GET") {
+      await beforeOptions;
       return json(optionsPayload(kind));
     }
     if (path === "/api/jobs/job-001/reanalyze" && method === "POST") {
@@ -163,6 +168,32 @@ test("继承可用时默认选中按上次方式并可直接提交（对照）",
   await expect(page.getByTestId("reanalyze-method-confirm")).toBeEnabled();
   await page.getByTestId("reanalyze-method-confirm").click();
   await expect.poll(() => bodies).toEqual([{ check_method: "inherit" }]);
+});
+
+test("当前材料的预览返回前显式大模型选项不能提交", async ({ page }) => {
+  test.setTimeout(60_000);
+  await page.context().addCookies([sessionCookie]);
+  let releaseOptions!: () => void;
+  const beforeOptions = new Promise<void>((resolve) => {
+    releaseOptions = resolve;
+  });
+  const bodies = await installTaskMocks(page, "normal", beforeOptions);
+  const ai = page.getByTestId("reanalyze-method-picker-ai");
+  const confirm = page.getByTestId("reanalyze-method-confirm");
+
+  try {
+    await openReanalyzeFromWorkbench(page);
+    await expect(ai).toBeDisabled();
+    await expect(confirm).toBeDisabled();
+    expect(bodies).toHaveLength(0);
+  } finally {
+    releaseOptions();
+  }
+
+  await expect(ai).toBeEnabled();
+  await ai.check();
+  await confirm.click();
+  await expect.poll(() => bodies).toEqual([{ check_method: "ai", ai_profile_id: "model-b" }]);
 });
 
 type DepartmentJobFixture = {

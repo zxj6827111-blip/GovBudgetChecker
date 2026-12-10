@@ -2421,8 +2421,168 @@ async def _invalidate_stale_sessions(
 # ---- 主动失效钩子（写入侧） -------------------------------------------------
 
 
+async def _find_completed_review_in_tx(
+    conn: Any,
+    job_uuid: str,
+    *,
+    for_update: bool = False,
+    link: Optional[review_context_query.ReviewSlotLink] = None,
+    slot_current_version_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    """在当前分析代际上核对是否存在已完成的人工复核会话或有效编辑锁。
+
+    锁顺序严格在 ``material_slots`` 之后先查 ``review_sessions``（必要时 FOR UPDATE），
+    再读 ``analysis_jobs``，避免逆序加锁。不检查 ``current_fact_revision_id``，
+    以便旧版无事实版本指针（legacy）样本也能按 ``analysis_revision`` 正确识别。
+    """
+    from src.services import issue_workflow_store
+
+    normalized = str(job_uuid or "").strip()
+    if not normalized:
+        return {
+            "completed": False,
+            "review_session_id": None,
+            "analysis_basis_token": None,
+            "has_lock": False,
+        }
+
+    suffix = " FOR UPDATE" if for_update else ""
+    session_rows = await conn.fetch(
+        f"""
+        SELECT id::text AS review_session_id,
+               slot_id::text AS slot_id,
+               document_version_id,
+               analysis_job_uuid,
+               analysis_basis_token,
+               status
+        FROM review_sessions
+        WHERE analysis_job_uuid = $1
+        ORDER BY completed_at DESC NULLS LAST, created_at DESC, id DESC{suffix}
+        """,
+        normalized,
+    )
+    sessions = [dict(r) for r in (session_rows or [])]
+
+    job_row = await conn.fetchrow(
+        "SELECT analysis_revision FROM analysis_jobs WHERE job_uuid = $1",
+        normalized,
+    )
+    db_rev = dict(job_row).get("analysis_revision") if job_row is not None else None
+    expected_basis = (
+        review_session_store.build_analysis_basis_token(normalized, db_rev)
+        if db_rev is not None
+        else None
+    )
+
+    if link is None:
+        link = await review_context_query.resolve_slot_link_for_job(conn, normalized)
+    if link is not None and slot_current_version_id is None:
+        slot_row = await review_context_query.load_slot_row_for_review(conn, link.slot_id)
+        if slot_row is not None and slot_row.get("current_document_version_id") is not None:
+            try:
+                slot_current_version_id = int(slot_row["current_document_version_id"])
+            except (TypeError, ValueError):
+                slot_current_version_id = None
+
+    matched_session: Optional[Dict[str, Any]] = None
+    for sess in sessions:
+        if str(sess.get("status") or "").strip().lower() != "completed":
+            continue
+        basis_ok = (expected_basis is None) or (
+            str(sess.get("analysis_basis_token") or "").strip() == expected_basis
+        )
+        if not basis_ok:
+            continue
+        if link is not None:
+            version_match = sess.get("document_version_id") == link.document_version_id
+            pointer_ok = (
+                slot_current_version_id is None
+                or int(slot_current_version_id) == int(link.document_version_id)
+            )
+            if str(sess.get("slot_id") or "") == str(link.slot_id) and version_match and pointer_ok:
+                matched_session = sess
+                break
+        else:
+            matched_session = sess
+            break
+
+    lock = issue_workflow_store.get_review_lock(normalized)
+    valid_lock = False
+    if isinstance(lock, dict):
+        lock_basis = str(lock.get("analysis_basis_token") or "").strip()
+        lock_rev = str(lock.get("analysis_revision") or "").strip()
+        lock_session_id = str(lock.get("review_session_id") or "").strip()
+        basis_matches_lock = (
+            expected_basis is None
+            or (lock_basis and lock_basis == expected_basis)
+            or (db_rev is not None and lock_rev == str(db_rev))
+        )
+        session_invalidated = any(
+            lock_session_id
+            and str(s.get("review_session_id") or "") == lock_session_id
+            and str(s.get("status") or "").strip().lower() == "invalidated"
+            for s in sessions
+        )
+        if basis_matches_lock and not session_invalidated:
+            valid_lock = True
+
+    return {
+        "completed": bool(matched_session or valid_lock),
+        "review_session_id": (
+            str(matched_session.get("review_session_id") or "")
+            if matched_session is not None
+            else (str(lock.get("review_session_id") or "") if valid_lock and isinstance(lock, dict) else None)
+        ),
+        "analysis_basis_token": (
+            str(matched_session.get("analysis_basis_token") or "")
+            if matched_session is not None
+            else expected_basis
+        ),
+        "has_lock": bool(lock),
+    }
+
+
+async def is_job_review_completed(
+    job_uuid: str, *, status_payload: Optional[Dict[str, Any]] = None
+) -> bool:
+    """检查任务在当前分析版本下是否已完成人工复核（含 PostgreSQL 持久化会话与编辑锁）。
+
+    配置了数据库时查询失败绝不静默降级为未完成，由调用方按 fail-closed 保留原任务。
+    """
+    from src.db.connection import DatabaseConnection
+    from src.services import issue_workflow_store
+
+    if isinstance(status_payload, dict):
+        if str(status_payload.get("review_status") or "").strip().lower() == "completed":
+            return True
+        rr = status_payload.get("review_report")
+        if isinstance(rr, dict):
+            ob = rr.get("obligation_review")
+            if isinstance(ob, dict) and str(ob.get("session_status") or "").strip().lower() == "completed":
+                return True
+
+    normalized = str(job_uuid or "").strip()
+    if not normalized:
+        return False
+
+    if not (os.getenv("DATABASE_URL") or "").strip():
+        return bool(issue_workflow_store.get_review_lock(normalized))
+
+    conn = await DatabaseConnection.acquire()
+    try:
+        async with conn.transaction(readonly=True):
+            info = await _find_completed_review_in_tx(conn, normalized, for_update=False)
+            return bool(info.get("completed"))
+    finally:
+        await DatabaseConnection.release(conn)
+
+
 async def invalidate_reviews_for_analysis_restart(
-    job_uuid: str, *, reason: str = INVALIDATION_REASON_ANALYSIS_RESTARTED
+    job_uuid: str,
+    *,
+    reason: str = INVALIDATION_REASON_ANALYSIS_RESTARTED,
+    skip_if_completed: bool = False,
+    dispatch_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """重新分析启动时：让该任务上的活动/已完成复核立刻失效。
 
@@ -2434,13 +2594,18 @@ async def invalidate_reviews_for_analysis_restart(
     已经收口"，代际一变锁就该开——否则用户会遇到"复核已失效但问题还是改不了"。
 
     这里**不**递增 ``analysis_revision``：那是"结果落库"路径的职责
-    （见 ``clear_analysis_result_fingerprint`` 的注释）。本钩子只做两件事：
-    清指纹（让下一次落库必定换代）与失效旧复核。
+    （见 ``clear_analysis_result_fingerprint`` 的注释）。本钩子清指纹并失效旧复核，
+    同时登记排队状态。受保护的批量重跑会一并登记已准备就绪的派发标识，提交后可由队列恢复。
+
+    当 ``skip_if_completed=True`` 时，在槽位与会话行锁之内复核是否已有针对当前
+    分析版本的 completed 会话/有效编辑锁；若已存在则直接返回而不失效、不清锁，
+    消除“筛选通过后、派发前刚完成人工复核”的竞态窗口。
 
     跨存储纪律与前四条写路径一致：清锁在事务**提交之后**做，
     且按 (session, basis) 精确比较——无条件按 job 清会误删并发下新会话的锁。
     """
     from src.db.connection import DatabaseConnection
+    from src.services import issue_workflow_store
 
     # 变量名带安全后缀是有意的：日志门禁要求"插进 message 的裸变量名必须是
     # 可判定安全的标量"（前缀/后缀白名单）。用 `job_uuid` / `invalidated_count`
@@ -2454,6 +2619,17 @@ async def invalidate_reviews_for_analysis_restart(
     # 启动上，而仓库的多数测试都不配库，用异常路径收场只会把日志刷满噪声，
     # 让真正的失败被淹没。
     if not (os.getenv("DATABASE_URL") or "").strip():
+        if skip_if_completed:
+            lock = issue_workflow_store.get_review_lock(job_uuid)
+            if lock:
+                return {
+                    "job_uuid": job_uuid,
+                    "slot_id": lock.get("slot_id"),
+                    "sessions_invalidated": 0,
+                    "skipped_completed": True,
+                    "review_session_id": lock.get("review_session_id"),
+                    "reason": "review_completed",
+                }
         return {
             "job_uuid": job_uuid,
             "slot_id": None,
@@ -2463,25 +2639,66 @@ async def invalidate_reviews_for_analysis_restart(
         }
 
     invalidated_sessions: List[Dict[str, Any]] = []
+    dispatch_pending = False
     slot_uuid: Optional[str] = None
+    skipped_info: Optional[Dict[str, Any]] = None
     conn = await DatabaseConnection.acquire()
     try:
         async with conn.transaction():
             link = await review_context_query.resolve_slot_link_for_job(conn, job_uuid)
             slot_uuid = link.slot_id if link is not None else None
+            slot_current_ver: Optional[int] = None
             if slot_uuid is not None:
                 # 锁顺序：槽位行锁必须在会话行之前（模块顶部 LOCK ORDER）。
-                await review_session_store.lock_slot_row(conn, slot_uuid)
-            invalidated_sessions = await review_session_store.invalidate_sessions_for_job(
-                conn, job_uuid, reason=reason
-            )
-            await review_session_store.clear_analysis_result_fingerprint(conn, job_uuid)
-            if slot_uuid is not None and invalidated_sessions:
-                await MaterialSlotService(conn).refresh_status(
-                    slot_uuid, review_state=REVIEW_REQUIRED
+                locked_slot = await review_session_store.lock_slot_row(conn, slot_uuid)
+                if locked_slot is not None and locked_slot.get("current_document_version_id") is not None:
+                    try:
+                        slot_current_ver = int(locked_slot["current_document_version_id"])
+                    except (TypeError, ValueError):
+                        slot_current_ver = None
+            if skip_if_completed:
+                completed_info = await _find_completed_review_in_tx(
+                    conn,
+                    job_uuid,
+                    for_update=True,
+                    link=link,
+                    slot_current_version_id=slot_current_ver,
                 )
+                if completed_info.get("completed"):
+                    skipped_info = completed_info
+                else:
+                    # 磁盘队列尚未发布时，另一个批次也可能已经取得此任务的重跑资格。
+                    job_status = await conn.fetchval(
+                        "SELECT status FROM analysis_jobs WHERE job_uuid = $1 FOR UPDATE",
+                        job_uuid,
+                    )
+                    if job_status in {"queued", "processing", "running"}:
+                        return {"skipped_active": True, "status": job_status}
+            if skipped_info is None:
+                invalidated_sessions = await review_session_store.invalidate_sessions_for_job(
+                    conn, job_uuid, reason=reason
+                )
+                await review_session_store.clear_analysis_result_fingerprint(conn, job_uuid)
+                queued_rows = await review_session_store.mark_analysis_job_queued(
+                    conn, job_uuid, dispatch_id=dispatch_id
+                )
+                dispatch_pending = bool(dispatch_id and queued_rows)
+                if slot_uuid is not None and invalidated_sessions:
+                    await MaterialSlotService(conn).refresh_status(
+                        slot_uuid, review_state=REVIEW_REQUIRED
+                    )
     finally:
         await DatabaseConnection.release(conn)
+
+    if skipped_info is not None:
+        return {
+            "job_uuid": job_uuid,
+            "slot_id": slot_uuid,
+            "sessions_invalidated": 0,
+            "skipped_completed": True,
+            "review_session_id": skipped_info.get("review_session_id"),
+            "reason": "review_completed",
+        }
 
     # 提交之后：按会话身份精确清锁（fail-closed：失败保留锁，只记运维错误）。
     for item in invalidated_sessions:
@@ -2502,6 +2719,7 @@ async def invalidate_reviews_for_analysis_restart(
         "slot_id": slot_uuid,
         "sessions_invalidated": invalidated_count,
         "reason": reason,
+        "dispatch_pending": dispatch_pending,
     }
 
 

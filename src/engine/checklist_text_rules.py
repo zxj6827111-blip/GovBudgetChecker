@@ -776,13 +776,23 @@ _LONE_WAN_CONTEXT_RE = re.compile(
     r")"
 )
 _NON_MONETARY_BEFORE_RE = re.compile(
-    r"(?:人口|人数|人次|面积|平方米|平米|公顷|亩|馆藏|藏书|图书|件数|访问量|点击量|"
+    r"(?P<unit_obj>人口|人数|人次|面积|平方米|平米|公顷|亩|馆藏|藏书|图书|件数|访问量|点击量|"
     r"浏览量|阅读量|用户|观众|游客|学生|学员|病人|患者|病例|里程|公里|千米|吨|千瓦时|"
-    r"度电|立方米|册|份|条|项(?!目)|笔|次|(?<![个法])人(?!员|民))\S{0,8}$"
+    r"度电|立方米|册|份|条|项(?!目)|笔|次|(?<![个法])人(?!员|民))\S{0,10}\s*$"
 )
 _MONETARY_HINT_RE = re.compile(
-    r"(?:支出|预算|决算|金额|经费|费用|收入|拨款|资金|资产|价值|单价|采购|总额|合计|节约|减少|增加|拨付|补助)"
+    r"(?:支出|预算|决算|金额|经费|费用|收入|拨款|资金|资产|价值|单价|采购|拨付|补助|(?<!免)费)"
 )
+
+
+def _is_non_monetary_context(before: str) -> bool:
+    """按当前分句末尾数字所指代的对象判定是否为计数/非金额语境（保留冒号前对象）。"""
+    clause = re.split(r"[，,。；;\n]", before)[-1]
+    non_m = _NON_MONETARY_BEFORE_RE.search(clause)
+    if not non_m:
+        return False
+    tail_after_obj = clause[non_m.end("unit_obj"):]
+    return not bool(_MONETARY_HINT_RE.search(tail_after_obj))
 _MISPLACED_WAN_RE = re.compile(
     r"(?:金额|预算|决算|支出|收入|经费|费用)万\s*(?P<amount>\d[\d,]*(?:\.\d+)?)\s*元"
 )
@@ -817,7 +827,7 @@ class CMM011_AmountUnitWan(Rule):
                 if match.end() == len(flat) and next_flat[:1] in {"元", "人", "件", "吨", "亩", "台", "辆", "次"}:
                     continue
                 before = flat[max(0, match.start() - 24):match.start()]
-                if _NON_MONETARY_BEFORE_RE.search(before) and not _MONETARY_HINT_RE.search(before):
+                if _is_non_monetary_context(before):
                     continue
                 start, end = flat_span(positions, match.start(), match.end())
                 literal = text[start:end].strip()
@@ -830,7 +840,7 @@ class CMM011_AmountUnitWan(Rule):
                 val_start = match.start(num_group)
                 val_end = match.end()
                 before = flat[max(0, val_start - 24):val_start]
-                if _NON_MONETARY_BEFORE_RE.search(before) and not _MONETARY_HINT_RE.search(before):
+                if _is_non_monetary_context(before):
                     continue
                 start, end = flat_span(positions, val_start, val_end)
                 literal = text[start:end].strip()

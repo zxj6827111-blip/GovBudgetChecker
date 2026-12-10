@@ -80,6 +80,9 @@ export async function requestQueueRun(
   if (!canRunQueueJob(job)) throw new Error("任务正在运行或状态未识别，已跳过。");
   const id = encodeURIComponent(String(job.job_id));
   const initial = normalizeUiTaskStatus(job.status) === "pending_analysis";
+  if (initial && method.checkMethod === "rules_only_keep_ai") {
+    throw new Error("待分析任务暂无已保存的大模型结果，无法执行仅重跑规则并保留AI。");
+  }
   let response: Response;
   try {
     response = await fetcher(initial ? `/api/analyze/${id}` : `/api/jobs/${id}/reanalyze`, {

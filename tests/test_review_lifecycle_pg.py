@@ -39,6 +39,7 @@ import json
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import pytest
@@ -2576,3 +2577,443 @@ async def test_historical_export_selects_completed_session_across_reopen_and_sam
         assert (await history())["completed_by"] == "original"
         assert (await history(old_id))["review_session_id"] == str(old_id)
         assert (await history(new_id))["review_session_id"] == str(new_id)
+
+
+async def _prepare_reanalyzable_pg_job(
+    conn,
+    *,
+    with_active_review: bool = True,
+) -> Dict[str, Any]:
+    """构造可走 PG 复核保护与 rules_only_keep_ai 派发的完整真实槽位任务。"""
+    import hashlib
+    import fitz
+    from api import runtime
+
+    ctx = await _make_reviewable_slot(
+        conn,
+        findings=[],
+        slot_fields={"subject_org_id": f"unit-{uuid.uuid4().hex[:8]}"},
+    )
+    job_uuid = ctx["job_uuid"]
+    job_dir = runtime.UPLOAD_ROOT / job_uuid
+    doc = fitz.open()
+    try:
+        page = doc.new_page()
+        page.insert_text((72, 72), f"{job_uuid} 2025年度单位决算")
+        pdf_bytes = doc.tobytes()
+    finally:
+        doc.close()
+    (job_dir / "material.pdf").write_bytes(pdf_bytes)
+    pdf_sha = hashlib.sha256(pdf_bytes).hexdigest()
+
+    st = json.loads((job_dir / "status.json").read_text(encoding="utf-8"))
+    st.update(
+        {
+            "filename": "material.pdf",
+            "checksum": pdf_sha,
+            "report_kind": "final",
+            "mode": "dual",
+            "use_local_rules": True,
+            "use_ai_assist": True,
+            "ai_profile_id": "model-a",
+            "ai_configuration": {"id": "model-a", "name": "模型A", "model": "test-model", "revision": 1},
+            "result": {
+                "summary": "",
+                "ai_findings": [],
+                "rule_findings": [],
+                "merged": {"merged_ids": [], "candidate_issue_ids": [], "merge_policy_version": "v1", "relations": []},
+                "meta": {
+                    "ai_execution": {
+                        "version": 1,
+                        "requested": True,
+                        "state": "succeeded",
+                        "attempts": 1,
+                        "provider": "managed",
+                        "model": "test-model",
+                    },
+                    "ai_coverage": {
+                        "status": "complete",
+                        "source_pdf_sha256": pdf_sha,
+                        "planned_calls": 1,
+                        "succeeded_calls": 1,
+                    },
+                },
+            },
+        }
+    )
+    (job_dir / "status.json").write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
+    fp = compute_analysis_result_fingerprint(st)
+    await conn.execute(
+        "UPDATE analysis_jobs SET analysis_result_fingerprint = $2 WHERE job_uuid = $1",
+        job_uuid,
+        fp,
+    )
+    if with_active_review:
+        await review_lifecycle_service.start_review(conn, ctx["slot_id"], actor="r1")
+    ctx["fingerprint"] = fp
+    ctx["pdf_sha256"] = pdf_sha
+    return ctx
+
+
+def _isolate_reanalyze_runtime(monkeypatch, tmp_path) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from api import runtime
+
+    monkeypatch.setenv("AUDIT_LOG_PATH", str(tmp_path / "audit.jsonl"))
+    monkeypatch.setattr(runtime, "_pipeline_runner", AsyncMock())
+    monkeypatch.setattr(runtime, "_job_queue", None)
+    monkeypatch.setattr(runtime.queue_runtime, "allow_inline_fallback", lambda: False)
+    monkeypatch.setattr(runtime, "get_settings", lambda: SimpleNamespace(is_dual_mode_enabled=lambda: True))
+
+
+async def test_protected_reanalysis_blocks_late_complete_review_after_guard_commit(
+    review_db, monkeypatch, tmp_path
+):
+    """第三轮 PG P1-1：保护事务提交后阻断迟到签核；初筛后签核与锁竞争时重分析跳过。"""
+    from api import runtime
+    from src.schemas.review_lifecycle import BLOCKER_ANALYSIS_NOT_COMPLETED
+    from src.services import issue_workflow_store
+
+    schema, pool = review_db
+    _isolate_reanalyze_runtime(monkeypatch, tmp_path)
+
+    # ---- 用例 A：保护事务提交后、文件入队前插入 complete_review ----
+    async with _conn(schema, pool) as conn:
+        ctx_a = await _prepare_reanalyzable_pg_job(conn, with_active_review=True)
+
+    real_publish = runtime._publish_pending_reanalysis
+    late_complete_error: list[Any] = []
+
+    async def _publish_after_late_complete(job_id: str):
+        if job_id == ctx_a["job_uuid"]:
+            async with _conn(schema, pool) as conn2:
+                with pytest.raises(review_lifecycle_service.ReviewLifecycleError) as exc:
+                    await review_lifecycle_service.complete_review(conn2, ctx_a["slot_id"], actor="r2")
+                late_complete_error.append(exc.value)
+            assert issue_workflow_store.get_review_lock(ctx_a["job_uuid"]) is None
+            sessions_mid = await _sessions_for_job(schema, pool, ctx_a["job_uuid"])
+            assert all(s["status"] == "invalidated" for s in sessions_mid)
+        return await real_publish(job_id)
+
+    monkeypatch.setattr(runtime, "_publish_pending_reanalysis", _publish_after_late_complete)
+    batch_a = await runtime.reanalyze_all_jobs({
+        "job_ids": [ctx_a["job_uuid"]],
+        "check_method": "rules_only_keep_ai",
+        "skip_completed_reviews": True,
+    })
+    assert len(late_complete_error) == 1
+    assert any(b.code == BLOCKER_ANALYSIS_NOT_COMPLETED for b in late_complete_error[0].blockers)
+    assert batch_a["created_count"] == 1
+    assert batch_a["skipped_count"] == 0
+    assert batch_a["failed_count"] == 0
+    monkeypatch.setattr(runtime, "_publish_pending_reanalysis", real_publish)
+
+    # ---- 用例 B：初筛后、保护事务前完成 complete_review，保护事务内命中 completed 并跳过 ----
+    async with _conn(schema, pool) as conn:
+        ctx_b = await _prepare_reanalyzable_pg_job(conn, with_active_review=True)
+    orig_status_b = (runtime.UPLOAD_ROOT / ctx_b["job_uuid"] / "status.json").read_bytes()
+
+    real_invalidate = review_lifecycle_service.invalidate_reviews_for_analysis_restart
+
+    async def _complete_before_guard(job_uuid: str, *, reason: str = "analysis_restarted", skip_if_completed: bool = False, dispatch_id=None):
+        if job_uuid == ctx_b["job_uuid"]:
+            async with _conn(schema, pool) as conn2:
+                await review_lifecycle_service.complete_review(conn2, ctx_b["slot_id"], actor="r2")
+        return await real_invalidate(job_uuid, reason=reason, skip_if_completed=skip_if_completed, dispatch_id=dispatch_id)
+
+    monkeypatch.setattr(review_lifecycle_service, "invalidate_reviews_for_analysis_restart", _complete_before_guard)
+    batch_b = await runtime.reanalyze_all_jobs({
+        "job_ids": [ctx_b["job_uuid"]],
+        "check_method": "rules_only_keep_ai",
+        "skip_completed_reviews": True,
+    })
+    assert batch_b["created_count"] == 0
+    assert batch_b["skipped_count"] == 1
+    assert batch_b["failed_count"] == 0
+    assert batch_b["skipped"][0]["reason"] == "review_completed"
+    sessions_b = await _sessions_for_job(schema, pool, ctx_b["job_uuid"])
+    assert [s["status"] for s in sessions_b] == ["completed"]
+    assert issue_workflow_store.get_review_lock(ctx_b["job_uuid"]) is not None
+    assert (runtime.UPLOAD_ROOT / ctx_b["job_uuid"] / "status.json").read_bytes() == orig_status_b
+    async with _conn(schema, pool) as conn:
+        row_b = await conn.fetchrow(
+            "SELECT status, analysis_result_fingerprint FROM analysis_jobs WHERE job_uuid = $1",
+            ctx_b["job_uuid"],
+        )
+    assert row_b["status"] == "done"
+    assert row_b["analysis_result_fingerprint"] == ctx_b["fingerprint"]
+    monkeypatch.setattr(review_lifecycle_service, "invalidate_reviews_for_analysis_restart", real_invalidate)
+
+    # ---- 用例 C：complete_review 持槽位锁中途，重分析保护查询阻塞等待并最终跳过 ----
+    async with _conn(schema, pool) as conn:
+        ctx_c = await _prepare_reanalyzable_pg_job(conn, with_active_review=True)
+    orig_status_c = (runtime.UPLOAD_ROOT / ctx_c["job_uuid"] / "status.json").read_bytes()
+
+    holding = asyncio.Event()
+    release = asyncio.Event()
+    real_complete = review_session_store.complete_session
+
+    async def _paused_complete(conn_inner, **kwargs):
+        holding.set()
+        await release.wait()
+        return await real_complete(conn_inner, **kwargs)
+
+    monkeypatch.setattr(review_session_store, "complete_session", _paused_complete)
+
+    async def _t1_complete():
+        async with _conn(schema, pool) as conn1:
+            return await review_lifecycle_service.complete_review(conn1, ctx_c["slot_id"], actor="r1")
+
+    t1 = asyncio.create_task(_t1_complete())
+    await asyncio.wait_for(holding.wait(), timeout=15)
+    t2 = asyncio.create_task(
+        runtime.reanalyze_all_jobs({
+            "job_ids": [ctx_c["job_uuid"]],
+            "check_method": "rules_only_keep_ai",
+            "skip_completed_reviews": True,
+        })
+    )
+    try:
+        await asyncio.sleep(0.6)
+        assert not t2.done(), "protected reanalysis guard must wait on material_slots FOR UPDATE"
+        release.set()
+        completed_res = await asyncio.wait_for(t1, timeout=15)
+        batch_c = await asyncio.wait_for(t2, timeout=15)
+    finally:
+        await _drain(t1, t2, release=release)
+
+    assert completed_res.session.status == "completed"
+    assert batch_c["created_count"] == 0
+    assert batch_c["skipped_count"] == 1
+    assert batch_c["failed_count"] == 0
+    assert batch_c["skipped"][0]["reason"] == "review_completed"
+    sessions_c = await _sessions_for_job(schema, pool, ctx_c["job_uuid"])
+    assert [s["status"] for s in sessions_c] == ["completed"]
+    assert issue_workflow_store.get_review_lock(ctx_c["job_uuid"]) is not None
+    assert (runtime.UPLOAD_ROOT / ctx_c["job_uuid"] / "status.json").read_bytes() == orig_status_c
+    async with _conn(schema, pool) as conn:
+        row_c = await conn.fetchrow(
+            "SELECT status, analysis_result_fingerprint FROM analysis_jobs WHERE job_uuid = $1",
+            ctx_c["job_uuid"],
+        )
+    assert row_c["status"] == "done"
+    assert row_c["analysis_result_fingerprint"] == ctx_c["fingerprint"]
+
+
+async def test_two_protected_batches_do_not_dispatch_same_job(review_db, monkeypatch, tmp_path):
+    from api import runtime
+
+    schema, pool = review_db
+    _isolate_reanalyze_runtime(monkeypatch, tmp_path)
+    async with _conn(schema, pool) as conn:
+        ctx = await _prepare_reanalyzable_pg_job(conn, with_active_review=True)
+
+    entered_start = asyncio.Event()
+    resume_start = asyncio.Event()
+    real_publish = runtime._publish_pending_reanalysis
+
+    async def paused_publish(job_id):
+        entered_start.set()
+        await resume_start.wait()
+        return await real_publish(job_id)
+
+    monkeypatch.setattr(runtime, "_publish_pending_reanalysis", paused_publish)
+    body = {
+        "job_ids": [ctx["job_uuid"]],
+        "check_method": "rules_only_keep_ai",
+        "skip_completed_reviews": True,
+    }
+    first = asyncio.create_task(runtime.reanalyze_all_jobs(body))
+    try:
+        await asyncio.wait_for(entered_start.wait(), timeout=15)
+        later = await asyncio.wait_for(runtime.reanalyze_all_jobs(body), timeout=15)
+        assert (later["created_count"], later["skipped_count"], later["failed_count"]) == (0, 1, 0)
+        assert later["skipped"][0]["reason"] == "active_analysis"
+        resume_start.set()
+        earlier = await asyncio.wait_for(first, timeout=15)
+        assert earlier["created_count"] == 1
+    finally:
+        await _drain(first, release=resume_start)
+
+
+@pytest.mark.parametrize(("archive_damage", "method"), [
+    ("invalid_manifest", {"check_method": "rules_only_keep_ai"}),
+    ("missing_archived_status", {"check_method": "rules_only_keep_ai"}),
+    pytest.param("wrong_source_revision", {"check_method": "rules_only_keep_ai"}, id="revision-reuse"),
+    pytest.param("wrong_source_revision", {"mode": "legacy", "use_ai_assist": False}, id="revision-rules-only"),
+])
+async def test_archive_failure_preserves_active_review_and_fingerprint_in_pg(
+    review_db, monkeypatch, tmp_path, archive_damage, method
+):
+    """第三轮 PG P1-2：损坏归档导致冻结失败时，真库活动会话、分析指纹、任务状态与原 status.json 全数保全。"""
+    from api import runtime
+
+    schema, pool = review_db
+    _isolate_reanalyze_runtime(monkeypatch, tmp_path)
+
+    async with _conn(schema, pool) as conn:
+        ctx = await _prepare_reanalyzable_pg_job(conn, with_active_review=True)
+
+    job_dir = runtime.UPLOAD_ROOT / ctx["job_uuid"]
+    orig_bytes = (job_dir / "status.json").read_bytes()
+    original_sessions = await _sessions_for_job(schema, pool, ctx["job_uuid"])
+    if archive_damage == "invalid_manifest":
+        corrupt_manifest = job_dir / "preserved_analyses" / "corrupt" / "manifest.json"
+        corrupt_manifest.parent.mkdir(parents=True)
+        corrupt_manifest.write_text("{corrupt manifest", encoding="utf-8")
+    else:
+        from src.services.legacy_history_guard import archive_before_reanalysis
+
+        archive = archive_before_reanalysis(job_dir, runtime.REANALYZE_EPHEMERAL_FILES)
+        folder = Path(archive["directory"])
+        if archive_damage == "missing_archived_status":
+            (folder / "status.json").unlink()
+        else:
+            manifest_path = folder / "manifest.json"
+            manifest = json.loads(manifest_path.read_bytes())
+            manifest["source_revision"] = "rev-other"
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    batch = await runtime.reanalyze_all_jobs({
+        "job_ids": [ctx["job_uuid"]],
+        **method,
+        "skip_completed_reviews": True,
+    })
+    assert batch["created_count"] == 0
+    assert batch["skipped_count"] == 0
+    assert batch["failed_count"] == 1
+    assert batch["failed"][0]["status_code"] == 500
+    assert (job_dir / "status.json").read_bytes() == orig_bytes
+
+    sessions = await _sessions_for_job(schema, pool, ctx["job_uuid"])
+    assert sessions == original_sessions
+    assert [s["status"] for s in sessions] == ["in_progress"]
+    async with _conn(schema, pool) as conn:
+        row = await conn.fetchrow(
+            "SELECT status, analysis_result_fingerprint FROM analysis_jobs WHERE job_uuid = $1",
+            ctx["job_uuid"],
+        )
+    assert row["status"] == "done"
+    assert row["analysis_result_fingerprint"] == ctx["fingerprint"]
+    slot = await _slot_status(schema, pool, ctx["slot_id"])
+    assert slot["status"] == "reviewing"
+
+
+@pytest.mark.parametrize("prepare_failure", ["status", "progress"])
+async def test_queued_status_write_failure_preserves_review_and_can_retry(
+    review_db, monkeypatch, tmp_path, prepare_failure
+):
+    from api import runtime
+    from src.services import check_progress
+
+    schema, pool = review_db
+    _isolate_reanalyze_runtime(monkeypatch, tmp_path)
+    async with _conn(schema, pool) as conn:
+        ctx = await _prepare_reanalyzable_pg_job(conn)
+
+    job_dir = runtime.UPLOAD_ROOT / ctx["job_uuid"]
+    status_file = job_dir / "status.json"
+    old_status = status_file.read_bytes()
+    old_report = job_dir / "report.pdf"
+    old_report.write_bytes(b"previous report")
+    real_write = runtime.write_json_file
+
+    def reject_new_status(path, payload):
+        if path.name == "status.json" and payload.get("status") == "queued":
+            raise OSError("injected queued status write failure")
+        return real_write(path, payload)
+
+    def reject_new_progress(*args, **kwargs):
+        raise OSError("injected progress preparation failure")
+
+    body = {"job_ids": [ctx["job_uuid"]], "check_method": "rules_only_keep_ai", "skip_completed_reviews": True}
+    with monkeypatch.context() as patch:
+        if prepare_failure == "status":
+            patch.setattr(runtime, "write_json_file", reject_new_status)
+        else:
+            patch.setattr(check_progress, "initialize_progress", reject_new_progress)
+        failed = await runtime.reanalyze_all_jobs(body)
+
+    assert (failed["created_count"], failed["skipped_count"], failed["failed_count"]) == (0, 0, 1)
+    assert status_file.read_bytes() == old_status
+    assert [s["status"] for s in await _sessions_for_job(schema, pool, ctx["job_uuid"])] == ["in_progress"]
+    assert old_report.read_bytes() == b"previous report"
+    async with _conn(schema, pool) as conn:
+        row = await conn.fetchrow(
+            "SELECT status, analysis_result_fingerprint FROM analysis_jobs WHERE job_uuid = $1",
+            ctx["job_uuid"],
+        )
+    assert row["status"] == "done"
+    assert row["analysis_result_fingerprint"] == ctx["fingerprint"]
+
+    retried = await runtime.reanalyze_all_jobs(body)
+    assert (retried["created_count"], retried["skipped_count"], retried["failed_count"]) == (1, 0, 0)
+
+
+@pytest.mark.parametrize("publish_phase", ["before_status_replace", "after_status_replace"])
+async def test_worker_recovers_an_accepted_reanalysis_once(review_db, monkeypatch, tmp_path, publish_phase):
+    from api import runtime
+    from api.job_queue import DurableJobQueue
+
+    schema, pool = review_db
+    _isolate_reanalyze_runtime(monkeypatch, tmp_path)
+    async with _conn(schema, pool) as conn:
+        ctx = await _prepare_reanalyzable_pg_job(conn)
+
+    job_id = ctx["job_uuid"]
+    job_dir = runtime.UPLOAD_ROOT / job_id
+    status_file = job_dir / "status.json"
+    old_status = status_file.read_bytes()
+    real_publish = runtime._publish_staged_reanalysis
+
+    def fail_publication(job_dir, dispatch_id):
+        if publish_phase == "after_status_replace":
+            real_publish(job_dir, dispatch_id)
+        raise OSError("injected interruption publishing an accepted reanalysis")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime, "_publish_staged_reanalysis", fail_publication)
+        batch = await runtime.reanalyze_all_jobs({
+            "job_ids": [job_id], "check_method": "rules_only_keep_ai", "skip_completed_reviews": True,
+        })
+
+    assert (batch["created_count"], batch["failed_count"]) == (1, 0)
+    assert batch["created"][0]["dispatch"] == "queued_waiting_worker"
+    if publish_phase == "before_status_replace":
+        assert status_file.read_bytes() == old_status
+    else:
+        assert json.loads(status_file.read_bytes())["status"] == "queued"
+    async with _conn(schema, pool) as conn:
+        dispatch_id = await conn.fetchval(
+            "SELECT metadata->>'pending_reanalysis' FROM analysis_jobs WHERE job_uuid=$1 AND status='queued'",
+            job_id,
+        )
+    assert dispatch_id
+
+    retained = []
+    completed = asyncio.Event()
+
+    async def run_job(path):
+        status = json.loads((path / "status.json").read_bytes())
+        if path != job_dir:
+            return
+        retained.append(status)
+        runtime.write_json_file(status_file, {**status, "status": "done"})
+        completed.set()
+
+    queue = DurableJobQueue(run_job, max_workers=1)
+    try:
+        await queue.start()
+        await asyncio.wait_for(completed.wait(), timeout=15)
+        await queue.discover_pending_jobs()
+        assert len(retained) == 1
+        assert retained[0]["protected_reanalysis_id"] == dispatch_id
+        assert not (job_dir / ".pending-reanalysis" / dispatch_id).exists()
+        async with _conn(schema, pool) as conn:
+            assert await conn.fetchval(
+                "SELECT metadata ? 'pending_reanalysis' FROM analysis_jobs WHERE job_uuid=$1",
+                job_id,
+            ) is False
+    finally:
+        await queue.stop()

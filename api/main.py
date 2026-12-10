@@ -338,7 +338,7 @@ def _safe_write(job_dir: Path, payload: Dict[str, Any]) -> None:
                 merged_payload.setdefault(key, existing[key])
 
         job_status = str(payload.get("status") or "unknown")
-        if job_status in runtime.ACTIVE_ANALYSIS_STATUSES:
+        if job_status in runtime.ACTIVE_ANALYSIS_STATUSES or job_status in {"error", "cancelled"}:
             for archive_key in ("ai_resume_archive", "ai_reuse_archive"):
                 if existing.get(archive_key):
                     merged_payload.setdefault(archive_key, existing[archive_key])
@@ -622,7 +622,7 @@ def _resolve_pipeline_budget(job_dir: Path) -> Dict[str, Any]:
     explicit = os.getenv("PIPELINE_TIMEOUT_SEC", "").strip()
     ai_budget_seconds = 0
     status = runtime.read_json_file(job_dir / "status.json", default={})
-    if status.get("use_ai_assist") and status.get("mode") == "dual":
+    if status.get("use_ai_assist") and status.get("mode") == "dual" and not status.get("ai_reuse_archive"):
         from src.services.ai_model_settings import resolve_job_runtime, audit_time_budget
         try:
             ai_config = resolve_job_runtime(job_dir.name, status.get("ai_profile_id"))
@@ -1548,17 +1548,51 @@ async def _run_pipeline_body(job_dir: Path, *, candidate_only: bool = False) -> 
             dual_ai_findings = [item.dict() for item in dual_result.ai_findings]
             dual_rule_findings = [item.dict() for item in dual_result.rule_findings]
             if reused_ai:
+                from collections import Counter
+                from src.services.check_progress import update_progress
+
+                reuse_receipt = dual_result.meta.get("ai_reuse")
+                expected_revision = reused_ai["source_revision"]
+                expected_ids = [str(item.get("id") or "") for item in reused_ai["ai_issues"]]
+                actual_ids = [str(item.get("id") or "") for item in dual_ai_findings]
+                if (
+                    not isinstance(reuse_receipt, dict)
+                    or reuse_receipt.get("mode") != "rules_only_keep_ai"
+                    or reuse_receipt.get("source_revision") != expected_revision
+                    or reuse_receipt.get("reused_findings_count") != len(expected_ids)
+                    or dual_result.meta.get("fallback")
+                    or dual_result.meta.get("ai_error")
+                    or len(actual_ids) != len(expected_ids)
+                    or Counter(actual_ids) != Counter(expected_ids)
+                ):
+                    raise RuntimeError(
+                        "ai_reuse_integrity_failed: 复用旧大模型结果校验未通过，已中止发布新版本"
+                    )
+
                 ai_execution = dict(reused_ai.get("prior_execution") or {})
                 ai_execution.setdefault("version", 1)
                 ai_execution["requested"] = True
-                if ai_execution.get("state") not in {"succeeded", "degraded"}:
-                    cov = dual_result.meta.get("ai_coverage") or {}
-                    win_err = dual_result.meta.get("ai_window_errors") or []
-                    ai_execution["state"] = "degraded" if (cov.get("status") == "partial" or win_err) else "succeeded"
+                prior_state = reused_ai.get("resolved_state")
+                if prior_state not in {"succeeded", "degraded"}:
+                    raise RuntimeError("ai_reuse_integrity_failed: 旧版缺少可核实的大模型执行状态")
+                ai_execution["state"] = prior_state
                 ai_execution["reused"] = True
-                ai_execution["reused_from_revision"] = reused_ai["source_revision"]
+                ai_execution["reused_from_revision"] = expected_revision
                 if ai_execution.get("state") == "degraded":
                     analysis_quality_status = "degraded"
+                    update_progress(
+                        job_dir.name,
+                        "ai",
+                        state="degraded",
+                        current_step="复用已保存的大模型部分完成结果（跳过重跑）",
+                    )
+                else:
+                    update_progress(
+                        job_dir.name,
+                        "ai",
+                        state="completed",
+                        current_step="复用已保存的大模型检查结果（跳过重跑）",
+                    )
             else:
                 if use_ai_assist and (ai_error or dual_result.meta.get("fallback")):
                     analysis_quality_status = "degraded"
@@ -1573,7 +1607,18 @@ async def _run_pipeline_body(job_dir: Path, *, candidate_only: bool = False) -> 
                     coverage=dual_result.meta.get("ai_coverage"),
                 )
             from src.services.ai_execution import summarize_ai_diagnostics
-            ai_diagnostics = summarize_ai_diagnostics(dual_result.meta)
+            if reused_ai:
+                ai_diagnostics = {
+                    "ai_error": reused_ai.get("prior_ai_error"),
+                    "ai_window_errors": list(
+                        dual_result.meta.get("ai_window_errors")
+                        or reused_ai.get("prior_ai_window_errors")
+                        or []
+                    ),
+                    "ai_call_summary": list(reused_ai.get("prior_ai_call_summary") or []),
+                }
+            else:
+                ai_diagnostics = summarize_ai_diagnostics(dual_result.meta)
             # R4/R5（2026-11-20 复审）：正文校正消费回执（规则进程收割）随
             # 结果持久化，与 legacy pipeline 的 payload 键位一致。
             engine_stats = (dual_result.meta or {})

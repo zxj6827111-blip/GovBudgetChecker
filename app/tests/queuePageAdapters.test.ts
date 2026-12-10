@@ -238,6 +238,29 @@ async function testBatchRuns() {
   assert.deepEqual(requests[2], {url: "/api/jobs/done%2F2/reanalyze", body: {check_method: "ai", ai_profile_id: "m1"}}, "显式选择大模型时传递本次模型");
   await requestQueueRun({job_id: "done/3", status: "done"}, fetcher, {checkMethod: "rules_only_keep_ai", aiProfileId: ""});
   assert.deepEqual(requests[3], {url: "/api/jobs/done%2F3/reanalyze", body: {check_method: "rules_only_keep_ai"}}, "仅重跑规则并保留 AI 时传递 rules_only_keep_ai");
+
+  // 混选：首次分析（uploaded/pending_analysis）与已有材料一起选择 rules_only_keep_ai 时，
+  // 首次分析材料零请求、直接计入失败/跳过；已有材料正常按所选方法提交。
+  const mixedRequests: Array<{url: string; body: unknown}> = [];
+  const mixedFetcher: typeof fetch = async (url, init) => {
+    mixedRequests.push({url: String(url), body: JSON.parse(String(init?.body))});
+    return new Response(JSON.stringify({status: "queued"}), {status: 200});
+  };
+  const mixedResult = await runQueueBatch(
+    [
+      {job_id: "mixed-new", filename: "新上传.pdf", status: "uploaded"},
+      {job_id: "mixed-existing", filename: "已有.pdf", status: "done"},
+    ],
+    (job) => requestQueueRun(job, mixedFetcher, {checkMethod: "rules_only_keep_ai", aiProfileId: ""}),
+    () => {},
+  );
+  assert.deepEqual(mixedRequests, [
+    {url: "/api/jobs/mixed-existing/reanalyze", body: {check_method: "rules_only_keep_ai"}},
+  ], "混选时待分析任务禁止发起首次分析请求，仅已有材料按 rules_only_keep_ai 提交");
+  assert.deepEqual(mixedResult.submittedIds, ["mixed-existing"]);
+  assert.equal(mixedResult.failures.length, 1);
+  assert.equal(mixedResult.failures[0]?.jobId, "mixed-new");
+  assert.match(mixedResult.failures[0]?.message ?? "", /暂无已保存的大模型结果/);
   await assert.rejects(requestQueueRun({job_id: "busy", status: "processing"}, fetcher), /已跳过/);
   assert.equal(requests.length, 4, "运行中任务不发起请求");
   await assert.rejects(requestQueueRun({job_id: "conflict", status: "done"}, async () => new Response("{}", {status: 409})), /状态已变化/);

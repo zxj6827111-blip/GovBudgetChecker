@@ -40,10 +40,10 @@ def read_progress(directory: Path) -> dict:
         return {}
 
 
-def update_progress(job_id: str, track: str, **fields) -> None:
+def update_progress(job_id: str, track: str, *, directory: Path | None = None, **fields) -> None:
     if track not in {"local", "ai"}:
         raise ValueError("invalid progress track")
-    directory = job_dir(job_id)
+    directory = directory if directory is not None else job_dir(job_id)
     # Service-level callers used without a real upload must not create ghost jobs.
     if not directory.exists():
         return
@@ -76,11 +76,13 @@ def update_progress(job_id: str, track: str, **fields) -> None:
                 os.unlink(temp_name)
 
 
-def initialize_progress(job_id: str, local: bool, ai: bool, model: str | None = None) -> None:
-    directory = job_dir(job_id)
+def initialize_progress(
+    job_id: str, local: bool, ai: bool, model: str | None = None, *, directory: Path | None = None
+) -> None:
+    directory = directory if directory is not None else job_dir(job_id)
     (directory / FILENAME).unlink(missing_ok=True)
-    update_progress(job_id, "local", state="waiting" if local else "skipped", completed=0, total=None, current_step="等待文档解析" if local else "未启用", unit="条规则")
-    update_progress(job_id, "ai", state="waiting" if ai else "skipped", completed=0, total=None, current_step="等待文档解析" if ai else "未启用", unit="段文本", model=model)
+    update_progress(job_id, "local", directory=directory, state="waiting" if local else "skipped", completed=0, total=None, current_step="等待文档解析" if local else "未启用", unit="条规则")
+    update_progress(job_id, "ai", directory=directory, state="waiting" if ai else "skipped", completed=0, total=None, current_step="等待文档解析" if ai else "未启用", unit="段文本", model=model)
 
 
 def finish_incomplete(job_id: str, state: str = "failed") -> None:

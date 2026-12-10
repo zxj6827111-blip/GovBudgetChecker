@@ -157,6 +157,10 @@ class DurableJobQueue:
 
     async def discover_pending_jobs(self, *, mark_requeued: bool = False) -> int:
         """Discover persisted jobs, including jobs submitted after worker startup."""
+        try:
+            await runtime.dispatch_pending_reanalyses()
+        except Exception:
+            logger.exception("Failed to recover pending protected reanalyses")
         from src.services.document_scope import dispatch_pending
         await dispatch_pending()
         from src.services.document_scope import dispatch_writing_pending
@@ -267,6 +271,8 @@ class DurableJobQueue:
             status_data = runtime.read_json_file(job_dir / "status.json", default={})
             if str(status_data.get("status") or "").lower() not in _RESUMABLE_STATES:
                 return
+            if status_data.get("protected_reanalysis_id"):
+                await runtime._recover_reanalysis_before_start(job_dir)
             await self._runner(job_dir)
         finally:
             heartbeat.cancel()

@@ -5901,7 +5901,7 @@ class R33110_BudgetVsFinal_TextConsistency(Rule):
                 i = max(j, i + 1)
 
         # 保守核对“原因完全缺失”：1) “主要原因：”后紧跟“其中：”或空（c4ccf629）；
-        # 2) 不含完成率%且预决算差额>0.01万元的明细项在支出决算后无任何原因文字（不与 V33-234 重叠）。
+        # 2) 差额>0.01万元的明细项未说明原因，完成率与持平表述由前面的专项判断处理。
         from .native_narrative_checks import _Text
         from .final_semantic_rules import final_headings
         from .final_remediation_rules import AMOUNT as _RM_AMT, amount as _rm_amount, text_issue as _rm_text_issue
@@ -5913,6 +5913,61 @@ class R33110_BudgetVsFinal_TextConsistency(Rule):
         )
         item_head_re = re.compile(r"(?<!\d)(?:\d{1,2}[、．]|\d{1,2}\.(?=[\u4e00-\u9fff]))[^。]{4,105}[（(](?:项|款)[）)]")
         decl_re = re.compile(rf"(?P<label>年初(?:部门)?预算|支出决算)(?:数)?(?:为|是)?{_RM_AMT}")
+        placeholder_cause_re = re.compile(
+            r"^(?:(?:预决算|预算与决算|决算与预算)?(?:差异|增减|变动)?(?:主要)?原因(?:为|是|[:：])?)?"
+            r"(?:待补充|待填(?:写)?|待完善|暂无|无|略|未说明|未填(?:写)?|空)[。；;，,\s]*$"
+        )
+        purpose_only_re = re.compile(
+            r"^(?:\d{1,3})?(?:本项|该项|此项|该项目|本科目)?(?:支出|经费)?(?:主要是?)?(?:用于|用由|反映)"
+        )
+        explicit_cause_re = re.compile(
+            r"(?:由于|因为|系因"
+            r"|(?:(?:差异|变动|增减|主要)?|预算数)的?原因(?:为|是|[:：])\s*"
+            r"(?!待补充|待填|待完善|暂无|未说明|未填|(?:无|略|空)(?:[。；;，,\s]|$))"
+            r"[^。；;]*[\u4e00-\u9fff]{2,})"
+        )
+        head_cause_re = re.compile(
+            r"(?:由于|因为|系因|主要是?因(?!公|素|果)"
+            r"|(?:^|[，,])\s*因(?!公|素|果|此|而|为)[\u4e00-\u9fff]{2,}"
+            r"|因(?!公|素|果)[\u4e00-\u9fff]{1,20}(?:增加|减少|变动|调整|变化|延期|取消|结转|追加|调增|调减|压减|压缩|退休|调入|调出|新招|不足|未能|人员|项目|政策|实际|需要)"
+            r"|(?:按实(?:际)?|据实)(?:支出|执行|发生|结算|列支|核拨|安排|压减|压缩)"
+            r"|根据(?:实际|工作|政策|预算)?(?:需要|安排|进度|调整)"
+            r"|(?:年中|预算)(?:追加|调增|调减|调整|压减|统筹|下达|安排)"
+            r"|未(?:纳入|安排|开班|执行|发生|开展|实施|完成|支付|拨付)"
+            r"|未能(?:开班|执行|开展|实施|完成)"
+            r"|(?:人员|编制|经费|预算|项目|资金|收入|支出|任务|业务|政策)(?:增加|减少|变动|调整|变化|退休|调入|调出|新招|延期|取消|提前|顺延|结转|追加|调增|调减|压减|压缩|节约|节余|结余|按实|据实)"
+            r"|(?:政策|口径|项目|人员|绩效|考核|采购)因素"
+            r"|(?:政府采购|招投标|招标|经费|支出)(?:节约|节余|压减|延期|顺延|跨年)"
+            r"|(?:厉行节约(?:使用)?|节约使用)(?:经费|资金)"
+            r"|(?:减少|增加|降低|节约|压减|压缩|调增|调减|纳入|转移支付|精简|严格执行|严格控制)[\u4e00-\u9fff、，,]{1,24}(?:支出|预算|决算|开支|活动|范围|标准)"
+            r"|决算数(?:等于(?:年初)?预算数|与(?:年初)?预算数?(?:基本)?(?:持平|一致))|^基本持平$"
+            r"|主要是(?!用于|用由|反映)[^。；;]{2,}"
+            r"|(?:(?:差异|变动|增减|主要)?|预算数)的?原因(?:为|是|[:：])\s*"
+            r"(?!待补充|待填|待完善|暂无|未说明|未填|(?:无|略|空)(?:[。；;，,\s]|$))"
+            r"[^。；;]*[\u4e00-\u9fff]{2,})"
+        )
+        flat_comparison_re = re.compile(
+            r"(?:预决算|预算数与决算数|决算数与(?:年初)?预算数)(?:基本)?持平"
+        )
+
+        def _has_variance_cause(text_seg: str) -> bool:
+            """同一条目预算数前后的原因说明采用统一判据。"""
+            for clause in re.split(r"[。；;]", text_seg):
+                cleaned = re.sub(r"^[，,。；;：:\s]*(?:占[\d.]+%)?[，,。；;：:\s]*", "", clause)
+                cleaned = re.sub(
+                    r"^\d{1,3}(?=(?:主要|决算数|本项|该项|此项|该项目|由于|因为|因))",
+                    "",
+                    cleaned,
+                )
+                cleaned = cleaned.strip("，,。；;：: ")
+                if not cleaned or placeholder_cause_re.match(cleaned):
+                    continue
+                if purpose_only_re.match(cleaned) and not explicit_cause_re.search(cleaned):
+                    continue
+                if head_cause_re.search(cleaned):
+                    return True
+            return False
+
         for sec_obj in final_headings(doc.page_texts):
             if sec_obj.kind not in {"general_public", "gov_fund", "capital"}:
                 continue
@@ -5936,11 +5991,13 @@ class R33110_BudgetVsFinal_TextConsistency(Rule):
                 b_v, a_v = vals.get("年初预算"), vals.get("支出决算")
                 if b_v is None or a_v is None or abs(a_v - b_v) <= Decimal("0.01"):
                     continue
+                head_str = seg_body[:decls[0].start()].strip()
                 tail_str = seg_body[decls[-1].end():].strip()
                 if re.search(r"完成(?:年初|全年)?预算的?[\d.]+%", tail_str):
                     continue
-                cleaned_tail = re.sub(r"^[，,。]?(?:占[\d.]+%)?[。；;]?", "", tail_str).strip()
-                if cleaned_tail:
+                if flat_comparison_re.fullmatch(tail_str.strip("，,。；;")):
+                    continue
+                if _has_variance_cause(head_str) or _has_variance_cause(tail_str):
                     continue
                 miss_iss = _rm_text_issue(
                     self, c_text, m_it.start(), m_it.end() + decls[-1].end(),

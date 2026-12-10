@@ -133,7 +133,28 @@ export function lastExecutionHint(preview: ReanalyzeOptionsPreview | null): stri
   return null;
 }
 
-/** 提交是否可用：继承需历史已知且原模型可执行；显式 AI 需系统已启用大模型。 */
+/** 对话框切换材料时，仅当 preview 与当前 jobId 一致且非批量模式才视为有效预览，避免沿用旧材料选项。 */
+export function resolveActiveReanalyzePreview(
+  preview: ReanalyzeOptionsPreview | null,
+  jobId: string | undefined,
+  batch: boolean,
+): ReanalyzeOptionsPreview | null {
+  if (batch || !jobId || !preview) return null;
+  return preview.job_id === jobId ? preview : null;
+}
+
+/** 单条模式下能力配置也必须跟随当前 jobId 的预览，避免切换材料瞬间沿用上一份材料的模型配置。 */
+export function resolveActiveReanalyzeCapabilities(
+  preview: ReanalyzeOptionsPreview | null,
+  capabilities: ReanalyzeCapabilities | null,
+  jobId: string | undefined,
+  batch: boolean,
+): ReanalyzeCapabilities | null {
+  if (batch) return capabilities;
+  return resolveActiveReanalyzePreview(preview, jobId, batch)?.capabilities ?? null;
+}
+
+/** 提交是否可用：单条模式需当前材料预览已就绪；继承需历史已知且原模型可执行；显式 AI 需当前能力已启用大模型。 */
 export function canSubmitReanalyze(
   value: ReanalyzeMethodValue,
   preview: ReanalyzeOptionsPreview | null,
@@ -146,7 +167,10 @@ export function canSubmitReanalyze(
   if (value.checkMethod === "inherit") {
     return batch ? true : preview !== null && inheritBlockedReason(preview) === null;
   }
-  return Boolean(capabilities?.enabled);
+  if (batch) {
+    return Boolean(capabilities?.enabled);
+  }
+  return Boolean(preview?.capabilities?.enabled);
 }
 
 /** 成功响应里的继承告警（模型配置变化等）；非数组/空串一律丢弃。 */

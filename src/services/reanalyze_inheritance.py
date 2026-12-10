@@ -267,10 +267,10 @@ def resolve_check_method(body: dict[str, Any], last_status: dict[str, Any],
 def build_options_preview(job_dir: Path, status: dict[str, Any]) -> dict[str, Any]:
     """单条材料重分析选项预览：上轮配置、执行状态、模型可用性与本次可选模型。"""
     from src.services.ai_model_settings import capabilities
-    from src.services.ai_resume import saved_reusable_ai
+    from src.services.ai_resume import resolve_reusable_ai_for_job
     from src.services.check_progress import read_progress
     last = last_start_config(status)
-    reusable = saved_reusable_ai(status)
+    reusable, _ = resolve_reusable_ai_for_job(job_dir, status)
     try:
         inherited = _inherit_from_last(last)
         inherit = {
@@ -306,7 +306,11 @@ def build_options_preview(job_dir: Path, status: dict[str, Any]) -> dict[str, An
             "message": None if reusable is not None else "当前材料没有可复用的已保存大模型检查结果",
             "ai_findings_count": len(reusable["ai_issues"]) if reusable is not None else 0,
             "source_revision": reusable["source_revision"] if reusable is not None else None,
-            "ai_state": (reusable["prior_execution"] or {}).get("state") if reusable is not None else None,
+            "ai_state": (
+                ((reusable["prior_execution"] or {}).get("state") or reusable.get("resolved_state"))
+                if reusable is not None
+                else None
+            ),
         },
         "capabilities": capabilities(),
     }

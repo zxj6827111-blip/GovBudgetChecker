@@ -59,7 +59,26 @@ class N12_TableTitleNoteScope(Rule):
             page_text = doc.page_texts[page - 1] if page <= len(doc.page_texts) else ""
             original_note = note_refs[0]["span"]
             actual_word = dict(_NOTE_SCOPE_WORDS)[actual]
-            replacement = original_note.replace(actual_word + "预算", label + "预算", 1)
+            note_compact = note[0]
+            target_compact = actual_word + "预算"
+            replace_word = label + "预算"
+            idx = note_compact.find(target_compact)
+            if idx < 0:
+                target_compact = actual_word
+                replace_word = label
+                idx = note_compact.find(target_compact)
+
+            replacement = original_note
+            if idx >= 0:
+                c_lo = note.start() + idx
+                c_hi = c_lo + len(target_compact)
+                note_raw_lo = text.positions[note.start()]
+                word_raw_lo = text.positions[c_lo]
+                word_raw_hi = text.positions[c_hi - 1] + 1
+                rel_lo = word_raw_lo - note_raw_lo
+                rel_hi = word_raw_hi - note_raw_lo
+                if 0 <= rel_lo < rel_hi <= len(original_note):
+                    replacement = original_note[:rel_lo] + replace_word + original_note[rel_hi:]
             finding = text_issue(
                 self, text, note.start(), note.end(),
                 f"《{literal}》表题为“{label}”，表下注释却写“{actual_word}”。"

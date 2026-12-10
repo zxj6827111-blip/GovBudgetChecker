@@ -447,6 +447,25 @@ async def clear_analysis_result_fingerprint(conn: Any, job_uuid: str) -> int:
     return _affected_rows(result)
 
 
+async def mark_analysis_job_queued(
+    conn: Any, job_uuid: str, *, dispatch_id: Optional[str] = None
+) -> int:
+    """在复核失效同一事务内把任务置为 queued，使并发签核在释放行锁后立即被完成门禁阻断。"""
+    result = await conn.execute(
+        """
+        UPDATE analysis_jobs
+        SET status = 'queued', updated_at = NOW(),
+            metadata = CASE WHEN $2::text IS NULL THEN metadata
+                            ELSE COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('pending_reanalysis', $2::text)
+                       END
+        WHERE job_uuid = $1
+        """,
+        str(job_uuid or "").strip(),
+        dispatch_id,
+    )
+    return _affected_rows(result)
+
+
 def _affected_rows(result: Any) -> int:
     """把 asyncpg 的 ``"UPDATE n"`` 状态串转成整数；解析不出来时返回 0。
 
@@ -481,4 +500,5 @@ __all__ = [
     "invalidate_sessions_for_job",
     "invalidate_stale_version_sessions",
     "clear_analysis_result_fingerprint",
+    "mark_analysis_job_queued",
 ]

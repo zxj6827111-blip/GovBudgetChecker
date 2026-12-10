@@ -563,9 +563,9 @@ class DualModeAnalyzer:
                 }
             })
 
-            # 本地规则是请求的必执行分支；超时/失败不能在同一任务里无界重跑，
-            # 也不能用回退成功掩盖本次失败。由管线记录错误后再显式重分析。
-            if rule_enabled and rule_error:
+            # 本地规则是请求的必执行分支；保留已保存 AI 模式同样禁止在异常时回退为空 AI。
+            # 超时/失败不能在同一任务里无界重跑，也不能用回退成功掩盖本次失败。
+            if (rule_enabled and rule_error) or self._ai_reuse is not None:
                 raise
             
             # 降级：引擎结果 + 已完成的 AI 结果一并保留（AC-11 逐条失败隔离）

@@ -31,8 +31,9 @@ def archive_before_reanalysis(job_dir,filenames):
     status_bytes=status_file.read_bytes()
     payload=json.loads(status_bytes)
     if payload.get('status')not in {'done','completed','review_required','degraded','error','cancelled'}:return None
-    files={}
-    for filename in sorted(set(filenames)|{'status.json','fact_context.json','corrections.jsonl'}):
+    # 来源版本和归档正文必须取自同一次读取，避免重算并发时混用两代结果。
+    files={'status.json':status_bytes}
+    for filename in sorted((set(filenames)|{'fact_context.json','corrections.jsonl'})-{'status.json'}):
         if Path(filename).name!=filename:raise ValueError('history backup filename must be local to job')
         path=job_dir/filename
         if path.is_file():files[filename]=path.read_bytes()
@@ -41,6 +42,15 @@ def archive_before_reanalysis(job_dir,filenames):
     for previous in root.glob('*/manifest.json'):
         old=json.loads(previous.read_text())
         if old.get('files',{}).get('status.json')==digests.get('status.json')and all(old['files'].get(k)==v for k,v in digests.items()):
+            # 清单匹配不能证明归档实体仍在。重跑前校验将要保留的原始字节。
+            identity = hashlib.sha256(json.dumps(old["files"], sort_keys=True).encode()).hexdigest()
+            if old.get("job_id") != job_dir.name or old.get("archive_sha256") != identity or previous.parent.name != identity:
+                raise ValueError("historical archive identity does not match manifest")
+            if old.get("source_revision") != payload.get("analysis_revision"):
+                raise ValueError("historical archive source revision does not match archived status")
+            for filename, data in files.items():
+                if (previous.parent / filename).read_bytes() != data:
+                    raise ValueError("historical archived bytes differ from manifest")
             return {'archive_sha256':old['archive_sha256'],'directory':str(previous.parent),
                     'files':len(old['files']),'history_revision_id':old.get('history_revision_id')}
     # 归档身份按这一刻的完整原字节生成，不修改旧报告里的 analysis_revision。
