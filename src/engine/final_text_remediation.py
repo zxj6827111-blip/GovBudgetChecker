@@ -443,7 +443,6 @@ def _sec89_fund_name_issues(rule, doc, version):
             abs_start = section["body_start"] + occ["start"]
             nar_page = _txt_fund_page_for(offsets, abs_start)
             p_start = offsets[nar_page - 1]
-            p_end = (offsets[nar_page] - 1) if nar_page < len(offsets) else len(merged)
             page_text = str(doc.page_texts[nar_page - 1] or "")
             raw_slice = re.sub(r"\s+", "", m.group(0))[:80]
             local_l = max(0, abs_start - p_start)

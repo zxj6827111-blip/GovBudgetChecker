@@ -353,7 +353,7 @@ class CMM008_TemplateResidue(Rule):
         canon_variants: List[str] = []
         if canon:
             base = re.sub(r"[（(](?:本级|本部)[)）]$", "", canon)
-            for candidate in (canon, base, re.split(r"[（(]", base, 1)[0]):
+            for candidate in (canon, base, re.split(r"[（(]", base, maxsplit=1)[0]):
                 if candidate and len(candidate) >= 4 and candidate not in canon_variants:
                     canon_variants.append(candidate)
         org_suffix_re = (

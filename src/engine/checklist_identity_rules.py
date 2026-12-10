@@ -237,7 +237,7 @@ class CMM017_OrgNameConsistency(Rule):
                     severity="warn", checklist_item="B-01", expected=canonical, actual=name,
                 ))
         template_suffixes = ("（部门）", "(部门)", "（单位）", "(单位)", "部门", "单位")
-        canon_primary = re.split(r"[（(]", canonical, 1)[0] if ("（" in canonical or "(" in canonical) else ""
+        canon_primary = re.split(r"[（(]", canonical, maxsplit=1)[0] if ("（" in canonical or "(" in canonical) else ""
         canon_without_level = re.sub(r"[（(](?:本级|本部)[)）]$", "", canonical)
         for name, page, text, start, end in mentions:
             if name == canon_without_level:

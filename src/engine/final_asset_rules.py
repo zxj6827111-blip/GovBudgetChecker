@@ -75,7 +75,7 @@ class N13_VehicleTotalCategories(Rule):
                     # 同一主体可用分号分组，跨单位说明不能夹在同一份明细中。
                     if any(
                         not _VEHICLE_DETAIL_SEPARATOR.fullmatch(raw[left.end():right.start()])
-                        for left, right in zip(seg_items, seg_items[1:])
+                        for left, right in zip(seg_items, seg_items[1:], strict=False)
                     ):
                         continue
                     counts = {item["name"]: int(item["count"]) for item in seg_items}
