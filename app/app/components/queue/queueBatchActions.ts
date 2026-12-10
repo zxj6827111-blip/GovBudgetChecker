@@ -55,7 +55,7 @@ function extractPayloadMessage(payload: unknown): string | null {
 }
 
 function requestErrorMessage(status: number, payload: unknown): string {
-  if (status === 409) return "任务已在运行或状态已变化，请刷新队列后重试。";
+  if (status === 409) return extractPayloadMessage(payload) ?? "任务已在运行或状态已变化，请刷新队列后重试。";
   if (status === 401 || status === 403) return "登录已失效或没有权限操作此任务。";
   if (status === 404) return "任务或原始 PDF 已不存在。";
   return extractPayloadMessage(payload) ?? `提交未成功（HTTP ${status}）。`;
@@ -80,6 +80,9 @@ export async function requestQueueRun(
   if (!canRunQueueJob(job)) throw new Error("任务正在运行或状态未识别，已跳过。");
   const id = encodeURIComponent(String(job.job_id));
   const initial = normalizeUiTaskStatus(job.status) === "pending_analysis";
+  if (initial && method.checkMethod === "rules_only_keep_ai") {
+    throw new Error("待分析任务暂无已保存的大模型结果，无法执行仅重跑规则并保留AI。");
+  }
   let response: Response;
   try {
     response = await fetcher(initial ? `/api/analyze/${id}` : `/api/jobs/${id}/reanalyze`, {

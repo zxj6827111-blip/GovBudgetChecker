@@ -28,6 +28,7 @@ _KIND_BY_RULE = {
     "N-07": "proofed_text_edit",
     "N-08": "proofed_text_edit",
     "N-09": "proofed_text_edit",
+    "N-12": "proofed_text_edit",
     "N-03": "class_share_amount",
 }
 _KIND_BY_AI = {

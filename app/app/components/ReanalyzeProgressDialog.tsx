@@ -118,6 +118,8 @@ function getReasonLabel(reason?: string | null) {
       return "属于下属单位报告，已按部门模式跳过";
     case "unresolved_department":
       return "未识别到所属部门";
+    case "review_completed":
+      return "已完成人工复核，已跳过";
     default:
       return reason || "已跳过";
   }

@@ -10,6 +10,8 @@ import {
   inheritBlockedReason,
   lastExecutionHint,
   lastRunSummary,
+  resolveActiveReanalyzeCapabilities,
+  resolveActiveReanalyzePreview,
   type ReanalyzeCapabilities,
   type ReanalyzeOptionsPreview,
 } from "../app/components/reanalyzeOptions";
@@ -67,6 +69,10 @@ assert.deepEqual(
   { check_method: "ai" },
   "空模型 = 系统当前模型，由后端解析，前端不静默填别的 id",
 );
+assert.deepEqual(
+  buildReanalyzeRequestBody({ checkMethod: "rules_only_keep_ai", aiProfileId: "" }),
+  { check_method: "rules_only_keep_ai" },
+);
 
 // --- 继承可用性判断 -------------------------------------------------------
 
@@ -116,7 +122,9 @@ assert.equal(
   canSubmitReanalyze(DEFAULT_REANALYZE_METHOD, preview({ model: { state: "deleted", message: "已删除" } }), capabilities, false),
   false,
 );
-assert.equal(canSubmitReanalyze({ checkMethod: "ai", aiProfileId: "model-b" }, null, capabilities, false), true);
+assert.equal(canSubmitReanalyze({ checkMethod: "ai", aiProfileId: "model-b" }, preview(), capabilities, false), true);
+assert.equal(canSubmitReanalyze({ checkMethod: "ai", aiProfileId: "model-b" }, null, capabilities, false), false, "单条预览未就绪不得提交显式 AI");
+assert.equal(canSubmitReanalyze({ checkMethod: "ai", aiProfileId: "model-b" }, null, capabilities, true), true, "批量模式无需单条预览");
 assert.equal(
   canSubmitReanalyze({ checkMethod: "ai", aiProfileId: "" }, null, { ...capabilities, enabled: false }, false),
   false,
@@ -158,6 +166,58 @@ assert.equal(
   canSubmitReanalyze({ checkMethod: "ai", aiProfileId: "model-b" }, preview({ inherit: { available: false, message: "历史未知" } }), capabilities, false),
   true,
   "用户主动选择第二项后才允许提交",
+);
+
+// --- 仅重跑规则并保留 AI（keep_ai） -----------------------------------------
+
+assert.equal(
+  canSubmitReanalyze(
+    { checkMethod: "rules_only_keep_ai", aiProfileId: "" },
+    { ...preview(), keep_ai: { available: true, message: null, ai_findings_count: 5, source_revision: "rev-1", ai_state: "succeeded" } },
+    { ...capabilities, enabled: false },
+    false,
+  ),
+  true,
+  "即使在线大模型停用，有可复用 AI 结果时仍允许仅重跑规则并保留 AI",
+);
+assert.equal(
+  canSubmitReanalyze(
+    { checkMethod: "rules_only_keep_ai", aiProfileId: "" },
+    { ...preview(), keep_ai: { available: false, message: "无可用大模型结果", ai_findings_count: 0, source_revision: null, ai_state: null } },
+    capabilities,
+    false,
+  ),
+  false,
+);
+assert.match(
+  describeCheckMethod({ checkMethod: "rules_only_keep_ai", aiProfileId: "" }, capabilities),
+  /仅重跑本地规则.*保留上次大模型/,
+);
+
+// 对话框从可复用材料切换到不可复用材料时，新预览返回前不得沿用旧材料的可用态
+const firstPreview = {
+  ...preview(),
+  job_id: "job-first",
+  keep_ai: { available: true, message: null, ai_findings_count: 2, source_revision: "rev-1", ai_state: "succeeded" },
+};
+const pendingSwitchPreview = resolveActiveReanalyzePreview(firstPreview, "job-second", false);
+const pendingSwitchCaps = resolveActiveReanalyzeCapabilities(firstPreview, capabilities, "job-second", false);
+assert.equal(pendingSwitchPreview, null, "切换材料后旧预览立即失效，提交前必须等新材料预览返回");
+assert.equal(pendingSwitchCaps, null, "切换材料后旧模型能力立即失效，禁止沿用上一份材料的模型配置");
+assert.equal(
+  canSubmitReanalyze({ checkMethod: "rules_only_keep_ai", aiProfileId: "" }, pendingSwitchPreview, capabilities, false),
+  false,
+  "新材料预览未返回前，保留 AI 确认提交必须禁用",
+);
+assert.equal(
+  canSubmitReanalyze({ checkMethod: "ai", aiProfileId: "model-a" }, pendingSwitchPreview, pendingSwitchCaps, false),
+  false,
+  "新材料预览未返回前，显式使用大模型也不得提交",
+);
+assert.equal(
+  canSubmitReanalyze({ checkMethod: "ai", aiProfileId: "model-a" }, pendingSwitchPreview, capabilities, false),
+  false,
+  "单条模式下旧 capabilities 存在但预览不匹配时，显式 AI 确认提交必须禁用",
 );
 
 console.log("reanalyzeOptions: all assertions passed");

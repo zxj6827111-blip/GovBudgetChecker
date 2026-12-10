@@ -167,7 +167,13 @@ def test_final_diagnostics_keep_failure_without_model_content():
     assert diagnostics['ai_window_errors'][0]['message'] == 'timeout'
     assert diagnostics['ai_call_summary'][0]['error'] == 'timeout'
     assert diagnostics['ai_call_summary'][0]['content_length'] == 20
+    assert diagnostics['ai_call_summary'][0]['content_nonblank'] is True
     assert 'content' not in diagnostics['ai_call_summary'][0]
+    blank_diagnostics = summarize_ai_diagnostics({
+        'ai_call_ledger': [{**SUCCESS, 'content': ' \t '}],
+    })
+    assert blank_diagnostics['ai_call_summary'][0]['content_length'] == 3
+    assert blank_diagnostics['ai_call_summary'][0]['content_nonblank'] is False
 
 
 @pytest.mark.asyncio

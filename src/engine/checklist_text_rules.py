@@ -39,9 +39,17 @@ from .rules_v33 import Document, Issue, Rule
 #: 两字词组叠用只认财政语境高频词（“监测预测预警”里“测预测预”不是重复）。
 _DOUBLED_WORDS = frozenset(
     "支出 收入 预算 决算 人员 培训 经费 项目 资金 单位 部门 财政 拨款 主要 用于 原因 增加 减少"
-    " 公务 接待 合计 其中 本年 情况 说明 安排 基本 车辆 采购 政府 年度 绩效 目标".split()
+    " 公务 接待 合计 其中 本年 情况 说明 安排 基本 车辆 采购 政府 年度 绩效 目标 机关 贯彻".split()
 )
 _ADJACENT_REPEAT_RE = re.compile(rf"([{CJK}][{CJK}0-9A-Za-z“”\"（）()]{{1,15}}?)\1")
+_SAFE_EXTRA_DOUBLES: Sequence[Tuple[re.Pattern[str], str]] = (
+    (re.compile(r"(?<![原副本写])本本(?=年度?)"), "本"),
+    (re.compile(r"无无(?=预算|开支|支出|资金|收入|政府|国有)"), "无"),
+    (re.compile(r"财财(?=政)"), "财"),
+    (re.compile(r"纳入\s*入"), "入"),
+    (re.compile(r"信息化\s*化"), "化"),
+    (re.compile(r"贯彻\s*贯彻"), "贯彻"),
+)
 #: 冒号分隔的重复（“主要用于：主要用于：”）；逗号分隔只认介词/关联词开头的短语
 #: （“与2024年度相比，与2024年度相比”），“未安排政府性基金预算，政府性基金预算
 #: 支出情况……”这类主题复指不算重复。
@@ -86,6 +94,21 @@ def _doubled_word_issues(rule: Rule, doc: Document, kind: str) -> List[Issue]:
                 if match.group(1) == "费" and line[match.end():match.end() + 1] in ("用", "率"):
                     continue
                 spans.append((offset + match.start(), offset + match.end(), match.group(1)))
+            for pat, unit in _SAFE_EXTRA_DOUBLES:
+                for match in pat.finditer(line):
+                    spans.append((offset + match.start(), offset + match.end(), unit))
+        if not page_has_table(doc, page - 1):
+            flat, positions = page_flat(doc, page, text)
+            for match in _ADJACENT_REPEAT_RE.finditer(flat):
+                unit = match.group(1)
+                if len(unit) < 2 or unit not in _DOUBLED_WORDS:
+                    continue
+                s, e = flat_span(positions, match.start(), match.end())
+                spans.append((s, e, unit))
+            for pat, unit in _SAFE_EXTRA_DOUBLES:
+                for match in pat.finditer(flat):
+                    s, e = flat_span(positions, match.start(), match.end())
+                    spans.append((s, e, unit))
         seen: List[Tuple[int, int]] = []
         for start, end, unit in sorted(spans, key=lambda s: (s[0], -(s[1] - s[0]))):
             if any(start < e and s < end for s, e in seen):
@@ -282,6 +305,12 @@ _TEMPLATE_PATTERNS: Sequence[Tuple[re.Pattern[str], str]] = (
     (re.compile(r"[（(][^（）()\n]{0,40}?(?:绩效目标管理工作情况|说明项目的总体情况|立项目的等|编报绩效目标的项目数量)"
                 r"[^（）()\n]{0,60}[)）]"), "残留模板提示语"),
     (re.compile(r"[（(]\s*(?:简要)?(?:填写|说明)[^（）()\n]{2,40}[)）]"), "残留模板提示语"),
+    (re.compile(r"[（(]仅有一个单位的部门[^（）()]{0,40}机构设置[^（）()]{0,12}[)）]"), "残留模板提示语"),
+    (re.compile(r"[（(]无[^（）()]{1,14}收入的单位保留[^（）()]{4,50}[)）]"), "残留模板提示语"),
+    (re.compile(r"[（(]不涉及的?不列[)）]"), "残留模板提示语"),
+    (re.compile(r"[（(]制度名称[)）]"), "残留模板提示语"),
+    (re.compile(r"(?:决算数|较[上20\d{2}年]*|同比)(?:大于小于|小于大于|增加减少|减少增加|增长下降|下降增长)"), "二选一模板语未处理"),
+    (re.compile(r"列明公务接待\s*\d+\s*批次"), "疑似保留模板填报引导动词“列明”"),
 )
 #: “部门（单位）”只在指代本报告主体时算残留；“批复部门（单位）的年度预决算”、
 #: 名词解释里的泛指都是正常用语。
@@ -293,37 +322,88 @@ _SCOPE_TEMPLATE_RE = re.compile(
 _X_DIGIT_RE = re.compile(r"(?<![A-Za-z0-9])[XxＸｘ×]\s?[0-9](?=\s*(?:辆|台|个|人|家|万元|元|%|项|次|批|套))")
 
 
+def _narrative_flat_blocks(doc: Document, page: int, text: str) -> List[Tuple[str, List[int]]]:
+    """把同页相邻的叙述行拼成无空白字符块并保留原文索引，兼顾跨行换行与跳过表格区。"""
+    blocks: List[Tuple[str, List[int]]] = []
+    cur_chars: List[str] = []
+    cur_pos: List[int] = []
+    prev_end: int | None = None
+    for offset, line in page_narrative(doc, page, text):
+        if prev_end is not None and offset - prev_end > 4 and cur_chars:
+            blocks.append(("".join(cur_chars), cur_pos))
+            cur_chars, cur_pos = [], []
+        for idx, ch in enumerate(line):
+            if not ch.isspace():
+                cur_chars.append(ch)
+                cur_pos.append(offset + idx)
+        prev_end = offset + len(line)
+    if cur_chars:
+        blocks.append(("".join(cur_chars), cur_pos))
+    return blocks
+
+
 class CMM008_TemplateResidue(Rule):
     code, severity = "CMM-008", "warn"
     desc = "模板残留、编辑批注与占位误植（预/决算通用，清单 D-05/D-06）"
 
     def apply(self, doc: Document) -> List[Issue]:
+        from .checklist_identity_rules import canonical_org_name, name_mentions
+
+        canon = canonical_org_name(doc, name_mentions(doc)) or ""
+        canon_variants: List[str] = []
+        if canon:
+            base = re.sub(r"[（(](?:本级|本部)[)）]$", "", canon)
+            for candidate in (canon, base, re.split(r"[（(]", base, maxsplit=1)[0]):
+                if candidate and len(candidate) >= 4 and candidate not in canon_variants:
+                    canon_variants.append(candidate)
+        org_suffix_re = (
+            re.compile(
+                r"(?P<org>" + "|".join(re.escape(v) for v in sorted(canon_variants, key=len, reverse=True)) + r")"
+                r"(?:[（(](?:本级|本部)[)）])?"
+                r"(?P<hit>[（(](?:部门|单位)[)）]|(?:部门|单位))"
+                r"(?=共有|设[\d０-９一二三四五六七八九十百]+|设下列|内设|实有|没有|无(?![锡关])|年度)"
+            )
+            if canon_variants
+            else None
+        )
         issues: List[Issue] = []
         for page, text in iter_pages(doc):
+            hits: List[Tuple[int, int, str, str]] = []
             for offset, line in page_narrative(doc, page, text):
-                hits: List[Tuple[int, int, str]] = []
                 for pattern, label in _TEMPLATE_PATTERNS:
                     for match in pattern.finditer(line):
-                        hits.append((match.start(), match.end(), label))
+                        hits.append((offset + match.start(), offset + match.end(), label, "line"))
                 for match in _SCOPE_TEMPLATE_RE.finditer(line):
                     if match.group("pre") or match.group("post"):
-                        hits.append((match.start("hit"), match.end("hit"), "部门/单位二选一模板语未处理"))
+                        hits.append((offset + match.start("hit"), offset + match.end("hit"), "部门/单位二选一模板语未处理", "line"))
                 for match in _X_DIGIT_RE.finditer(line):
-                    hits.append((match.start(), match.end(), "疑似误植字符"))
-                taken: List[Tuple[int, int]] = []
-                for start, end, label in sorted(hits, key=lambda h: (h[0], -(h[1] - h[0]))):
-                    if any(start < e and s < end for s, e in taken):
-                        continue
-                    taken.append((start, end))
-                    phrase = line[start:end].strip()
-                    issues.append(issue_at(
-                        self, f"{label}：“{phrase}”，请按实际情况择一保留或删除。",
-                        page, text, offset + start, offset + end,
-                        severity=("info" if (re.search(r"(?:预算|决算)公开表", line[end:end + 8])
-                                             or (label.startswith("部门/单位") and _HEADING_LINE_RE.match(line)))
-                                  else "warn"),
-                        checklist_item="D-05" if label != "疑似误植字符" else "D-06",
-                    ))
+                    hits.append((offset + match.start(), offset + match.end(), "疑似误植字符", "line"))
+            for block_flat, block_pos in _narrative_flat_blocks(doc, page, text):
+                for pattern, label in _TEMPLATE_PATTERNS:
+                    for match in pattern.finditer(block_flat):
+                        s, e = flat_span(block_pos, match.start(), match.end())
+                        hits.append((s, e, label, "flat"))
+                if org_suffix_re is not None:
+                    for match in org_suffix_re.finditer(block_flat):
+                        s, e = flat_span(block_pos, match.start("hit"), match.end("hit"))
+                        hits.append((s, e, "主体全称后残留模板“部门/单位”字样", "flat"))
+            taken: List[Tuple[int, int]] = []
+            for start, end, label, _src in sorted(hits, key=lambda h: (h[0], -(h[1] - h[0]))):
+                if any(start < e and s < end for s, e in taken):
+                    continue
+                taken.append((start, end))
+                phrase = text[start:end].strip()
+                tail = text[end:end + 8]
+                line_start = text.rfind("\n", 0, start) + 1
+                line_head = text[line_start:end + 8]
+                issues.append(issue_at(
+                    self, f"{label}：“{phrase}”，请按实际情况择一保留或删除。",
+                    page, text, start, end,
+                    severity=("info" if (re.search(r"(?:预算|决算)公开表", tail)
+                                         or (label.startswith("部门/单位") and _HEADING_LINE_RE.match(line_head)))
+                              else "warn"),
+                    checklist_item="D-05" if label != "疑似误植字符" else "D-06",
+                ))
         if report_kind(doc) == "final" or (getattr(getattr(doc,"document_profile",None),"writing_scope",{}) or {}).get("domain")=="budget":
             from src.services.material_writing import identity_document
             template_doc=identity_document(doc)
@@ -440,7 +520,8 @@ class CMM010_AmountFormat(Rule):
         artifact = getattr(doc, "parse_artifact", None)
         if artifact is not None:
             _TABLE_INVALID_NUM_RE = re.compile(
-                r"^-?(?:\d{1,3}(?:\.\d{3})+\.\d{1,2}|\d[\d,]*\.\.\d+)$"
+                r"^-?(?:\d{1,3}(?:\.\d{3})+\.\d{1,2}|\d[\d,]*\.\.\d+"
+                r"|\d{1,3}(?:,\d{3})*,(?:\d{1,2}|\d{4,})\.\d{1,2}|\d{4,}(?:,\d{3})+\.\d{1,2})$"
             )
             _COL_CELL_REF_RE = re.compile(r"^([^:]+):r\d+c(\d+)$")
             _HEADER_TO_INDICATOR = {
@@ -657,20 +738,63 @@ _SIBLING_WAN_RE = re.compile(r"\d[\d,]*(?:\.\d+)?\s*万元")
 _MISSING_UNIT_SUBJECT_RE = re.compile(r"(?:支出|收入|预算|决算)[^，。；]{0,12}$")
 # 2A：零值金额写作“0 元”，但同段其余金额以万元列示。
 _ZERO_YUAN_RE = re.compile(r"(?<![\d.,，])0(?:\.0+)?\s*元")
-_ZERO_UNIT_BEFORE_RE = re.compile(r"(?:年初预算|预算数|支出决算|决算数)为?\s*$")
+_ZERO_UNIT_BEFORE_RE = re.compile(
+    r"(?:年初预算|预算数|支出决算|收入决算|决算数|经费支出|费支出)为?\s*$"
+    r"|(?:均为|因公出国[（(]境[）)]费支出|公务用车购置(?:及运行(?:维护)?费)?支出|公务接待费支出)\s*$"
+)
 # D0 RC-3b：带小数的金额直接跟在“年初预算为/支出决算为/决算数为”等金额
 # 语境词后且不带任何单位——同段其余金额以万元列示时判漏写“万元”
 # （宜川部门决算 P29"支出决算为 4.19。"实证）。
 # R3（2026-11-20 复审）：小数组 + 允许捕获完整异常字串（"5,465.41.00"），
 # 引文不得停在第一个小数点截成合法前缀。
+# 2026-12-07：扩展整数 0 与三公经费头（如“年初预算为 0”“公务接待费为 0.00”），
+# 以及项目延期/追加后的小数裸金额（“项目延期 3,795.25。”）。
 _AFTER_HEAD_AMOUNT_RE = re.compile(
-    r"(?:年初预算|预算数|支出决算|收入决算|决算数|决算|预算)为?是?\s*"
-    r"(?P<amount>\d[\d,]*(?:\.\d+)+)(?![\d%．])"
+    r"(?:(?:年初预算|预算数|支出决算|收入决算|决算数|决算|预算"
+    r"|公务接待费|因公出国[（(]境[）)]费|公务用车购置及运行(?:维护)?费)为?是?"
+    r"|(?:延期|追加|压减|调增|调减))\s*"
+    r"(?P<amount>\d[\d,]*(?:\.\d+)+|0)(?![\d.%．])"
 )
 
 
 _DUPLICATED_UNIT_RE = re.compile(
     r"(\d[\d,]*(?:\.\d+)?)\s*(万万元|亿亿元|元元|万元万)"
+)
+
+# 2026-12-07：金额后只写“万”再接标点（司法干部学校 P21“国内公务接待支出
+# 0.08 万（含外宾接待支出 0 万元）”），或明确金额语境后单写“万”再接“以上/以下/经费/采购”。
+# 完整“万元/万人/万件/万吨”及非金额人口/面积/数量场景不在此列；跨页把“元”切到下一页时另行排除。
+_LONE_WAN_RE = re.compile(
+    r"(?<![\d.,，])(?P<amount>\d[\d,]*(?:\.\d+)?)万"
+    r"(?=\s*(?:[，,。．.；;、：:！!？?）)\]】」』”\"’'（(《》〈〉]|$))"
+)
+_LONE_WAN_CONTEXT_RE = re.compile(
+    r"(?:"
+    r"(?:单价|设备|价值|资产|金额)\s*(?P<a1>\d[\d,]*(?:\.\d+)?)万(?=\s*(?:[（(]?含[）)]?)?(?:以上|以下|以内))"
+    r"|(?:项目|新增|追加|节约|安排|经费|资金|支出|预算|决算)[^。；，：:\n]{0,26}?(?<![\d.,，])(?P<a2>\d[\d,]*(?:\.\d+)?)万"
+    r"(?=\s*(?:出国经费|经费|政府采购|采购|资金|预算|决算|支出))"
+    r")"
+)
+_NON_MONETARY_BEFORE_RE = re.compile(
+    r"(?P<unit_obj>人口|人数|人次|面积|平方米|平米|公顷|亩|馆藏|藏书|图书|件数|访问量|点击量|"
+    r"浏览量|阅读量|用户|观众|游客|学生|学员|病人|患者|病例|里程|公里|千米|吨|千瓦时|"
+    r"度电|立方米|册|份|条|项(?!目)|笔|次|(?<![个法])人(?!员|民))\S{0,10}\s*$"
+)
+_MONETARY_HINT_RE = re.compile(
+    r"(?:支出|预算|决算|金额|经费|费用|收入|拨款|资金|资产|价值|单价|采购|拨付|补助|(?<!免)费)"
+)
+
+
+def _is_non_monetary_context(before: str) -> bool:
+    """按当前分句末尾数字所指代的对象判定是否为计数/非金额语境（保留冒号前对象）。"""
+    clause = re.split(r"[，,。；;\n]", before)[-1]
+    non_m = _NON_MONETARY_BEFORE_RE.search(clause)
+    if not non_m:
+        return False
+    tail_after_obj = clause[non_m.end("unit_obj"):]
+    return not bool(_MONETARY_HINT_RE.search(tail_after_obj))
+_MISPLACED_WAN_RE = re.compile(
+    r"(?:金额|预算|决算|支出|收入|经费|费用)万\s*(?P<amount>\d[\d,]*(?:\.\d+)?)\s*元"
 )
 
 
@@ -698,7 +822,44 @@ class CMM011_AmountUnitWan(Rule):
                     self, f"金额单位书写有误（重复单位）：“{literal}”，请核对并修正原文单位。",
                     page, text, start, end, severity="warn", checklist_item="C-14",
                 ))
+            for match in _LONE_WAN_RE.finditer(flat):
+                # 页末“万”接下一页“元/人/件…”时属于跨页折行，不是漏“元”。
+                if match.end() == len(flat) and next_flat[:1] in {"元", "人", "件", "吨", "亩", "台", "辆", "次"}:
+                    continue
+                before = flat[max(0, match.start() - 24):match.start()]
+                if _is_non_monetary_context(before):
+                    continue
+                start, end = flat_span(positions, match.start(), match.end())
+                literal = text[start:end].strip()
+                issues.append(issue_at(
+                    self, f"金额单位漏写“元”字：“{literal}”，金额应以“万元”为单位。",
+                    page, text, start, end, severity="warn", checklist_item="C-14",
+                ))
+            for match in _LONE_WAN_CONTEXT_RE.finditer(flat):
+                num_group = "a1" if match.group("a1") else "a2"
+                val_start = match.start(num_group)
+                val_end = match.end()
+                before = flat[max(0, val_start - 24):val_start]
+                if _is_non_monetary_context(before):
+                    continue
+                start, end = flat_span(positions, val_start, val_end)
+                literal = text[start:end].strip()
+                issues.append(issue_at(
+                    self, f"金额单位漏写“元”字：“{literal}”，金额应以“万元”为单位。",
+                    page, text, start, end, severity="warn", checklist_item="C-14",
+                ))
+            misplaced_spans: List[Tuple[int, int]] = []
+            for match in _MISPLACED_WAN_RE.finditer(flat):
+                misplaced_spans.append((match.start(), match.end()))
+                start, end = flat_span(positions, match.start(), match.end())
+                literal = text[start:end].strip()
+                issues.append(issue_at(
+                    self, f"金额单位位置错置：“{literal}”，应将“万”字置于“元”之前写作“{match.group('amount')}万元”。",
+                    page, text, start, end, severity="warn", checklist_item="C-14",
+                ))
             for match in _YUAN_AMOUNT_RE.finditer(flat):
+                if any(ms <= match.start() < me for ms, me in misplaced_spans):
+                    continue
                 before = flat[max(0, match.start() - 12):match.start()]
                 if re.search(r"[万亿千百]$", before) or _YUAN_RATE_CONTEXT_RE.search(before):
                     continue
@@ -745,8 +906,10 @@ class CMM011_AmountUnitWan(Rule):
                         self, f"金额缺少单位“万元”：“{literal}”，同段其余金额均以万元列示。",
                         page, text, start, end, severity="warn", checklist_item="C-14",
                     ))
-                # D0 RC-3b：金额语境词后的小数金额缺单位（同段有万元依据）
+                # D0 RC-3b：金额语境词后的小数金额或“0”缺单位（同段有万元依据）
                 for match in _AFTER_HEAD_AMOUNT_RE.finditer(chunk):
+                    if match.group(0).startswith(("延期", "追加", "压减", "调增", "调减")) and "." not in match.group("amount"):
+                        continue
                     before = chunk[max(0, match.start() - 14):match.start()]
                     if re.search(r"[万亿千百]$", before):
                         continue
@@ -758,7 +921,14 @@ class CMM011_AmountUnitWan(Rule):
                         after = flat[abs_end:abs_end + 8]
                     # 2026-11-16：后接“万万元/元元”等重复单位时，缺单位问题
                     # 由重复单位检查独立报出；同一处不能再追加一条“缺少万元”。
-                    if re.match(r"\s*(?:万万元|亿亿元|元元|万元万|元|万元|亿元|％|%)", after):
+                    if re.match(
+                        r"\s*(?:万万元|亿亿元|元元|万元万|元|万元|亿元|％|%"
+                        r"|万(?=\s*[，,。．.；;、：:！!？?）)\]】」』”\"’'（(《》〈〉]|$)"
+                        r"|辆|个|台|次|批|人|名|项|件|份)",
+                        after,
+                    ):
+                        # “支出决算为 0.13 万（…”由 CMM-011 漏“元”检查
+                        # 精确指向“0.13 万”，此处不再重复报“缺单位”。
                         continue
                     # 引文含金额语境词起点，能说明是哪个槽位漏了万元
                     head_start, end = flat_span(positions,
@@ -770,7 +940,7 @@ class CMM011_AmountUnitWan(Rule):
                         page, text, head_start, end, severity="warn", checklist_item="C-14",
                     ))
                 for match in _ZERO_YUAN_RE.finditer(chunk):
-                    before = chunk[max(0, match.start() - 18):match.start()]
+                    before = chunk[max(0, match.start() - 24):match.start()]
                     if not _ZERO_UNIT_BEFORE_RE.search(before):
                         continue
                     start, end = flat_span(positions, paragraph.start() + match.start(),
@@ -797,11 +967,15 @@ class CMM011_AmountUnitWan(Rule):
 
 _FIVE_DIGIT_YEAR_RE = re.compile(r"(?<!\d)20\d{3}(?=年)")
 _THREE_DIGIT_YEAR_RE = re.compile(r"(?<![\d.])20\d(?=年度?(?:部门|单位)?(?:预算|决算|“|\"))")
+_MISSING_YEAR_UNIT_RE = re.compile(r"(?<!\d)(20[12]\d)度(?![量温湿角速强密浓纯精度假°℃])")
 _COMPARE_RE = re.compile(r"(?:比|较|与|同)(20\d{2})年(度)?(年初|全年|调整|预算|决算|执行|相比|同期|比较|实际|增加|减少|增长|下降)?")
 _FINAL_CONTEXT_RE = re.compile(
     r"(?<![比较与同至])(20\d{2})年度?(?:部门|单位)?(?:决算(?:编制范围|表|情况说明|报告)"
-    r"|无(?:政府性基金|国有资本经营)预算|[“\"]?三公[”\"]?经费(?:财政拨款)?支出决算)"
+    r"|无(?:政府性基金|国有资本经营)预算"
+    r"|无(?:财政拨款)?(?:[“\"]?三公[”\"]?经费|机关运行经费)(?:财政拨款)?(?:支出|开支)?"
+    r"|[“\"]?三公[”\"]?经费(?:财政拨款)?支出决算)"
 )
+_EVAL_PROJ_YEAR_RE = re.compile(r"(?:编报绩效目标|绩效跟踪评价|绩效自评)的?(20\d{2})年度?项目")
 _BUDGET_CONTEXT_RE = re.compile(
     r"(?<![比较与同至])(20\d{2})年(?:本部门|本单位)?(?:政府采购预算|[“\"]?三公[”\"]?经费预算|机关运行经费预算"
     r"|(?:单位|部门)?预算安排购置车辆)"
@@ -829,6 +1003,8 @@ class CMM012_YearExpression(Rule):
                 _emit(match, f"年份书写有误：“{match.group(0)}年”不是有效年份，疑似笔误。")
             for match in _THREE_DIGIT_YEAR_RE.finditer(flat):
                 _emit(match, f"年份书写有误：“{match.group(0)}年”缺位，疑似漏写数字。")
+            for match in _MISSING_YEAR_UNIT_RE.finditer(flat):
+                _emit(match, f"年份漏写“年”字：“{match.group(0)}”，应写作“{match.group(1)}年度”。")
             if year is None or kind not in {"budget", "final"}:
                 continue
             for match in _COMPARE_RE.finditer(flat):
@@ -854,6 +1030,12 @@ class CMM012_YearExpression(Rule):
                 if int(match.group(1)) == year:
                     continue
                 _emit(match, f"年度表述与报告年度不一致：本报告为{year}年度，正文写作“{match.group(0)}”。")
+            eval_matches = list(_EVAL_PROJ_YEAR_RE.finditer(flat))
+            has_current_eval = any(int(m.group(1)) == year for m in eval_matches)
+            for match in eval_matches:
+                ey = int(match.group(1))
+                if ey > year or (ey < year - 1 and has_current_eval):
+                    _emit(match, f"绩效评价年度表述异常：本报告为{year}年度，正文写作“{match.group(0)}”。")
         if year is None and kind in {"budget", "final"}:
             raise RuleDeferred(
                 self.code, detail="未识别到报告年度，比较年度与报告语境年度无法核对",

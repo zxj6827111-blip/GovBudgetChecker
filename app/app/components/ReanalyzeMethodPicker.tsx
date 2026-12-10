@@ -7,8 +7,12 @@ import {
   DEFAULT_REANALYZE_METHOD,
   canSubmitReanalyze,
   inheritBlockedReason,
+  keepAiBlockedReason,
+  keepAiSummary,
   lastExecutionHint,
   lastRunSummary,
+  resolveActiveReanalyzeCapabilities,
+  resolveActiveReanalyzePreview,
   type ReanalyzeCapabilities,
   type ReanalyzeMethodValue,
   type ReanalyzeOptionsPreview,
@@ -51,9 +55,14 @@ export default function ReanalyzeMethodPicker({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
 
+  const activePreview = resolveActiveReanalyzePreview(preview, jobId, batch);
+  const activeCapabilities = resolveActiveReanalyzeCapabilities(preview, capabilities, jobId, batch);
+
   useEffect(() => {
     let cancelled = false;
     const controller = new AbortController();
+    setPreview(null);
+    setCapabilities(null);
     setLoadError(null);
     const load = async () => {
       try {
@@ -88,19 +97,21 @@ export default function ReanalyzeMethodPicker({
     };
   }, [jobId, batch, reloadKey]);
 
-  const blockedReason = batch ? null : inheritBlockedReason(preview);
-  const executionHint = batch ? null : lastExecutionHint(preview);
-  const aiConfigured = Boolean(capabilities?.enabled);
+  const blockedReason = batch ? null : inheritBlockedReason(activePreview);
+  const keepBlocked = batch ? null : keepAiBlockedReason(activePreview);
+  const executionHint = batch ? null : lastExecutionHint(activePreview);
+  const aiConfigured = Boolean(activeCapabilities?.enabled);
 
   useEffect(() => {
-    onStateChange?.({ preview, capabilities });
-  }, [preview, capabilities, onStateChange]);
+    onStateChange?.({ preview: activePreview, capabilities: activeCapabilities });
+  }, [activePreview, activeCapabilities, onStateChange]);
 
-  // 继承不可用时保持默认选中并禁用提交，等用户主动选择第二项；不替用户改选大模型。
+  // 继承不可用时保持默认选中并禁用提交，等用户主动选择其它可选项；不替用户改选大模型。
 
   const selectInherit = () => onChange({ ...value, checkMethod: "inherit" });
+  const selectKeepAi = () => onChange({ checkMethod: "rules_only_keep_ai", aiProfileId: "" });
   const selectAi = () =>
-    onChange({ checkMethod: "ai", aiProfileId: value.aiProfileId || capabilities?.active_profile_id || "" });
+    onChange({ checkMethod: "ai", aiProfileId: value.aiProfileId || activeCapabilities?.active_profile_id || "" });
 
   return (
     <section className={cn("space-y-2", className)} data-testid={testId}>
@@ -114,7 +125,7 @@ export default function ReanalyzeMethodPicker({
           type="radio"
           name={`${testId}-method`}
           checked={value.checkMethod === "inherit"}
-          disabled={disabled || Boolean(blockedReason) || (!batch && !preview && !loadError)}
+          disabled={disabled || Boolean(blockedReason) || (!batch && !activePreview && !loadError)}
           onChange={selectInherit}
           data-testid={`${testId}-inherit`}
           className="mt-0.5 h-4 w-4 border-slate-300 text-primary-600 focus:ring-primary-500"
@@ -126,21 +137,52 @@ export default function ReanalyzeMethodPicker({
           <p className="mt-1 text-xs leading-5 text-slate-500" data-testid={`${testId}-inherit-summary`}>
             {batch
               ? "每条材料分别继承其最近一轮记录的本地规则、大模型开关与原模型；历史缺失或原模型不可用的条目会单独报错，不影响其他条目。"
-              : loadError || lastRunSummary(preview)}
+              : loadError || lastRunSummary(activePreview)}
           </p>
           {executionHint ? (
             <p className="mt-1 text-xs leading-5 text-warning-700" data-testid={`${testId}-execution-hint`}>
               {executionHint}
             </p>
           ) : null}
-          {preview?.model.state === "changed" && preview.model.message ? (
+          {activePreview?.model.state === "changed" && activePreview.model.message ? (
             <p className="mt-1 text-xs leading-5 text-warning-700" data-testid={`${testId}-model-warning`}>
-              {preview.model.message}
+              {activePreview.model.message}
             </p>
           ) : null}
           {blockedReason ? (
             <p className="mt-1 text-xs leading-5 text-danger-600" data-testid={`${testId}-inherit-blocked`}>
               {blockedReason}
+            </p>
+          ) : null}
+        </div>
+      </label>
+      <label
+        className={cn(
+          "flex items-start gap-3 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3",
+          disabled || keepBlocked ? "cursor-not-allowed opacity-60" : "cursor-pointer",
+        )}
+      >
+        <input
+          type="radio"
+          name={`${testId}-method`}
+          checked={value.checkMethod === "rules_only_keep_ai"}
+          disabled={disabled || Boolean(keepBlocked) || (!batch && !activePreview)}
+          onChange={selectKeepAi}
+          data-testid={`${testId}-rules-only-keep-ai`}
+          className="mt-0.5 h-4 w-4 border-slate-300 text-primary-600 focus:ring-primary-500"
+        />
+        <div className="min-w-0">
+          <div className="text-sm font-medium text-slate-800">
+            {batch ? "仅重跑本地规则并保留已保存大模型结果（逐条复用）" : "仅重跑本地规则（保留上次大模型结果）"}
+          </div>
+          <p className="mt-1 text-xs leading-5 text-slate-500" data-testid={`${testId}-keep-ai-summary`}>
+            {batch
+              ? "每条材料仅重跑本地规则并无损保留原大模型意见，重新合并与分组，零大模型调用；无可用 AI 结果的条目会单独报错。"
+              : loadError || keepAiSummary(activePreview)}
+          </p>
+          {keepBlocked ? (
+            <p className="mt-1 text-xs leading-5 text-danger-600" data-testid={`${testId}-keep-ai-blocked`}>
+              {keepBlocked}
             </p>
           ) : null}
         </div>
@@ -167,27 +209,27 @@ export default function ReanalyzeMethodPicker({
           </p>
           {value.checkMethod === "ai" && aiConfigured ? (
             <div className="mt-2">
-              {capabilities?.profiles?.length ? (
+              {activeCapabilities?.profiles?.length ? (
                 <select
                   aria-label="本次检查模型"
-                  value={value.aiProfileId || capabilities.active_profile_id || ""}
+                  value={value.aiProfileId || activeCapabilities.active_profile_id || ""}
                   disabled={disabled}
                   onChange={(event) => onChange({ checkMethod: "ai", aiProfileId: event.target.value })}
                   data-testid={`${testId}-model-select`}
                   className="rounded-md border border-slate-300 bg-white px-2 py-1 text-sm text-slate-700"
                 >
-                  {capabilities.profiles.map((profile) => (
+                  {activeCapabilities.profiles.map((profile) => (
                     <option key={profile.id} value={profile.id}>
                       {profile.name} · {profile.model}
                     </option>
                   ))}
                 </select>
               ) : (
-                <span className="text-xs text-slate-500">本次模型：{capabilities?.model || "环境配置模型"}</span>
+                <span className="text-xs text-slate-500">本次模型：{activeCapabilities?.model || "环境配置模型"}</span>
               )}
             </div>
           ) : null}
-          {!aiConfigured && capabilities ? (
+          {!aiConfigured && activeCapabilities ? (
             <p className="mt-1 text-xs leading-5 text-slate-500">大模型检查未启用，管理员可在系统设置中配置。</p>
           ) : null}
         </div>
@@ -233,6 +275,15 @@ export function ReanalyzeMethodDialog({
   const [value, setValue] = useState<ReanalyzeMethodValue>(initialValue);
   const [preview, setPreview] = useState<ReanalyzeOptionsPreview | null>(null);
   const [capabilities, setCapabilities] = useState<ReanalyzeCapabilities | null>(null);
+  const initialCheckMethod = initialValue.checkMethod;
+  const initialAiProfileId = initialValue.aiProfileId;
+
+  useEffect(() => {
+    setPreview(null);
+    setCapabilities(null);
+    setValue({ checkMethod: initialCheckMethod, aiProfileId: initialAiProfileId });
+  }, [jobId, batch, initialCheckMethod, initialAiProfileId]);
+
   const handleStateChange = useCallback(
     ({ preview: nextPreview, capabilities: nextCapabilities }: { preview: ReanalyzeOptionsPreview | null; capabilities: ReanalyzeCapabilities | null }) => {
       setPreview(nextPreview);
@@ -241,7 +292,9 @@ export function ReanalyzeMethodDialog({
     [],
   );
 
-  const submitDisabled = submitting || !canSubmitReanalyze(value, preview, capabilities, batch);
+  const effectivePreview = resolveActiveReanalyzePreview(preview, jobId, batch);
+  const effectiveCapabilities = resolveActiveReanalyzeCapabilities(preview, capabilities, jobId, batch);
+  const submitDisabled = submitting || !canSubmitReanalyze(value, effectivePreview, effectiveCapabilities, batch);
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 px-4" role="dialog" aria-modal="true" aria-label={title} data-testid="reanalyze-method-dialog">
@@ -271,7 +324,9 @@ export function ReanalyzeMethodDialog({
           </button>
           <button
             type="button"
-            onClick={() => onConfirm(value)}
+            onClick={() => {
+              if (!submitDisabled) onConfirm(value);
+            }}
             disabled={submitDisabled}
             className="rounded-md bg-primary-600 px-3 py-1.5 text-sm text-white disabled:opacity-50"
             data-testid="reanalyze-method-confirm"

@@ -83,6 +83,24 @@ def apply_delivery_suppressions(doc, issues):
     return kept
 
 
+def _sortable_location_int(value, default: int) -> int:
+    """把定位字段转成可比较整数；None/缺键/非法值回退默认值。
+
+    只影响排序键，不回写 ``Issue.location``——无页码告警的原始定位状态
+    （缺键或显式 None）必须原样保留，供复核台区分“未定位”和“第 0 页”。
+    """
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        if isinstance(value, str):
+            value = value.strip()
+            if not value:
+                return default
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def order_and_number_issues(doc, issues):
     """按 (page, pos) 排序，并把 message 前面加上 "一、二、三…"
 
@@ -93,12 +111,19 @@ def order_and_number_issues(doc, issues):
 
     R2-06：抑制判定收敛到 ``apply_delivery_suppressions``，双模式入口
     使用同一函数；依据不完整一律交付。
+
+    2026-12-07：定位缺失（显式 None/空串/非数值）只能影响排序位置，不能
+    让整份材料的规则回执失败。无页码告警统一排最后，原始 location 不改写。
     """
     filtered_issues = apply_delivery_suppressions(doc, issues)
 
     def sort_key(it):
-        p = it.location.get("page", 10**9)   # 没页码的排在最后
-        s = it.location.get("pos", 0)        # 没 pos 的当 0 处理
+        location = getattr(it, "location", None)
+        if not isinstance(location, dict):
+            location = {}
+        # 没页码的排在最后；没 pos 的当 0 处理。只转排序键，不改原始定位。
+        p = _sortable_location_int(location.get("page"), 10**9)
+        s = _sortable_location_int(location.get("pos"), 0)
         return (p, s)
 
     sorted_issues = sorted(filtered_issues, key=sort_key)
@@ -5690,18 +5715,24 @@ class R33110_BudgetVsFinal_TextConsistency(Rule):
                 unresolved_reasons=["未找到一般公共预算财政拨款支出决算情况说明章节"],
             )
         next_sec = self._NEXT_SEC.search(merged, start_match.end())
-        sec_start = start_match.end()
-        sec_text = merged[sec_start: next_sec.start() if next_sec else len(merged)]
+        sections_to_scan: List[Tuple[int, int]] = [
+            (start_match.end(), next_sec.start() if next_sec else len(merged))
+        ]
+        # 2026-12-07：同步覆盖八、政府性基金 / 九、国有资本经营决算支出明细段的方向表述（062cbf64 P29、ce462594 P22）。
+        _FUND_START = re.compile(
+            r"(?m)^[ \t]*(?:[八九]、)\s*(?:政府性基金|国有资本经营)预算财政拨款收入支出决算情况说明"
+        )
+        _FUND_END = re.compile(
+            r"(?m)^[ \t]*(?:[九十]、|十一、|预算绩效|其他重要事项|名词解释)"
+        )
+        for f_match in _FUND_START.finditer(merged, next_sec.start() if next_sec else start_match.end()):
+            f_next = _FUND_END.search(merged, f_match.end())
+            sections_to_scan.append((f_match.end(), f_next.start() if f_next else len(merged)))
 
-        # 分句 + 分句在 merged 中的绝对偏移（split_clauses 同口径切分）
-        clauses: List[str] = []
-        clause_positions: List[int] = []
-        for m in re.finditer(r"[^。；;！!？?\n，、]+", sec_text):
-            token = m.group(0).strip()
-            if token:
-                clauses.append(token)
-                clause_positions.append(sec_start + m.start())
-        _BUDGET_MARKS = ("年初预算为", "年初预算数为", "预算数为", "预算为", "年初预算")
+        _BUDGET_MARKS = (
+            "年初部门预算为", "年初部门预算数为", "年初部门预算",
+            "年初预算为", "年初预算数为", "预算数为", "预算为", "年初预算",
+        )
         _FINAL_MARKS = ("支出决算为", "决算数为", "决算为", "支出决算")
         _DIRECTION_WORDS = ("大于", "小于", "等于", "持平")
 
@@ -5722,131 +5753,261 @@ class R33110_BudgetVsFinal_TextConsistency(Rule):
             return amounts[0] if len(amounts) == 1 else None
 
         matched_comparisons = 0
-        i = 0
-        while i < len(clauses):
-            clause = clauses[i]
-            budget_idx = i
-            budget_info = clause_amount(clause, _BUDGET_MARKS)
-            if budget_info is None and any(mark in clause for mark in _BUDGET_MARKS):
-                # 分页可能把金额切到下一分句：预算标记单独成句时向后取一个裸金额。
-                for k in range(i + 1, min(i + 3, len(clauses))):
-                    candidate = bare_amount(clauses[k])
-                    if candidate is not None:
-                        budget_info, budget_idx = candidate, k
-                        break
-                    if any(mark in clauses[k] for mark in (*_BUDGET_MARKS, *_FINAL_MARKS)):
-                        break
-            if budget_info is None:
-                i += 1
+        for s_idx, (sec_start, sec_end) in enumerate(sections_to_scan):
+            sec_text = merged[sec_start:sec_end]
+            # 分句 + 分句在 merged 中的绝对偏移（保留“：”切分，使“决算数大于预算数的主要原因：持平”可拆出前置方向）
+            clauses: List[str] = []
+            clause_positions: List[int] = []
+            for m in re.finditer(r"[^。；;！!？?\n，、：:]+", sec_text):
+                token = m.group(0).strip()
+                if token:
+                    clauses.append(token)
+                    clause_positions.append(sec_start + m.start())
+
+            i = 0
+            while i < len(clauses):
+                clause = clauses[i]
+                budget_idx = i
+                budget_info = clause_amount(clause, _BUDGET_MARKS)
+                if budget_info is None and any(mark in clause for mark in _BUDGET_MARKS):
+                    # 分页可能把金额切到下一分句：预算标记单独成句时向后取一个裸金额。
+                    for k in range(i + 1, min(i + 3, len(clauses))):
+                        candidate = bare_amount(clauses[k])
+                        if candidate is not None:
+                            budget_info, budget_idx = candidate, k
+                            break
+                        if any(mark in clauses[k] for mark in (*_BUDGET_MARKS, *_FINAL_MARKS)):
+                            break
+                if budget_info is None:
+                    i += 1
+                    continue
+                budget_val, budget_unit = budget_info
+
+                # 向后有限窗口找决算金额与方向词
+                final_info = None
+                final_val = None
+                final_clause_idx = -1
+                direction = None
+                direction_clause_idx = -1
+                window = 0
+                j = i + 1
+                while j < len(clauses) and window < 6:
+                    nxt = clauses[j]
+                    if final_info is None:
+                        candidate = clause_amount(nxt, _FINAL_MARKS)
+                        if candidate is None and any(mark in nxt for mark in _FINAL_MARKS):
+                            # “支出决算为\n95.28 万元”跨行拆句时向后取裸金额（749ed717 P19）。
+                            for k in range(j + 1, min(j + 3, len(clauses))):
+                                bare_cand = bare_amount(clauses[k])
+                                if bare_cand is not None:
+                                    candidate = bare_cand
+                                    j = k
+                                    window += k - j + 1
+                                    break
+                                if any(mark in clauses[k] for mark in (*_BUDGET_MARKS, *_FINAL_MARKS)):
+                                    break
+                        if candidate is not None:
+                            final_info = candidate
+                            final_val = candidate[0]
+                            final_clause_idx = j
+                            j += 1
+                            window += 1
+                            continue
+                        # 遇到新的预算金额配对起点 → 当前窗口作废（缺决算，不判定）
+                        if clause_amount(nxt, _BUDGET_MARKS) is not None:
+                            break
+                    if final_info is not None:
+                        hit = next((w for w in _DIRECTION_WORDS if w in nxt), None)
+                        if hit:
+                            direction = "等于" if hit in ("持平",) else hit
+                            direction_clause_idx = j
+                            break
+                        if clause_amount(nxt, _BUDGET_MARKS) is not None or clause_amount(nxt, _FINAL_MARKS) is not None:
+                            # 真正进入下一条金额配对仍未见方向词 → 放弃本窗口
+                            break
+                    j += 1
+                    window += 1
+
+                if budget_info is not None and final_info is not None and direction:
+                    final_unit = final_info[1]
+                    if s_idx == 0:
+                        matched_comparisons += 1
+                    actual = "等于"
+                    if final_val > budget_val:
+                        actual = "大于"
+                    elif final_val < budget_val:
+                        actual = "小于"
+                    if actual != direction:
+                        # MR-P5：页码 = 证据（方向表述句）所在页；取不到时回退
+                        # 决算金额分句页、章节起始页
+                        if direction_clause_idx >= 0:
+                            page = _page_of(clause_positions[direction_clause_idx])
+                        elif j - 1 < len(clause_positions):
+                            page = _page_of(clause_positions[j - 1])
+                        else:
+                            page = _page_of(sec_start)
+                        # The direction sentence may repeat for several subjects
+                        # on the same page. Include its own amounts so the source
+                        # binder can distinguish this claim from adjacent items.
+                        claim_start = final_clause_idx
+                        if _page_of(clause_positions[budget_idx]) == page:
+                            claim_start = budget_idx
+                        clip = merged[
+                            clause_positions[claim_start]:
+                            clause_positions[direction_clause_idx] + len(clauses[direction_clause_idx])
+                        ].strip()
+                        clause_pages = {
+                            _page_of(clause_positions[index])
+                            for index in (budget_idx, final_clause_idx, direction_clause_idx)
+                            if index >= 0
+                        }
+                        if len(clause_pages) <= 1:
+                            refs = [{"role": "比较表述", "page": page, "span": clip}]
+                        else:
+                            refs = [{"role": "比较表述", "page": page, "span": clip}] + [
+                                {"role": role, "page": _page_of(clause_positions[index]), "span": clauses[index], "context": clip}
+                                for role, index in [("年初预算", budget_idx), ("支出决算", final_clause_idx)]
+                                if index >= 0 and _page_of(clause_positions[index]) != page
+                            ]
+                        # 2A：一侧“元”、另一侧“万元”时，按万元名义值重算；
+                        # 若原文方向成立，说明差额由单位错解释，下游只记回执。
+                        explained = _unit_error_explains_direction(
+                            budget_val, budget_unit, final_val, final_unit, direction)
+                        if explained:
+                            from .native_table_arithmetic import receipt as relation_receipt
+
+                            relation_receipt(
+                                self, doc, f"V33-110:direction:{page}:{int(clause_positions[i])}",
+                                [], status="fail",
+                                formula="declared direction == comparison of normalized amounts",
+                                reason=(
+                                    f"预算数/决算数一侧以元列示、另一侧以万元列示；按万元名义值重算后"
+                                    f"原文方向“{direction}”成立，差额由单位错解释"
+                                ),
+                                reason_codes=["direction_mismatch", "explained_by_unit_error"],
+                                amount_subcheck_status="executed",
+                                explained_by="unit_error",
+                                residual_difference_wan="0",
+                                cascade_of=_runtime_defect_key(
+                                    doc, page, f"{budget_val}:{final_val}"),
+                            )
+                        else:
+                            issues.append(self._issue(
+                                f"预算数与决算数比较不一致：预算数{budget_val:.2f}，决算数{final_val:.2f}，实际{actual}，但文本表述为{direction}。",
+                                {"page": page, "table_refs": refs},
+                                severity="error",
+                                evidence_text=clip,
+                            ))
+                i = max(j, i + 1)
+
+        # 保守核对“原因完全缺失”：1) “主要原因：”后紧跟“其中：”或空（c4ccf629）；
+        # 2) 差额>0.01万元的明细项未说明原因，完成率与持平表述由前面的专项判断处理。
+        from .native_narrative_checks import _Text
+        from .final_semantic_rules import final_headings
+        from .final_remediation_rules import AMOUNT as _RM_AMT, amount as _rm_amount, text_issue as _rm_text_issue
+
+        c_text = _Text.from_pages(doc.page_texts)
+        empty_colon_re = re.compile(
+            r"决算数(?:大于|小于)(?:年初)?预算数的主要原因[:：]\s*"
+            r"(?:其中[:：]|\d{1,2}[、.．][^。]{2,80}[（(](?:类|款|项)[)）]|$)"
+        )
+        item_head_re = re.compile(r"(?<!\d)(?:\d{1,2}[、．]|\d{1,2}\.(?=[\u4e00-\u9fff]))[^。]{4,105}[（(](?:项|款)[）)]")
+        decl_re = re.compile(rf"(?P<label>年初(?:部门)?预算|支出决算)(?:数)?(?:为|是)?{_RM_AMT}")
+        placeholder_cause_re = re.compile(
+            r"^(?:(?:预决算|预算与决算|决算与预算)?(?:差异|增减|变动)?(?:主要)?原因(?:为|是|[:：])?)?"
+            r"(?:待补充|待填(?:写)?|待完善|暂无|无|略|未说明|未填(?:写)?|空)[。；;，,\s]*$"
+        )
+        purpose_only_re = re.compile(
+            r"^(?:\d{1,3})?(?:本项|该项|此项|该项目|本科目)?(?:支出|经费)?(?:主要是?)?(?:用于|用由|反映)"
+        )
+        explicit_cause_re = re.compile(
+            r"(?:由于|因为|系因"
+            r"|(?:(?:差异|变动|增减|主要)?|预算数)的?原因(?:为|是|[:：])\s*"
+            r"(?!待补充|待填|待完善|暂无|未说明|未填|(?:无|略|空)(?:[。；;，,\s]|$))"
+            r"[^。；;]*[\u4e00-\u9fff]{2,})"
+        )
+        head_cause_re = re.compile(
+            r"(?:由于|因为|系因|主要是?因(?!公|素|果)"
+            r"|(?:^|[，,])\s*因(?!公|素|果|此|而|为)[\u4e00-\u9fff]{2,}"
+            r"|因(?!公|素|果)[\u4e00-\u9fff]{1,20}(?:增加|减少|变动|调整|变化|延期|取消|结转|追加|调增|调减|压减|压缩|退休|调入|调出|新招|不足|未能|人员|项目|政策|实际|需要)"
+            r"|(?:按实(?:际)?|据实)(?:支出|执行|发生|结算|列支|核拨|安排|压减|压缩)"
+            r"|根据(?:实际|工作|政策|预算)?(?:需要|安排|进度|调整)"
+            r"|(?:年中|预算)(?:追加|调增|调减|调整|压减|统筹|下达|安排)"
+            r"|未(?:纳入|安排|开班|执行|发生|开展|实施|完成|支付|拨付)"
+            r"|未能(?:开班|执行|开展|实施|完成)"
+            r"|(?:人员|编制|经费|预算|项目|资金|收入|支出|任务|业务|政策)(?:增加|减少|变动|调整|变化|退休|调入|调出|新招|延期|取消|提前|顺延|结转|追加|调增|调减|压减|压缩|节约|节余|结余|按实|据实)"
+            r"|(?:政策|口径|项目|人员|绩效|考核|采购)因素"
+            r"|(?:政府采购|招投标|招标|经费|支出)(?:节约|节余|压减|延期|顺延|跨年)"
+            r"|(?:厉行节约(?:使用)?|节约使用)(?:经费|资金)"
+            r"|(?:减少|增加|降低|节约|压减|压缩|调增|调减|纳入|转移支付|精简|严格执行|严格控制)[\u4e00-\u9fff、，,]{1,24}(?:支出|预算|决算|开支|活动|范围|标准)"
+            r"|决算数(?:等于(?:年初)?预算数|与(?:年初)?预算数?(?:基本)?(?:持平|一致))|^基本持平$"
+            r"|主要是(?!用于|用由|反映)[^。；;]{2,}"
+            r"|(?:(?:差异|变动|增减|主要)?|预算数)的?原因(?:为|是|[:：])\s*"
+            r"(?!待补充|待填|待完善|暂无|未说明|未填|(?:无|略|空)(?:[。；;，,\s]|$))"
+            r"[^。；;]*[\u4e00-\u9fff]{2,})"
+        )
+        flat_comparison_re = re.compile(
+            r"(?:预决算|预算数与决算数|决算数与(?:年初)?预算数)(?:基本)?持平"
+        )
+
+        def _has_variance_cause(text_seg: str) -> bool:
+            """同一条目预算数前后的原因说明采用统一判据。"""
+            for clause in re.split(r"[。；;]", text_seg):
+                cleaned = re.sub(r"^[，,。；;：:\s]*(?:占[\d.]+%)?[，,。；;：:\s]*", "", clause)
+                cleaned = re.sub(
+                    r"^\d{1,3}(?=(?:主要|决算数|本项|该项|此项|该项目|由于|因为|因))",
+                    "",
+                    cleaned,
+                )
+                cleaned = cleaned.strip("，,。；;：: ")
+                if not cleaned or placeholder_cause_re.match(cleaned):
+                    continue
+                if purpose_only_re.match(cleaned) and not explicit_cause_re.search(cleaned):
+                    continue
+                if head_cause_re.search(cleaned):
+                    return True
+            return False
+
+        for sec_obj in final_headings(doc.page_texts):
+            if sec_obj.kind not in {"general_public", "gov_fund", "capital"}:
                 continue
-            budget_val, budget_unit = budget_info
+            s_lo, s_hi = c_text.compact_range(sec_obj.body_start, sec_obj.end)
+            for m_ec in empty_colon_re.finditer(c_text.compact, s_lo, s_hi):
+                miss_iss = _rm_text_issue(
+                    self, c_text, m_ec.start(), m_ec.end(),
+                    "预决算差异“主要原因：”后未填写具体原因即接下一项内容，请补充原因说明。",
+                )
+                if miss_iss:
+                    miss_iss.severity = "warn"
+                    issues.append(miss_iss)
+            items_in_sec = list(item_head_re.finditer(c_text.compact, s_lo, s_hi))
+            for idx_it, m_it in enumerate(items_in_sec):
+                it_end = items_in_sec[idx_it + 1].start() if idx_it + 1 < len(items_in_sec) else s_hi
+                seg_body = c_text.compact[m_it.end():it_end]
+                decls = list(decl_re.finditer(seg_body))
+                if len(decls) != 2:
+                    continue
+                vals = {e["label"].replace("部门", ""): _rm_amount(e["value"], e["unit"]) for e in decls}
+                b_v, a_v = vals.get("年初预算"), vals.get("支出决算")
+                if b_v is None or a_v is None or abs(a_v - b_v) <= Decimal("0.01"):
+                    continue
+                head_str = seg_body[:decls[0].start()].strip()
+                tail_str = seg_body[decls[-1].end():].strip()
+                if re.search(r"完成(?:年初|全年)?预算的?[\d.]+%", tail_str):
+                    continue
+                if flat_comparison_re.fullmatch(tail_str.strip("，,。；;")):
+                    continue
+                if _has_variance_cause(head_str) or _has_variance_cause(tail_str):
+                    continue
+                miss_iss = _rm_text_issue(
+                    self, c_text, m_it.start(), m_it.end() + decls[-1].end(),
+                    f"该条目预算数（{b_v}万元）与决算数（{a_v}万元）存在差异，但未说明原因，请补充差异原因。",
+                )
+                if miss_iss:
+                    miss_iss.severity = "warn"
+                    issues.append(miss_iss)
 
-            # 向后有限窗口找决算金额与方向词
-            final_info = None
-            final_val = None
-            final_clause_idx = -1
-            direction = None
-            direction_clause_idx = -1
-            window = 0
-            j = i + 1
-            while j < len(clauses) and window < 6:
-                nxt = clauses[j]
-                if final_info is None:
-                    candidate = clause_amount(nxt, _FINAL_MARKS)
-                    if candidate is not None:
-                        final_info = candidate
-                        final_val = candidate[0]
-                        final_clause_idx = j
-                        j += 1
-                        window += 1
-                        continue
-                    # 遇到新的预算金额配对起点 → 当前窗口作废（缺决算，不判定）
-                    if clause_amount(nxt, _BUDGET_MARKS) is not None:
-                        break
-                if final_info is not None:
-                    hit = next((w for w in _DIRECTION_WORDS if w in nxt), None)
-                    if hit:
-                        direction = "等于" if hit in ("持平",) else hit
-                        direction_clause_idx = j
-                        break
-                    if clause_amount(nxt, _BUDGET_MARKS) is not None or clause_amount(nxt, _FINAL_MARKS) is not None:
-                        # 真正进入下一条金额配对仍未见方向词 → 放弃本窗口
-                        break
-                j += 1
-                window += 1
-
-            if budget_info is not None and final_info is not None and direction:
-                final_unit = final_info[1]
-                matched_comparisons += 1
-                actual = "等于"
-                if final_val > budget_val:
-                    actual = "大于"
-                elif final_val < budget_val:
-                    actual = "小于"
-                if actual != direction:
-                    # MR-P5：页码 = 证据（方向表述句）所在页；取不到时回退
-                    # 决算金额分句页、章节起始页
-                    if direction_clause_idx >= 0:
-                        page = _page_of(clause_positions[direction_clause_idx])
-                    elif j - 1 < len(clause_positions):
-                        page = _page_of(clause_positions[j - 1])
-                    else:
-                        page = _page_of(sec_start)
-                    # The direction sentence may repeat for several subjects
-                    # on the same page. Include its own amounts so the source
-                    # binder can distinguish this claim from adjacent items.
-                    claim_start = final_clause_idx
-                    if _page_of(clause_positions[budget_idx]) == page:
-                        claim_start = budget_idx
-                    clip = merged[
-                        clause_positions[claim_start]:
-                        clause_positions[direction_clause_idx] + len(clauses[direction_clause_idx])
-                    ].strip()
-                    clause_pages = {
-                        _page_of(clause_positions[index])
-                        for index in (budget_idx, final_clause_idx, direction_clause_idx)
-                        if index >= 0
-                    }
-                    if len(clause_pages) <= 1:
-                        refs = [{"role": "比较表述", "page": page, "span": clip}]
-                    else:
-                        refs = [{"role": "比较表述", "page": page, "span": clip}] + [
-                            {"role": role, "page": _page_of(clause_positions[index]), "span": clauses[index], "context": clip}
-                            for role, index in [("年初预算", budget_idx), ("支出决算", final_clause_idx)]
-                            if index >= 0 and _page_of(clause_positions[index]) != page
-                        ]
-                    # 2A：一侧“元”、另一侧“万元”时，按万元名义值重算；
-                    # 若原文方向成立，说明差额由单位错解释，下游只记回执。
-                    explained = _unit_error_explains_direction(
-                        budget_val, budget_unit, final_val, final_unit, direction)
-                    if explained:
-                        from .native_table_arithmetic import receipt as relation_receipt
-
-                        relation_receipt(
-                            self, doc, f"V33-110:direction:{page}:{int(clause_positions[i])}",
-                            [], status="fail",
-                            formula="declared direction == comparison of normalized amounts",
-                            reason=(
-                                f"预算数/决算数一侧以元列示、另一侧以万元列示；按万元名义值重算后"
-                                f"原文方向“{direction}”成立，差额由单位错解释"
-                            ),
-                            reason_codes=["direction_mismatch", "explained_by_unit_error"],
-                            amount_subcheck_status="executed",
-                            explained_by="unit_error",
-                            residual_difference_wan="0",
-                            cascade_of=_runtime_defect_key(
-                                doc, page, f"{budget_val}:{final_val}"),
-                        )
-                    else:
-                        issues.append(self._issue(
-                            f"预算数与决算数比较不一致：预算数{budget_val:.2f}，决算数{final_val:.2f}，实际{actual}，但文本表述为{direction}。",
-                            {"page": page, "table_refs": refs},
-                            severity="error",
-                            evidence_text=clip,
-                        ))
-            i = max(j, i + 1)
-
-        if matched_comparisons == 0:
+        if matched_comparisons == 0 and not issues:
             raise RuleDeferred(
                 self.code,
                 detail="一般公共预算财政拨款支出决算情况说明章节内未提取到预算数/决算数对比语句",
@@ -10067,6 +10228,56 @@ class R33222_Narrative5_T5(Rule):
         return issues
 
 
+#: 同码对照用的其他功能分类表。T5 单元格折行被 PDF 按字符交错抽取时
+#: （“缴机费关支事出业单位职业年金缴费”），不能拿该串当表内规范名去改正文；
+#: 同码表若给出更接近正文的名称，说明 T5 行只是取数失真。
+_CROSS_NAME_TABLES: Tuple[str, ...] = (
+    "收入决算表",
+    "支出决算表",
+    "财政拨款收入支出决算总表",
+)
+
+
+def _cross_table_functional_entries(doc: Document) -> Dict[str, List[Dict[str, str]]]:
+    """收集其他功能分类表的同编码条目，仅供 T5 名称失真判定，不替代 T5。"""
+    entries: Dict[str, List[Dict[str, str]]] = defaultdict(list)
+    for table_name in _CROSS_NAME_TABLES:
+        try:
+            rows = _get_table_rows(doc, table_name, anchor_extent=True)
+        except RuleDeferred:
+            continue
+        if not rows:
+            continue
+        for code, entry in _extract_functional_name_index(rows).items():
+            entries[code].append(entry)
+    return entries
+
+
+def _cross_table_corroborates_narrative(
+    code: str,
+    level: str,
+    table_name: str,
+    narrative_name: str,
+    cross_entries: Mapping[str, Sequence[Mapping[str, str]]],
+) -> bool:
+    """同码同级其他表明显更接近正文时，判定 T5 名称取数失真。
+
+    只有相似度 ≥95 且比 T5 自身高至少 5 分才抑制。真实名称差异时其他表
+    通常与 T5 一致（两者同分），不会被误抑制。
+    """
+    t5_ratio = fuzz.ratio(normalize_text(table_name), normalize_text(narrative_name))
+    for other in cross_entries.get(code, []):
+        if str(other.get("level") or "") != str(level or ""):
+            continue
+        other_ratio = fuzz.ratio(
+            normalize_text(str(other.get("name") or "")),
+            normalize_text(narrative_name),
+        )
+        if other_ratio >= 95 and other_ratio >= t5_ratio + 5:
+            return True
+    return False
+
+
 class R33227_Narrative5_T5_NameConsistency(Rule):
     """说明5（一般公共预算财政拨款支出决算具体情况）↔ T5 类款项名称一致性"""
     code, severity = "V33-227", "warn"
@@ -10095,6 +10306,8 @@ class R33227_Narrative5_T5_NameConsistency(Rule):
                 detail="T5未提取到功能分类科目条目",
                 unresolved_reasons=["T5未提取到功能分类科目条目"],
             )
+        # 同码其他表只用于识别 T5 单元格折行交错取数，不替代 T5 名称。
+        cross_entries = _cross_table_functional_entries(doc)
 
         narrative_mentions = _extract_final_functional_narrative_mentions(doc, table_entries)
         if not narrative_mentions:
@@ -10146,6 +10359,13 @@ class R33227_Narrative5_T5_NameConsistency(Rule):
                     or t5_page
                 )
                 level = table_entry.get("level", mention.get("level", "类"))
+                if _cross_table_corroborates_narrative(
+                    code, level, table_entry_name, narrative_name, cross_entries
+                ):
+                    # T5 单元格被 PDF 折行交错抽取（“缴机费关支事出业单位职业年
+                    # 金缴费”），同码同级的其他决算表明显更接近正文；不以该
+                    # 失真串为准改正文，也不把它报成名称差异。
+                    continue
 
                 location = _make_issue_location(
                     _make_location_ref(
@@ -10441,7 +10661,9 @@ def _structure_class_name_issues(rule, doc, table_entries):
     detail_at = scope.find("支出决算具体情况", structure_at)
     if detail_at < 0:
         detail_at = len(scope)
-    scope_start = begin + structure_at
+    # 跳过“结构情况[说明]”标题本身，防止无标点换行后“结构情况”被拼入首条科目名。
+    header_tail = re.match(r"结构情况(?:说明)?[:：]?", scope[structure_at:])
+    scope_start = begin + structure_at + (header_tail.end() if header_tail else 0)
     structure = merged[scope_start:begin + detail_at]
     facts = [f for f in getattr(context, "facts", []) or []
              if getattr(f, "table_code", None) == "FIN_05_general_public_expenditure"
@@ -10462,8 +10684,10 @@ def _structure_class_name_issues(rule, doc, table_entries):
         return []
     amount_re = re.compile(
         r"(?P<name>[\u4e00-\u9fff]{2,40}?)\s*(?:[（(]类(?:代码\d{3})?[）)])?\s*"
+        r"(?:决算数|预算数)?\s*"
         r"(?P<amount>\d[\d,]*(?:\.\d+)?)\s*(?P<unit>万元|元|亿元)\s*[，,]?\s*占")
     issues = []
+    seen_struct = set()
     # 页/行软换行会切断“卫生健康”（卫生|健康），匹配前去掉空白并保留原位置映射，
     # 否则名称会被截成后半段，制造“说明写健康”的假差异。
     compact_chars, compact_positions = [], []
@@ -10472,6 +10696,40 @@ def _structure_class_name_issues(rule, doc, table_entries):
             compact_chars.append(char)
             compact_positions.append(index)
     compact_structure = "".join(compact_chars)
+    from src.services.fiscal_subject_names import subject_name_candidates as _snc_struct, subject_suffix_key as _ssk_struct
+    from .native_final_disclosure import _is_near_subject_name_candidate as _near_struct
+    from .checklist_support import unique_quote as _uq_struct
+    from .final_remediation_rules import row_ref as _row_ref_struct
+
+    def _strip_zhichu(name_text: str) -> str:
+        s = re.sub(r"\s+", "", str(name_text or ""))
+        return s[:-2] if s.endswith("支出") else s
+
+    t5_page_hint = 1
+    if not derived:
+        if getattr(doc, "anchors", None):
+            t5_page_hint = _get_first_anchor_page(doc, "一般公共预算财政拨款支出决算表") or 1
+        elif (
+            getattr(doc, "parse_artifact", None) is None
+            or getattr(doc.parse_artifact, "table_fragments", None) is not None
+        ):
+            t5_page_hint = _get_first_anchor_page(doc, "一般公共预算财政拨款支出决算表") or 1
+
+    fact_pool = {
+        str(c): re.sub(r"\s+", "", str(e.get("name") or "").strip())
+        for c, e in (table_entries or {}).items()
+        if isinstance(e, dict) and e.get("level") == "类" and e.get("name")
+    }
+    for f in facts:
+        if getattr(f, "subject_code", None) and getattr(f, "subject_name", None):
+            fact_pool[str(f.subject_code)] = re.sub(r"\s+", "", str(f.subject_name or "").strip())
+    if not derived and fact_pool:
+        from types import SimpleNamespace as _SNS_struct
+        facts_by_code = {str(f.subject_code): f for f in facts if getattr(f, "subject_code", None)}
+        for c_code, t_name in sorted(fact_pool.items()):
+            if c_code not in facts_by_code:
+                facts.append(_SNS_struct(subject_code=c_code, subject_name=t_name, normalized_value=None))
+
     for match in amount_re.finditer(compact_structure):
         try:
             amount = Decimal(match.group("amount").replace(",", ""))
@@ -10482,10 +10740,39 @@ def _structure_class_name_issues(rule, doc, table_entries):
             amount /= Decimal(10000)
         elif unit == "亿元":
             amount *= Decimal(10000)
-        # 名称检查也必须先有业务身份；同额不是科目对应证据。仅允许按逐字
-        # 相同的名称主干定位，后缀差异仍按既有严格名称规则报告。
+        # 名称检查也必须先有业务身份；同额不是科目对应证据。仅允许按名称主干、
+        # 权威历史别名或高确定性近名（禁止金额配对）唯一定位。
         narrative_name = match.group("name").strip()
         hits = [f for f in facts if _functional_name_matches(f.subject_name, narrative_name)]
+        if len(hits) != 1 and not derived and fact_pool:
+            cands = _snc_struct(narrative_name, fact_pool)
+            if len(cands) == 1:
+                hits = [f for f in facts if str(f.subject_code) == cands[0]]
+            else:
+                nk_core = _strip_zhichu(narrative_name)
+                near_codes = []
+                for c_code, t_name in fact_pool.items():
+                    tk_core = _strip_zhichu(t_name)
+                    if len(narrative_name) >= 4 and t_name == narrative_name + "出":
+                        near_codes.append(c_code)
+                        continue
+                    if len(nk_core) < 4 or len(tk_core) < 4:
+                        continue
+                    if (
+                        sorted(nk_core) == sorted(tk_core)
+                        or _near_struct(nk_core, tk_core)
+                        or _name_edit_distance(nk_core, tk_core) <= 2
+                        or (
+                            len(nk_core) >= 6
+                            and len(tk_core) >= 6
+                            and abs(len(nk_core) - len(tk_core)) <= 2
+                            and _name_edit_distance(nk_core, tk_core) <= 3
+                            and len(set(nk_core) & set(tk_core)) >= max(len(nk_core), len(tk_core)) - 2
+                        )
+                    ):
+                        near_codes.append(c_code)
+                if len(near_codes) == 1:
+                    hits = [f for f in facts if str(f.subject_code) == near_codes[0]]
         if len(hits) != 1 and derived:
             # 结构段把项名写成类名时，按表内逐字唯一的项名定位所属类，金额不参与配对。
             leaf_matches = {code for code, entry in derived.items()
@@ -10521,35 +10808,61 @@ def _structure_class_name_issues(rule, doc, table_entries):
             continue
         code = str(fact.subject_code)
         page = _txt_fund_page_for(offsets, scope_start + compact_positions[match.start()])
+        dedup_k = (code, page, narrative_name)
+        if dedup_k in seen_struct:
+            continue
+        seen_struct.add(dedup_k)
+        p_start = offsets[page - 1]
+        p_end = (offsets[page] - 1) if page < len(offsets) else len(merged)
+        m_abs_s = max(p_start, scope_start + compact_positions[match.start()])
+        m_abs_e = min(p_end, scope_start + compact_positions[match.end() - 1] + 1)
+        page_text = merged[p_start:p_end]
+        raw_span = (_uq_struct(page_text, m_abs_s - p_start, m_abs_e - p_start)
+                    or page_text[m_abs_s - p_start:m_abs_e - p_start]
+                    or match.group(0))
+        t5_row_page = None
+        t5_ref = None
+        if not derived:
+            t5_row_page = _find_text_page_after(doc, f"{code}", start_page=t5_page_hint) or t5_page_hint
+            t5_ref = _row_ref_struct(doc, t5_row_page, [code], table_key)
+            if t5_ref is None and t5_row_page:
+                t5_ref = {"role": "T5", "table": "一般公共预算财政拨款支出决算表",
+                          "page": t5_row_page, "row": code, "code": code,
+                          "field": "功能分类科目名称", "subject": table_key}
+        refs = [{"page": page, "span": raw_span, "role": "说明5结构段",
+                 "section": "说明5（一般公共预算财政拨款支出结构情况）",
+                 "row": code, "field": "功能分类科目名称", "code": code,
+                 "subject": narrative_name}]
+        if t5_ref is not None:
+            if "role" not in t5_ref or t5_ref.get("role") == "原表对应行":
+                t5_ref = {**t5_ref, "role": "T5", "table": "一般公共预算财政拨款支出决算表", "code": code, "subject": table_key}
+            refs.append(t5_ref)
         location = {
             "page": page,
+            "pages": sorted({r["page"] for r in refs if r.get("page")}),
             "section": "说明5（一般公共预算财政拨款支出结构情况）",
             "table": "一般公共预算财政拨款支出决算表",
             "row": code,
             "code": code,
             "code_level": "类",
-            "expected_name": table_name,
+            "expected_name": table_key,
             "actual_name": narrative_name,
             "source_of_truth": "T5",
             "field": "功能分类科目名称",
+            "table_refs": refs,
         }
-        span = match.group(0)
-        if _span_unique_on_page(doc, page, span):
-            location["table_refs"] = [{"page": page, "span": span, "role": "说明5结构段",
-                                       "section": location["section"], "row": code,
-                                       "field": "功能分类科目名称", "code": code,
-                                       "subject": narrative_name}]
-            location["pages"] = [page]
         if code in derived:
             issues.append(_leaf_class_name_issue(rule, doc, location, derived[code], code,
-                                                 narrative_name, match.group(0)))
+                                                 narrative_name, raw_span))
             continue
+        suffix_only_cls = _ssk_struct(table_key) == _ssk_struct(narrative_name)
         issues.append(rule._issue(
-            f"说明5类级科目名称与T5不一致（{code}）：表格“{table_name}”，说明“{narrative_name}”",
+            f"说明5类级科目名称与T5不一致（{code}）：表格“{table_key}”，说明“{narrative_name}”"
+            + ("（名称多/少“支出/决算”等字）" if suffix_only_cls else ""),
             location,
-            severity="warn",
-            evidence_text=(f"编码：{code}\n表格名称：{table_name}\n说明名称：{narrative_name}\n"
-                           f"说明片段：{match.group(0)}"),
+            severity="low" if suffix_only_cls else "warn",
+            evidence_text=(f"编码：{code}\n表格名称：{table_key}\n说明名称：{narrative_name}\n"
+                           f"说明片段：{raw_span}"),
         ))
     return issues
 
@@ -11769,7 +12082,9 @@ def _completion_match_crosses_qizhong(match: "re.Match[str]") -> bool:
     final_rel = match.start("final") - match.start()
     return budget_rel < qizhong_pos < final_rel
 _FINAL_COMPLETION_REASON_RE = re.compile(
-    r"主要原因(?:是|为)?|原因(?:是|为|如下)|由于|主要系|系因|受[^。；;\n]{0,60}影响|"
+    r"主要原因(?:是|为)?[:：]?(?![:：\s]*(?:其中[:：]|\d{1,2}[、.．][^。]{2,80}[（(](?:类|款|项)[)）]|$))|"
+    r"原因(?:是|为|如下)[:：]?(?![:：\s]*(?:其中[:：]|\d{1,2}[、.．][^。]{2,80}[（(](?:类|款|项)[)）]|$))|"
+    r"由于|主要系|系因|受[^。；;\n]{0,60}影响|"
     # R30（2026-11-03）：写了一句原因就算写明原因；“根据年度实际情况”“支出较预算
     # 略有结余”“经费支出有所减少”这类概括性表述也是原因，不再要求具体事项。
     r"根据[^。；;]{0,30}实际情况|"
@@ -11788,14 +12103,14 @@ def _completion_rate_has_reason(
     window_end = min(len(segment), match.end() + 400)
     # PDF 软换行会断开“主要原因”等词（实样“主\n要原因”）；原因识别去空白，
     # 不改原文引文，只避免把已写原因误判为未写。
-    window = re.sub(r"\s+", "", segment[window_start:window_end])
+    combined = segment[window_start:window_end]
+    # MR-P5b：句子在页尾被截断（段尾即页尾，如“主要原因：”位于页末）时，原因句可能续在下一页开头，
+    # 拼接后整句判断并同时兼容下页独立原因句（宜川 p35→p36、c1009252 p20→p21 实证）。
+    if tail and match.end() >= len(segment) - 60:
+        combined = segment[window_start:] + tail[:240]
+    window = re.sub(r"\s+", "", combined)
     if _FINAL_COMPLETION_REASON_RE.search(window):
         return True
-    # MR-P5b：句子在页尾被截断（段尾即页尾）时，原因句可能续在下一页开头，
-    # 续看下页起始避免误报「未说明原因」（宜川 p35→p36 实证）。
-    if tail and match.end() >= len(segment) - 60:
-        if _FINAL_COMPLETION_REASON_RE.search(re.sub(r"\s+", "", tail[:240])):
-            return True
     return False
 _FINAL_ITEM_OPENING_AMOUNT_RE = re.compile(
     r"(?:^|\s)\d+\u3001[\s\S]{0,160}?(?P<front>[0-9][0-9,]*(?:\.[0-9]+)?)\s*万元",
@@ -14936,8 +15251,14 @@ def _txt_fund_match_item(
             continue
         if hierarchy.get(item["code"][:3]) != klass:
             continue
+        # 表内若已列示该款下的 7 位子项，且文档其他表又不能证明该款只有与说明项
+        # 同名的唯一子项（如 b9f929c8 把款名误抄进项名），则交由下方近名/单子项定位
+        # 并报项名不一致；若其他功能分类表已证明唯一子项同名为说明项（8ff8c793），仍允许闭环核额。
+        has_7_children = any(
+            len(it["code"]) == 7 and it["code"].startswith(item["code"]) for it in items
+        )
         child_names = {_txt_fund_name_key(name) for name in (children or {}).get(item["code"], set())}
-        if _txt_fund_name_key(xiang) == _txt_fund_name_key(kuan) or child_names == {
+        if (not has_7_children and _txt_fund_name_key(xiang) == _txt_fund_name_key(kuan)) or child_names == {
             _txt_fund_name_key(xiang)
         }:
             closed.append(item)
@@ -14979,6 +15300,45 @@ def _txt_fund_match_item(
         }
         return found, ""
 
+    # 2026-12-07 对偶兜底：(款, 项) 均逐字命中且类名为同科目近名笔误（如字序调换或
+    # 单字误写，排除“城乡社区支出”vs“住房保障支出”这类完全不同的跨类误配），
+    # 独立报出类级名称差异并继续核对金额。
+    from .native_final_disclosure import _is_near_subject_name_candidate as _fund_near_class
+    nk_klass = _txt_fund_name_key(klass)
+    klass_anchored: List[Dict[str, Any]] = []
+    for item in items:
+        if len(item["code"]) != 7:
+            continue
+        if _txt_fund_name_key(item["name"]) != _txt_fund_name_key(xiang):
+            continue
+        item_kuan_name = hierarchy.get(item["code"][:5])
+        if item_kuan_name is None:
+            continue
+        klass_name = hierarchy.get(item["code"][:3])
+        if klass_name is None:
+            continue
+        tk_klass = _txt_fund_name_key(klass_name)
+        if _txt_fund_name_key(item_kuan_name) != _txt_fund_name_key(kuan) or tk_klass == nk_klass:
+            continue
+        if (
+            sorted(nk_klass) == sorted(tk_klass)
+            or _fund_near_class(nk_klass, tk_klass)
+            or (min(len(nk_klass), len(tk_klass)) >= 4 and _name_edit_distance(nk_klass, tk_klass) <= 1)
+        ):
+            klass_anchored.append(item)
+    if len(klass_anchored) == 1:
+        found = dict(klass_anchored[0])
+        found["identity_basis"] = {
+            "kind": "kuan_xiang_unique",
+            "unconfirmed_level": "klass",
+            "narrative_klass": klass,
+            "table_klass": hierarchy.get(found["code"][:3]) or "",
+            "klass_code": found["code"][:3],
+            "kuan": kuan,
+            "xiang": xiang,
+        }
+        return found, ""
+
     # 2026-11-22 解耦核对：类与款均精确命中同一 5 位款，且该款下存在唯一近名项级行
     # （如多字“和其他交通运输支出” vs 表内“其他交通运输支出”），解耦核对金额，
     # 原文项名差异由调用方独立报出。
@@ -15003,6 +15363,14 @@ def _txt_fund_match_item(
                 _txt_fund_name_key(item["name"]),
             )
         ]
+        if not near_items and _txt_fund_name_key(xiang) == _txt_fund_name_key(kuan):
+            # 说明把款名重复填进项名位，而表内该款下恰有唯一 1 条 7 位子项（b9f929c8）。
+            kuan_children = [
+                item for item in items
+                if len(item["code"]) == 7 and item["code"].startswith(kuan_code)
+            ]
+            if len(kuan_children) == 1:
+                near_items = kuan_children
         if len(near_items) == 1:
             found = dict(near_items[0])
             found["identity_basis"] = {
@@ -15489,11 +15857,16 @@ class R33TxtFundDetail(Rule):
                 )
                 continue
             basis = item.get("identity_basis") or {}
-            if basis.get("kind") == "klass_xiang_unique":
-                # 款名差异按原文独立报告（口径同 V33-227：非后缀差异 warn），
-                # 金额关系继续比对——名称问题不抵销金额核对，金额核对也不
-                # 吞掉名称差异。
-                diff_key = (basis.get("kuan_code"), basis.get("narrative_kuan"), basis.get("table_kuan"))
+            if basis.get("kind") in ("klass_xiang_unique", "kuan_xiang_unique"):
+                is_kuan = basis.get("kind") == "klass_xiang_unique"
+                code_k, nar_k, tbl_k = (
+                    ("kuan_code", "narrative_kuan", "table_kuan")
+                    if is_kuan else ("klass_code", "narrative_klass", "table_klass")
+                )
+                lvl_text = "款" if is_kuan else "类"
+                name_kind = "kuan_name_difference" if is_kuan else "klass_name_difference"
+                prefix_len = 5 if is_kuan else 3
+                diff_key = (basis.get(code_k), basis.get(nar_k), basis.get(tbl_k))
                 if diff_key not in name_diff_reported:
                     name_diff_reported.add(diff_key)
                     narrative_page = _txt_fund_page_for(
@@ -15503,8 +15876,8 @@ class R33TxtFundDetail(Rule):
                         doc,
                         int(item["page"]),
                         (
-                            str(item.get("code") or "")[:5],
-                            str(basis.get("table_kuan") or ""),
+                            str(item.get("code") or "")[:prefix_len],
+                            str(basis.get(tbl_k) or ""),
                             str(item.get("name") or ""),
                         ),
                     )
@@ -15512,7 +15885,7 @@ class R33TxtFundDetail(Rule):
                         doc,
                         narrative_page,
                         (
-                            str(basis.get("narrative_kuan") or ""),
+                            str(basis.get(nar_k) or ""),
                             str(binding.get("span") or "")[:40],
                         ),
                     )
@@ -15539,16 +15912,16 @@ class R33TxtFundDetail(Rule):
                         "pages": sorted({int(item["page"]), narrative_page}),
                         "row": f"{item['code']} {item['name']}",
                         "code": item["code"],
-                        "field": "款级科目名称",
+                        "field": f"{lvl_text}级科目名称",
                         "fund_scope": scope_label,
                         "obligation_id": _TXT_FUND_OBLIGATION_ID,
-                        "name_kind": "kuan_name_difference",
+                        "name_kind": name_kind,
                     }
                     if diff_refs:
                         diff_loc["table_refs"] = diff_refs
                     issues.append(self._issue(
-                        f"{scope_label}：说明款级科目名称与表内不一致（{basis['kuan_code']}）："
-                        f"表格“{basis['table_kuan']}”，说明“{basis['narrative_kuan']}”",
+                        f"{scope_label}：说明{lvl_text}级科目名称与表内不一致（{basis[code_k]}）："
+                        f"表格“{basis[tbl_k]}”，说明“{basis[nar_k]}”",
                         diff_loc,
                         severity="warn",
                         evidence_text=nar_quote or tbl_quote,

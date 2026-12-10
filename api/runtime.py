@@ -7,6 +7,7 @@ depend on a stable API surface instead of importing `api.main` directly.
 from __future__ import annotations
 
 import contextlib
+from contextvars import ContextVar
 
 import asyncio
 from collections import OrderedDict
@@ -195,6 +196,7 @@ JOB_STATUS_CONTEXT_KEYS = (
     "quality_status",
     "page_coverage",
     "scanned_page_count",
+    "protected_reanalysis_id",
 )
 ACTIVE_ANALYSIS_STATUSES = {"queued", "processing", "running"}
 REANALYZE_EPHEMERAL_FILES = {
@@ -3780,8 +3782,134 @@ def delete_job(job_id: str) -> Dict[str, Any]:
     return {"success": True, "job_id": job_id}
 
 
+def _prepare_analysis_start_files(
+    directory: Path, payload: Dict[str, Any],
+    ai_runtime: Dict[str, Any] | None, selected_model: str | None, reused_state: str,
+) -> None:
+    from src.services.ai_model_settings import save_job_snapshot
+    from src.services.check_progress import initialize_progress, update_progress
+
+    reuse_ai = bool(payload.get("ai_reuse_archive"))
+    if not reuse_ai:
+        save_job_snapshot(directory, ai_runtime)
+    job_id = payload["job_id"]
+    initialize_progress(
+        job_id, payload["use_local_rules"], payload["use_ai_assist"], selected_model, directory=directory
+    )
+    if reuse_ai:
+        partial = reused_state == "degraded"
+        update_progress(
+            job_id, "ai", directory=directory, state="degraded" if partial else "completed",
+            current_step="复用已保存的大模型部分完成结果（跳过重跑）" if partial else "复用已保存的大模型检查结果（跳过重跑）",
+        )
+
+
+def _publish_staged_reanalysis(job_dir: Path, dispatch_id: str) -> None:
+    """先发布配置和进度，最后才让文件队列看到可运行的状态。"""
+    stage = job_dir / ".pending-reanalysis" / uuid.UUID(dispatch_id).hex
+    status_file = job_dir / "status.json"
+    with job_state_lock(job_dir):
+        if read_json_file(status_file, default={}).get("protected_reanalysis_id") == dispatch_id:
+            return  # 已完成原子替换，可能只剩数据库中的投递标记未清。
+        ready = json.loads((stage / "status.json").read_bytes())
+        if ready.get("job_id") != job_dir.name or ready.get("protected_reanalysis_id") != dispatch_id:
+            raise ValueError("重分析暂存状态与已提交的派发标识不一致")
+        if not ready.get("ai_resume_archive"):
+            _clear_reanalyze_ephemeral_files(
+                job_dir, find_first_pdf(job_dir).resolve(),
+                preserve_files={"ai_config_snapshot.json", "check_progress.json"},
+            )
+        if not ready.get("ai_reuse_archive"):
+            snapshot = stage / "ai_config_snapshot.json"
+            if snapshot.is_file():
+                write_json_file(job_dir / snapshot.name, json.loads(snapshot.read_bytes()))
+            else:
+                (job_dir / snapshot.name).unlink(missing_ok=True)
+        progress = stage / "check_progress.json"
+        write_json_file(job_dir / progress.name, json.loads(progress.read_bytes()))
+        (stage / "status.json").replace(status_file)
+
+
+def _discard_staged_reanalysis(stage: Path) -> None:
+    shutil.rmtree(stage, ignore_errors=True)
+    with contextlib.suppress(OSError):
+        stage.parent.rmdir()
+
+
+async def _publish_pending_reanalysis(job_id: str) -> bool:
+    """API 与恢复 worker 通过任务行锁复用同一个投递入口。"""
+    from src.db.connection import DatabaseConnection
+
+    conn = await DatabaseConnection.acquire()
+    dispatch_id = None
+    job_dir = UPLOAD_ROOT / job_id
+    try:
+        async with conn.transaction():
+            dispatch_id = await conn.fetchval(
+                "SELECT metadata->>'pending_reanalysis' FROM analysis_jobs "
+                "WHERE job_uuid=$1 AND metadata ? 'pending_reanalysis' FOR UPDATE",
+                job_id,
+            )
+            if not dispatch_id:
+                return False
+            _publish_staged_reanalysis(job_dir, dispatch_id)
+            await conn.execute(
+                "UPDATE analysis_jobs SET metadata=metadata-'pending_reanalysis' WHERE job_uuid=$1",
+                job_id,
+            )
+    finally:
+        await DatabaseConnection.release(conn)
+    _discard_staged_reanalysis(job_dir / ".pending-reanalysis" / uuid.UUID(dispatch_id).hex)
+    return True
+
+
+async def _recover_reanalysis_before_start(job_dir: Path) -> None:
+    if not (job_dir / ".pending-reanalysis").is_dir() or not (os.getenv("DATABASE_URL") or "").strip():
+        return
+    try:
+        await _publish_pending_reanalysis(job_dir.name)
+    except Exception as exc:
+        raise HTTPException(503, "该材料有待恢复的重新分析，请稍后刷新") from exc
+
+
+async def dispatch_pending_reanalyses() -> None:
+    """重启或暂时写盘失败后，补发 PostgreSQL 已接受的重分析请求。"""
+    if not (os.getenv("DATABASE_URL") or "").strip():
+        return
+    from src.db.connection import DatabaseConnection
+
+    conn = await DatabaseConnection.acquire()
+    try:
+        rows = await conn.fetch(
+            "SELECT job_uuid FROM analysis_jobs WHERE status='queued' AND metadata ? 'pending_reanalysis' "
+            "ORDER BY updated_at LIMIT 10"
+        )
+    finally:
+        await DatabaseConnection.release(conn)
+    for row in rows:
+        job_id = row["job_uuid"]
+        try:
+            await _publish_pending_reanalysis(job_id)
+        except Exception:
+            logger.exception("Failed to publish pending reanalysis for job %s", job_id)
+
+
+def _freeze_analysis_before_restart(job_dir: Path) -> Dict[str, Any] | None:
+    from src.services.legacy_history_guard import archive_before_reanalysis
+
+    try:
+        return archive_before_reanalysis(job_dir, REANALYZE_EPHEMERAL_FILES)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(500, "无法保全原分析结果，请核对历史归档文件和来源版本") from exc
+
+
 async def start_analysis(
-    job_id: str, body: Optional[Dict[str, Any]] = None, *, ai_resume_archive: str | None = None
+    job_id: str,
+    body: Optional[Dict[str, Any]] = None,
+    *,
+    ai_resume_archive: str | None = None,
+    ai_reuse_archive: str | None = None,
+    expected_ai_revision: str | int | None = None,
 ) -> Dict[str, Any]:
     """Queue a job for async processing and return started status."""
     job_dir = UPLOAD_ROOT / job_id
@@ -3797,9 +3925,12 @@ async def start_analysis(
 
     status_file = job_dir / "status.json"
     body = body or {}
+    guarded = _GUARDED_REANALYSIS_JOB.get() == job_id
+    if not guarded and _ARCHIVED_REANALYSIS_JOB.get() != job_id:
+        await _recover_reanalysis_before_start(job_dir)
     existing_status = read_json_file(status_file, default={})
-    if existing_status.get('status')in ACTIVE_ANALYSIS_STATUSES:
-        raise HTTPException(409,'job is already queued or being analyzed')
+    if existing_status.get("status") in ACTIVE_ANALYSIS_STATUSES:
+        raise HTTPException(409, "job is already queued or being analyzed")
 
     # 分析请求契约（P0，docs/SYSTEM_ISSUES_HANDOFF_2026-09-05.md §3.5）：
     # - mode 只接受 legacy / dual / structured（structured 为历史存储值，
@@ -3853,10 +3984,41 @@ async def start_analysis(
     use_local_rules = True if local_rules_flag is None else local_rules_flag
     if not use_local_rules and not use_ai_assist:
         raise HTTPException(422, "请至少启用本地检查或大模型检查")
+    if ai_resume_archive and ai_reuse_archive:
+        raise HTTPException(422, "conflicting analysis parameters: cannot combine resume and reuse")
     ai_profile_id = body.get("ai_profile_id") or None
     ai_runtime = None
     selected_model = None
-    if use_ai_assist:
+    stored_ai_config = (
+        existing_status.get("ai_configuration")
+        if isinstance(existing_status.get("ai_configuration"), dict)
+        else None
+    )
+    reused_state = ""
+    if ai_reuse_archive or ai_resume_archive:
+        from src.services.ai_resume import read_archived_partial, read_archived_reusable_ai
+
+        # 先按 worker 的入口读回最终归档；清理旧产物或提交复核失效后已无法挽回原结果。
+        try:
+            if ai_reuse_archive:
+                archived_info = read_archived_reusable_ai(job_dir, ai_reuse_archive)
+            else:
+                archived_info = read_archived_partial(job_dir, ai_resume_archive)
+        except (ValueError, OSError, TypeError, AttributeError) as exc:
+            raise HTTPException(409, "已保存 AI 归档校验失败，请核对归档及来源版本") from exc
+        if expected_ai_revision is not None and archived_info["source_revision"] != expected_ai_revision:
+            raise HTTPException(409, "AI 归档来源版本与本次选定的结果不一致")
+        source_pdf = find_first_pdf(job_dir).resolve()
+        if calculate_file_checksum(source_pdf) != archived_info["pdf_sha256"]:
+            raise HTTPException(409, "当前原件与已保存 AI 结果的 PDF 指纹不一致")
+    if ai_reuse_archive:
+        # 保留已保存 AI 重跑规则时跳过在线大模型鉴权/档案校验，保留原配置元数据供报告展示。
+        ai_profile_id = ai_profile_id or existing_status.get("ai_profile_id")
+        if isinstance(archived_info.get("prior_ai_configuration"), dict):
+            stored_ai_config = archived_info["prior_ai_configuration"]
+        reused_state = archived_info["resolved_state"]
+        selected_model = (stored_ai_config or {}).get("model")
+    elif use_ai_assist:
         from src.services.ai_model_settings import resolve_runtime
         try:
             ai_runtime = resolve_runtime(ai_profile_id)
@@ -3925,12 +4087,14 @@ async def start_analysis(
         filename,
     )
     preserved_context = extract_job_status_context(existing_status)
+    preserved_context.pop("protected_reanalysis_id", None)
     if filename and not preserved_context.get("filename"):
         preserved_context["filename"] = filename
     payload = {
         **preserved_context,
         "job_id": job_id,
         **({"ai_resume_archive": ai_resume_archive} if ai_resume_archive else {}),
+        **({"ai_reuse_archive": ai_reuse_archive} if ai_reuse_archive else {}),
         "status": "queued",
         "document_scope_request_id": body.get("document_scope_request_id"),
         "writing_scope_request_id": body.get("writing_scope_request_id"),
@@ -3939,7 +4103,11 @@ async def start_analysis(
         "use_local_rules": use_local_rules,
         "use_ai_assist": use_ai_assist,
         "ai_profile_id": ai_profile_id,
-        "ai_configuration": {key: ai_runtime[key] for key in ("id", "name", "model", "revision")} if ai_runtime else None,
+        "ai_configuration": (
+            {key: ai_runtime[key] for key in ("id", "name", "model", "revision")}
+            if ai_runtime
+            else (stored_ai_config if ai_reuse_archive else None)
+        ),
         "mode": mode,
         "fiscal_year": fiscal_year,
         "doc_type": doc_type,
@@ -3949,23 +4117,64 @@ async def start_analysis(
         "report_kind": report_kind,
         "ts": time.time(),
     }
-    from src.services.legacy_history_guard import archive_before_reanalysis
-    archive_before_reanalysis(job_dir,REANALYZE_EPHEMERAL_FILES)
+    if _ARCHIVED_REANALYSIS_JOB.get() != job_id:
+        _freeze_analysis_before_restart(job_dir)
+
     try:
-        from src.services.ai_model_settings import save_job_snapshot
-        save_job_snapshot(job_dir, ai_runtime)
-        write_json_file(status_file, payload)
-        from src.services.check_progress import initialize_progress
-        initialize_progress(job_id, use_local_rules, use_ai_assist, selected_model)
-        # WP3-A：任何一次分析启动之前，先让上一次的复核立刻失效。
-        # 挂在这里而不是某个具体路由，是为了让"从队列点开始分析"这条路径
-        # 也走同一套失效逻辑（详见 _invalidate_reviews_before_analysis_start）。
-        await _invalidate_reviews_before_analysis_start(job_id)
-        await persist_analysis_job_snapshot(payload)
+        db_queued = False
+        if guarded:
+            dispatch_id = uuid.uuid4().hex
+            payload["protected_reanalysis_id"] = dispatch_id
+            stage = job_dir / ".pending-reanalysis" / dispatch_id
+            stage.mkdir(parents=True)
+            try:
+                _prepare_analysis_start_files(stage, payload, ai_runtime, selected_model, reused_state)
+                write_json_file(stage / "status.json", payload)
+            except Exception:
+                _discard_staged_reanalysis(stage)
+                raise
+            try:
+                db_queued = await _guard_and_invalidate_review_for_reanalysis(
+                    job_id, existing_status, dispatch_id=dispatch_id
+                )
+            except HTTPException as exc:
+                if exc.status_code == 409:
+                    _discard_staged_reanalysis(stage)
+                raise
+            if db_queued:
+                try:
+                    if not await _publish_pending_reanalysis(job_id):
+                        return {"job_id": job_id, "status": "started", "dispatch": "queued_waiting_worker"}
+                except Exception:
+                    logger.exception("Reanalysis accepted for job %s; worker will retry publication", job_id)
+                    return {"job_id": job_id, "status": "started", "dispatch": "queued_waiting_worker"}
+            else:
+                try:
+                    _publish_staged_reanalysis(job_dir, dispatch_id)
+                finally:
+                    _discard_staged_reanalysis(stage)
+        else:
+            if ai_reuse_archive:
+                _clear_reanalyze_ephemeral_files(
+                    job_dir, source_pdf, preserve_files={"ai_config_snapshot.json"}
+                )
+            _prepare_analysis_start_files(job_dir, payload, ai_runtime, selected_model, reused_state)
+            write_json_file(status_file, payload)
+            # 从普通队列启分析也需要失效复核。受保护路径已在提交派发记录时完成。
+            await _invalidate_reviews_before_analysis_start(job_id)
+        if not db_queued:
+            await persist_analysis_job_snapshot(payload)
         queue = _job_queue
         dispatch = "local_queue"
         if queue is not None:
-            await queue.enqueue(job_id)
+            try:
+                await queue.enqueue(job_id)
+            except Exception:
+                if not db_queued:
+                    raise
+                # 已经提交并落盘，通知本地队列失败时由文件轮询接手。
+                logger.exception("Failed to notify local queue for accepted job %s", job_id)
+                dispatch = "queued_waiting_worker"
         elif queue_runtime.should_enqueue_only():
             dispatch = "queued_waiting_worker"
             logger.info(
@@ -3985,6 +4194,8 @@ async def start_analysis(
                 "Inline fallback disabled and local queue unavailable; job %s stays queued",
                 job_id,
             )
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(
             status_code=500, detail=f"failed to start analysis: {e}"
@@ -4005,12 +4216,18 @@ async def reanalyze_job(
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="source job PDF does not exist") from exc
 
+    body = dict(body or {})
+    skip_completed_reviews = bool(
+        normalize_request_flag(body.pop("skip_completed_reviews", None), "skip_completed_reviews")
+        or False
+    )
+    if not skip_completed_reviews:
+        await _recover_reanalysis_before_start(source_job_dir)
     source_status = get_job_status_payload(source_job_id)
     current_status = str(source_status.get("status") or "").strip().lower()
     if current_status in ACTIVE_ANALYSIS_STATUSES:
         raise HTTPException(status_code=409, detail="job is already being analyzed")
 
-    body = dict(body or {})
     resume = normalize_request_flag(body.pop("resume_failed_ai", None), "resume_failed_ai")
     if resume and (set(body) - {"check_method"} or body.get("check_method") not in (None, "inherit")):
         raise HTTPException(422, "续跑仅补查原任务的失败专业，请沿用原检查方式")
@@ -4038,7 +4255,8 @@ async def reanalyze_job(
         raise HTTPException(422, "无效的分析模式")
     ai_flag = normalize_request_flag(body.get("use_ai_assist"), "use_ai_assist")
     local_flag = normalize_request_flag(body.get("use_local_rules"), "use_local_rules")
-    if ai_flag:
+    keep_saved_ai = resolved["check_method"] == "rules_only_keep_ai"
+    if ai_flag and not keep_saved_ai:
         if selected_mode != "dual":
             raise HTTPException(422, "大模型检查需要使用 dual 模式")
         from src.services.ai_model_settings import resolve_runtime
@@ -4056,7 +4274,41 @@ async def reanalyze_job(
         raise HTTPException(422, "双模式检查未启用")
     if local_flag is False and (selected_mode == "legacy" or not ai_flag):
         raise HTTPException(422, "请至少启用本地检查或大模型检查")
-    from src.services.legacy_history_guard import archive_before_reanalysis
+    if keep_saved_ai:
+        from src.services.ai_resume import resolve_reusable_ai_for_job
+        stored = read_json_file(source_job_dir / "status.json", default={})
+        reusable, existing_reuse_archive = resolve_reusable_ai_for_job(source_job_dir, stored)
+        if not reusable:
+            raise HTTPException(409, "当前材料没有可复用的已保存大模型检查结果，无法仅重跑规则并保留 AI")
+        if skip_completed_reviews:
+            await _require_review_not_completed_readonly(source_job_id, source_status)
+        if existing_reuse_archive:
+            archive_sha = existing_reuse_archive
+        else:
+            archive = _freeze_analysis_before_restart(source_job_dir)
+            if not archive:
+                raise HTTPException(409, "当前结果无法冻结用于保留 AI 的规则重跑")
+            archive_sha = archive["archive_sha256"]
+        arch_token = _ARCHIVED_REANALYSIS_JOB.set(source_job_id)
+        guard_token = _GUARDED_REANALYSIS_JOB.set(source_job_id) if skip_completed_reviews else None
+        try:
+            started = await start_analysis(
+                source_job_id, body, ai_reuse_archive=archive_sha, expected_ai_revision=reusable["source_revision"]
+            )
+        finally:
+            if guard_token is not None:
+                _GUARDED_REANALYSIS_JOB.reset(guard_token)
+            _ARCHIVED_REANALYSIS_JOB.reset(arch_token)
+        return {
+            **started,
+            "source_job_id": source_job_id,
+            "job_id": source_job_id,
+            "check_method": "rules_only_keep_ai",
+            "reuse_saved_ai": True,
+            "source_revision": reusable["source_revision"],
+            "preserved_ai_findings_count": len(reusable["ai_issues"]),
+            "inheritance_warnings": [],
+        }
     if resume:
         from src.services.ai_resume import saved_partial
         # 读取未投影的结果，避免漏掉已被工作台归并或筛选的 AI 原始意见。
@@ -4064,27 +4316,38 @@ async def reanalyze_job(
         partial = saved_partial(stored)
         if not partial or not ai_flag:
             raise HTTPException(409, "旧结果缺少可续跑的失败专业、窗口或原件指纹")
-        if calculate_file_checksum(protected_source_pdf) != partial["pdf_sha256"]:
-            raise HTTPException(409, "当前原件与旧窗口的 PDF 指纹不一致")
         if resolved.get("warnings"):
             raise HTTPException(409, "原模型配置已变更，请完整重新分析")
-        archive = archive_before_reanalysis(source_job_dir, REANALYZE_EPHEMERAL_FILES)
+        if skip_completed_reviews:
+            await _require_review_not_completed_readonly(source_job_id, source_status)
+        archive = _freeze_analysis_before_restart(source_job_dir)
         if not archive:
             raise HTTPException(409, "当前结果无法冻结用于续跑")
-        started = await start_analysis(source_job_id, body, ai_resume_archive=archive["archive_sha256"])
+        arch_token = _ARCHIVED_REANALYSIS_JOB.set(source_job_id)
+        guard_token = _GUARDED_REANALYSIS_JOB.set(source_job_id) if skip_completed_reviews else None
+        try:
+            started = await start_analysis(
+                source_job_id, body, ai_resume_archive=archive["archive_sha256"], expected_ai_revision=partial["source_revision"]
+            )
+        finally:
+            if guard_token is not None:
+                _GUARDED_REANALYSIS_JOB.reset(guard_token)
+            _ARCHIVED_REANALYSIS_JOB.reset(arch_token)
         return {**started, "source_job_id": source_job_id, "check_method": "inherit",
                 "resume_failed_ai": True, "source_revision": partial["source_revision"]}
-    archive_before_reanalysis(source_job_dir,REANALYZE_EPHEMERAL_FILES)
-    for filename in REANALYZE_EPHEMERAL_FILES:
-        target_path = source_job_dir / filename
-        if target_path.resolve()==protected_source_pdf:
-            continue  # 用户原件可以就叫 report.pdf / annotated.pdf，不能当派生产物删掉。
-        try:
-            target_path.unlink(missing_ok=True)
-        except Exception:
-            logger.exception("Failed to clear stale reanalyze artifact %s", target_path)
-
-    started = await start_analysis(source_job_id, body)
+    if skip_completed_reviews:
+        await _require_review_not_completed_readonly(source_job_id, source_status)
+    _freeze_analysis_before_restart(source_job_dir)
+    if not skip_completed_reviews:
+        _clear_reanalyze_ephemeral_files(source_job_dir, protected_source_pdf)
+    arch_token = _ARCHIVED_REANALYSIS_JOB.set(source_job_id)
+    guard_token = _GUARDED_REANALYSIS_JOB.set(source_job_id) if skip_completed_reviews else None
+    try:
+        started = await start_analysis(source_job_id, body)
+    finally:
+        if guard_token is not None:
+            _GUARDED_REANALYSIS_JOB.reset(guard_token)
+        _ARCHIVED_REANALYSIS_JOB.reset(arch_token)
     return {
         **started,
         "source_job_id": source_job_id,
@@ -4138,24 +4401,161 @@ async def _invalidate_reviews_before_analysis_start(job_id: str) -> None:
         )
 
 
-async def reanalyze_all_jobs(body: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Clone and requeue all eligible existing jobs."""
-    request_body = dict(body or {})
-    include_active = bool(request_body.pop("include_active", False))
-    latest_per_department = bool(request_body.pop("latest_per_department", True))
-    direct_department_only = bool(request_body.pop("direct_department_only", False))
+def _clear_reanalyze_ephemeral_files(
+    source_job_dir: Path,
+    protected_source_pdf: Path,
+    *,
+    preserve_files: set[str] | None = None,
+) -> None:
+    preserved = preserve_files or set()
+    for filename in REANALYZE_EPHEMERAL_FILES:
+        if filename in preserved:
+            continue
+        target_path = source_job_dir / filename
+        if target_path.resolve() == protected_source_pdf:
+            continue  # 用户原件可以就叫 report.pdf / annotated.pdf，不能当派生产物删掉。
+        try:
+            target_path.unlink(missing_ok=True)
+        except Exception:
+            logger.exception("Failed to clear stale reanalyze artifact %s", target_path)
 
-    source_job_dirs = sorted(iter_job_dirs(), key=get_job_quick_timestamp, reverse=True)
-    created: List[Dict[str, Any]] = []
-    skipped: List[Dict[str, Any]] = []
-    failed: List[Dict[str, Any]] = []
+
+def _is_review_completed_payload(status_payload: Dict[str, Any]) -> bool:
+    if str(status_payload.get("review_status") or "").strip().lower() == "completed":
+        return True
+    rr = status_payload.get("review_report")
+    if isinstance(rr, dict):
+        ob = rr.get("obligation_review")
+        if isinstance(ob, dict) and str(ob.get("session_status") or "").strip().lower() == "completed":
+            return True
+    return False
+
+
+async def _is_review_completed_for_job(job_id: str, status_payload: Dict[str, Any]) -> bool:
+    if _is_review_completed_payload(status_payload):
+        return True
+    from src.services.review_lifecycle_service import is_job_review_completed
+
+    return await is_job_review_completed(job_id, status_payload=status_payload)
+
+
+_GUARDED_REANALYSIS_JOB: ContextVar[Optional[str]] = ContextVar("_GUARDED_REANALYSIS_JOB", default=None)
+_ARCHIVED_REANALYSIS_JOB: ContextVar[Optional[str]] = ContextVar("_ARCHIVED_REANALYSIS_JOB", default=None)
+
+
+async def _require_review_not_completed_readonly(
+    job_id: str, status_payload: Dict[str, Any]
+) -> None:
+    if _is_review_completed_payload(status_payload):
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "review_completed",
+                "message": "该任务已完成人工复核，已跳过重新分析",
+            },
+        )
+    try:
+        is_completed = await _is_review_completed_for_job(job_id, status_payload)
+    except Exception as exc:
+        logger.error(
+            "Failed to verify persisted review completion state for job %s; keeping original job",
+            job_id,
+            exc_info=True,
+        )
+        raise HTTPException(
+            status_code=503,
+            detail=f"复核状态核验失败，已保留原任务：{exc}",
+        ) from exc
+    if is_completed:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "review_completed",
+                "message": "该任务已完成人工复核，已跳过重新分析",
+            },
+        )
+
+
+async def _guard_and_invalidate_review_for_reanalysis(
+    job_id: str, status_payload: Dict[str, Any], *, dispatch_id: str
+) -> bool:
+    if _is_review_completed_payload(status_payload):
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "review_completed",
+                "message": "该任务已完成人工复核，已跳过重新分析",
+            },
+        )
+    try:
+        from src.services.review_lifecycle_service import (
+            invalidate_reviews_for_analysis_restart,
+        )
+
+        res = await invalidate_reviews_for_analysis_restart(
+            job_id, skip_if_completed=True, dispatch_id=dispatch_id
+        )
+    except Exception as exc:
+        logger.error(
+            "Failed to verify persisted review completion state for job %s; keeping original job",
+            job_id,
+            exc_info=True,
+        )
+        raise HTTPException(
+            status_code=503,
+            detail=f"复核状态核验失败，已保留原任务：{exc}",
+        ) from exc
+    if isinstance(res, dict) and res.get("skipped_completed"):
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "review_completed",
+                "message": "该任务已完成人工复核，已跳过重新分析",
+            },
+        )
+    if isinstance(res, dict) and res.get("skipped_active"):
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "active_analysis", "message": "该任务已在排队或分析中"},
+        )
+    return bool(isinstance(res, dict) and res.get("dispatch_pending"))
+
+
+def _collect_default_reanalyze_candidates(
+    source_job_dirs: List[Path],
+    latest_per_department: bool,
+    direct_department_only: bool,
+    skipped: List[Dict[str, Any]],
+    failed: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
     candidates: List[Dict[str, Any]] = []
-
-    if latest_per_department and ORG_AVAILABLE:
+    if failed is None:
+        failed = []
+    if (latest_per_department or direct_department_only) and ORG_AVAILABLE:
         seen_scopes = set()
         for job_dir in source_job_dirs:
             source_job_id = job_dir.name
-            status_payload = get_job_status_payload(source_job_id)
+            try:
+                status_payload = get_job_status_payload(source_job_id)
+            except HTTPException as exc:
+                failed.append(
+                    {
+                        "source_job_id": source_job_id,
+                        "status_code": exc.status_code,
+                        "detail": exc.detail,
+                    }
+                )
+                continue
+            except Exception as exc:
+                logger.exception("Failed to read job status for %s during candidate selection", source_job_id)
+                failed.append(
+                    {
+                        "source_job_id": source_job_id,
+                        "status_code": 500,
+                        "detail": str(exc),
+                    }
+                )
+                continue
             selection_scope = resolve_job_selection_scope(
                 source_job_id,
                 status_payload=status_payload,
@@ -4201,7 +4601,7 @@ async def reanalyze_all_jobs(body: Optional[Dict[str, Any]] = None) -> Dict[str,
                 if direct_department_only
                 else str(selection_scope.get("scope_id") or "").strip() or department_id
             )
-            if scope_key in seen_scopes:
+            if latest_per_department and scope_key in seen_scopes:
                 skipped.append(
                     {
                         "source_job_id": source_job_id,
@@ -4231,14 +4631,106 @@ async def reanalyze_all_jobs(body: Optional[Dict[str, Any]] = None) -> Dict[str,
     else:
         for job_dir in source_job_dirs:
             source_job_id = job_dir.name
+            try:
+                status_payload = get_job_status_payload(source_job_id)
+            except HTTPException as exc:
+                failed.append(
+                    {
+                        "source_job_id": source_job_id,
+                        "status_code": exc.status_code,
+                        "detail": exc.detail,
+                    }
+                )
+                continue
+            except Exception as exc:
+                logger.exception("Failed to read job status for %s during candidate selection", source_job_id)
+                failed.append(
+                    {
+                        "source_job_id": source_job_id,
+                        "status_code": 500,
+                        "detail": str(exc),
+                    }
+                )
+                continue
+            selection_scope = (
+                resolve_job_selection_scope(source_job_id, status_payload=status_payload)
+                if ORG_AVAILABLE
+                else None
+            )
+            department_id = str((selection_scope or {}).get("department_id") or "").strip()
             candidates.append(
                 {
                     "job_dir": job_dir,
                     "job_id": source_job_id,
-                    "status_payload": get_job_status_payload(source_job_id),
-                    "department": None,
+                    "status_payload": status_payload,
+                    "department": (
+                        {
+                            "department_id": department_id,
+                            "department_name": selection_scope.get("department_name"),
+                        }
+                        if selection_scope and department_id
+                        else None
+                    ),
+                    "selection_scope": selection_scope if selection_scope and department_id else None,
                 }
             )
+    return candidates
+
+
+async def reanalyze_all_jobs(body: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Clone and requeue all eligible existing jobs (or an explicit job_ids subset)."""
+    request_body = dict(body or {})
+    include_active = bool(request_body.pop("include_active", False))
+    has_explicit_latest = "latest_per_department" in request_body
+    latest_per_department = bool(request_body.pop("latest_per_department", True))
+    direct_department_only = bool(request_body.pop("direct_department_only", False))
+    skip_completed_reviews = bool(
+        normalize_request_flag(
+            request_body.pop("skip_completed_reviews", None),
+            "skip_completed_reviews",
+        )
+        or False
+    )
+    targeted_job_ids: Optional[List[str]] = None
+    if "job_ids" in request_body:
+        raw_ids = request_body.pop("job_ids")
+        if raw_ids is None or not isinstance(raw_ids, list):
+            raise HTTPException(status_code=400, detail="job_ids 不能为 null，请提供任务 ID 列表。")
+        valid_ids = _organization_batch_job_ids({"job_ids": raw_ids})
+        seen: set[str] = set()
+        targeted_job_ids = []
+        for item in raw_ids:
+            if item in valid_ids and item not in seen:
+                seen.add(item)
+                targeted_job_ids.append(item)
+        if not has_explicit_latest:
+            latest_per_department = False
+
+    created: List[Dict[str, Any]] = []
+    skipped: List[Dict[str, Any]] = []
+    failed: List[Dict[str, Any]] = []
+    candidates: List[Dict[str, Any]] = []
+
+    if targeted_job_ids is not None:
+        requested_total = len(targeted_job_ids)
+        target_dirs: List[Path] = []
+        for source_job_id in targeted_job_ids:
+            job_dir = UPLOAD_ROOT / source_job_id
+            if not job_dir.is_dir():
+                failed.append({"source_job_id": source_job_id, "status_code": 404, "detail": "source job_id does not exist"})
+                continue
+            target_dirs.append(job_dir)
+        if latest_per_department or direct_department_only:
+            target_dirs = sorted(target_dirs, key=get_job_quick_timestamp, reverse=True)
+        candidates = _collect_default_reanalyze_candidates(
+            target_dirs, latest_per_department, direct_department_only, skipped, failed=failed
+        )
+    else:
+        source_job_dirs = sorted(iter_job_dirs(), key=get_job_quick_timestamp, reverse=True)
+        requested_total = len(source_job_dirs)
+        candidates = _collect_default_reanalyze_candidates(
+            source_job_dirs, latest_per_department, direct_department_only, skipped, failed=failed
+        )
 
     for candidate in candidates:
         source_job_id = str(candidate["job_id"])
@@ -4261,8 +4753,49 @@ async def reanalyze_all_jobs(body: Optional[Dict[str, Any]] = None) -> Dict[str,
                     }
                 )
                 continue
+            if skip_completed_reviews:
+                try:
+                    is_completed = await _is_review_completed_for_job(source_job_id, status_payload)
+                except Exception as exc:
+                    logger.error(
+                        "Failed to check persisted review state for job %s; skipping dispatch",
+                        source_job_id,
+                        exc_info=True,
+                    )
+                    failed.append(
+                        {
+                            "source_job_id": source_job_id,
+                            "department_id": department.get("department_id"),
+                            "department_name": department.get("department_name"),
+                            "scope_id": selection_scope.get("scope_id"),
+                            "scope_name": selection_scope.get("scope_name"),
+                            "scope_level": selection_scope.get("scope_level"),
+                            "status_code": 503,
+                            "detail": f"复核状态核验失败，已保留原任务：{exc}",
+                        }
+                    )
+                    continue
+                if is_completed:
+                    skipped.append(
+                        {
+                            "source_job_id": source_job_id,
+                            "department_id": department.get("department_id"),
+                            "department_name": department.get("department_name"),
+                            "scope_id": selection_scope.get("scope_id"),
+                            "scope_name": selection_scope.get("scope_name"),
+                            "scope_level": selection_scope.get("scope_level"),
+                            "status": current_status,
+                            "reason": "review_completed",
+                        }
+                    )
+                    continue
 
-            result = await reanalyze_job(source_job_id, request_body)
+            per_job_body = (
+                {**request_body, "skip_completed_reviews": True}
+                if skip_completed_reviews
+                else request_body
+            )
+            result = await reanalyze_job(source_job_id, per_job_body)
             created.append(
                 {
                     "source_job_id": source_job_id,
@@ -4279,6 +4812,24 @@ async def reanalyze_all_jobs(body: Optional[Dict[str, Any]] = None) -> Dict[str,
                 }
             )
         except HTTPException as exc:
+            if (
+                exc.status_code == 409
+                and isinstance(exc.detail, dict)
+                and exc.detail.get("code") in {"review_completed", "active_analysis"}
+            ):
+                skipped.append(
+                    {
+                        "source_job_id": source_job_id,
+                        "department_id": department.get("department_id"),
+                        "department_name": department.get("department_name"),
+                        "scope_id": selection_scope.get("scope_id"),
+                        "scope_name": selection_scope.get("scope_name"),
+                        "scope_level": selection_scope.get("scope_level"),
+                        "status": str(status_payload.get("status") or "").strip().lower(),
+                        "reason": exc.detail["code"],
+                    }
+                )
+                continue
             failed.append(
                 {
                     "source_job_id": source_job_id,
@@ -4311,7 +4862,7 @@ async def reanalyze_all_jobs(body: Optional[Dict[str, Any]] = None) -> Dict[str,
         "include_active": include_active,
         "latest_per_department": latest_per_department,
         "direct_department_only": direct_department_only,
-        "requested_count": len(source_job_dirs),
+        "requested_count": requested_total,
         "selected_count": len(candidates),
         "created_count": len(created),
         "skipped_count": len(skipped),

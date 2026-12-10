@@ -576,9 +576,19 @@ def test_yichuan_findings_stay_12(final_replays):
     # D0 批次C：V33-251 的"未纳入"info 撤下，CMM-011 的"4.19 漏万元"warn
     # 接位；批次E RC-6："98% vs 97.64%"在声明精度取整包络内，复算不一致
     # 误报撤下（格式缺陷由 CMM-010 单独报）。
+    # 2026-12-07 CMM-011 新增“金额后单写万再接标点”检查：宜川第 36 页
+    # “公务接待支出 0.3 万。”是可定位的漏“元”，非清单项由 18 增至 19，
+    # 与上方“4.19 漏万元”分属两处原文。
+    # 2026-12-07 CMM-008 新增主体全称后残留“（部门）/（单位）”模板字样检查：
+    # 宜川第 38 页“宜川路街道办事处（部门）共有车辆 9 辆”属于可定位模板残留，
+    # 非 N 项数量由 19 增至 20。
     # 冻结旧规则数量守卫，新增检查单独按业务语义对账。
     original = [issue for issue in issues if not issue.rule.startswith("N-")]
-    assert len(original) - len(checklist) == 18
+    assert len(original) - len(checklist) == 20
+    assert any(
+        issue.rule == "CMM-008" and issue.location.get("page") == 38 and "（部门）" in issue.message
+        for issue in original
+    )
     added = [issue for issue in issues if issue.rule.startswith("N-")]
     assert [issue.rule for issue in added if issue.severity != "manual_review"] == ["N-09", "N-09"]
     assert {"N-01", "N-02"} <= {issue.rule for issue in added if issue.severity == "manual_review"}

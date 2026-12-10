@@ -72,7 +72,11 @@ function optionsPayload(kind: "normal" | "history-unknown" | "model-deleted") {
   return base;
 }
 
-async function installTaskMocks(page: Page, kind: "normal" | "history-unknown" | "model-deleted") {
+async function installTaskMocks(
+  page: Page,
+  kind: "normal" | "history-unknown" | "model-deleted",
+  beforeOptions?: Promise<void>,
+) {
   const bodies: Array<Record<string, unknown>> = [];
   await page.route("**/api/**", async (route) => {
     const request = route.request();
@@ -101,6 +105,7 @@ async function installTaskMocks(page: Page, kind: "normal" | "history-unknown" |
       return json({ status: "done" });
     }
     if (path === "/api/jobs/job-001/reanalyze-options" && method === "GET") {
+      await beforeOptions;
       return json(optionsPayload(kind));
     }
     if (path === "/api/jobs/job-001/reanalyze" && method === "POST") {
@@ -114,6 +119,80 @@ async function installTaskMocks(page: Page, kind: "normal" | "history-unknown" |
   });
   return bodies;
 }
+
+async function openReanalyzeFromTask(page: Page) {
+  await page.goto("/task/job-001");
+  const button = page.getByTestId("task-reanalyze-button");
+  await expect(button).toBeEnabled({ timeout: 20_000 });
+  await button.click();
+}
+
+for (const kind of ["history-unknown", "model-deleted"] as const) {
+  test(`继承不可用时（${kind}）不自动改选，等用户主动选择第二项`, async ({ page }) => {
+    test.setTimeout(60_000);
+    await page.context().addCookies([sessionCookie]);
+    const bodies = await installTaskMocks(page, kind);
+
+    await openReanalyzeFromTask(page);
+
+    const inherit = page.getByTestId("reanalyze-method-picker-inherit");
+    const ai = page.getByTestId("reanalyze-method-picker-ai");
+    const confirm = page.getByTestId("reanalyze-method-confirm");
+    await expect(page.getByTestId("reanalyze-method-dialog")).toBeVisible();
+    await expect(page.getByTestId("reanalyze-method-picker-inherit-blocked")).toBeVisible();
+    // 保留默认选项但置为不可选：既没有替用户改选 AI，也阻断了继承提交。
+    await expect(inherit).toBeChecked();
+    await expect(inherit).toBeDisabled();
+    await expect(ai).not.toBeChecked();
+    await expect(confirm).toBeDisabled();
+    expect(bodies, "用户未操作时不得提交").toHaveLength(0);
+
+    await ai.check();
+    await expect(confirm).toBeEnabled();
+    await confirm.click();
+    await expect.poll(() => bodies).toEqual([{ check_method: "ai", ai_profile_id: "model-b" }]);
+  });
+}
+
+test("继承可用时默认选中按上次方式并可直接提交（对照）", async ({ page }) => {
+  test.setTimeout(60_000);
+  await page.context().addCookies([sessionCookie]);
+  const bodies = await installTaskMocks(page, "normal");
+
+  await openReanalyzeFromTask(page);
+
+  await expect(page.getByTestId("reanalyze-method-picker-inherit")).toBeChecked();
+  await expect(page.getByTestId("reanalyze-method-picker-ai")).not.toBeChecked();
+  await expect(page.getByTestId("reanalyze-method-confirm")).toBeEnabled();
+  await page.getByTestId("reanalyze-method-confirm").click();
+  await expect.poll(() => bodies).toEqual([{ check_method: "inherit" }]);
+});
+
+test("当前材料的预览返回前显式大模型选项不能提交", async ({ page }) => {
+  test.setTimeout(60_000);
+  await page.context().addCookies([sessionCookie]);
+  let releaseOptions!: () => void;
+  const beforeOptions = new Promise<void>((resolve) => {
+    releaseOptions = resolve;
+  });
+  const bodies = await installTaskMocks(page, "normal", beforeOptions);
+  const ai = page.getByTestId("reanalyze-method-picker-ai");
+  const confirm = page.getByTestId("reanalyze-method-confirm");
+
+  try {
+    await openReanalyzeFromTask(page);
+    await expect(ai).toBeDisabled();
+    await expect(confirm).toBeDisabled();
+    expect(bodies).toHaveLength(0);
+  } finally {
+    releaseOptions();
+  }
+
+  await expect(ai).toBeEnabled();
+  await ai.check();
+  await confirm.click();
+  await expect.poll(() => bodies).toEqual([{ check_method: "ai", ai_profile_id: "model-b" }]);
+});
 
 type DepartmentJobFixture = {
   job_id: string;

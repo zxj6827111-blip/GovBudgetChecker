@@ -201,7 +201,8 @@ def summarize_ai_diagnostics(meta: Dict[str, Any]) -> Dict[str, Any]:
         "ai_window_errors": list(meta.get("ai_window_errors") or []),
         "ai_call_summary": [
             {**{key: item.get(key) for key in fields},
-             "content_length": len(str(item.get("content") or ""))}
+             "content_length": len(str(item.get("content") or "")),
+             "content_nonblank": bool(str(item.get("content") or "").strip())}
             for item in (meta.get("ai_call_ledger") or []) if isinstance(item, dict)
         ],
     }

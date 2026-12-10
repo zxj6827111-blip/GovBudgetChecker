@@ -183,12 +183,12 @@ def resolve_check_method(body: dict[str, Any], last_status: dict[str, Any],
       从上轮记录继承（仍不读系统默认开关）。
     """
     check_method = body.get("check_method")
-    if check_method is not None and check_method not in {"inherit", "ai"}:
-        raise InheritanceError("check_method 仅支持 inherit 或 ai", status_code=422)
+    if check_method is not None and check_method not in {"inherit", "ai", "rules_only_keep_ai"}:
+        raise InheritanceError("check_method 仅支持 inherit、ai 或 rules_only_keep_ai", status_code=422)
     explicit_keys = [key for key in EXPLICIT_CHECK_KEYS if key in body]
-    if check_method == "inherit" and explicit_keys:
+    if check_method in {"inherit", "rules_only_keep_ai"} and explicit_keys:
         raise InheritanceError(
-            "check_method=inherit 时不接受显式检查方式参数：" + "、".join(explicit_keys),
+            f"check_method={check_method} 时不接受显式检查方式参数：" + "、".join(explicit_keys),
             status_code=422,
         )
     if check_method == "ai":
@@ -199,6 +199,10 @@ def resolve_check_method(body: dict[str, Any], last_status: dict[str, Any],
                 status_code=422,
             )
     last = last_start_config(last_status)
+    if check_method == "rules_only_keep_ai":
+        return {"mode": "dual", "use_local_rules": True, "use_ai_assist": True,
+                "ai_profile_id": last["ai_profile_id"],
+                "check_method": "rules_only_keep_ai", "warnings": []}
     if check_method == "ai":
         return {"mode": "dual", "use_local_rules": True, "use_ai_assist": True,
                 "ai_profile_id": body.get("ai_profile_id") or None,
@@ -263,8 +267,10 @@ def resolve_check_method(body: dict[str, Any], last_status: dict[str, Any],
 def build_options_preview(job_dir: Path, status: dict[str, Any]) -> dict[str, Any]:
     """单条材料重分析选项预览：上轮配置、执行状态、模型可用性与本次可选模型。"""
     from src.services.ai_model_settings import capabilities
+    from src.services.ai_resume import resolve_reusable_ai_for_job
     from src.services.check_progress import read_progress
     last = last_start_config(status)
+    reusable, _ = resolve_reusable_ai_for_job(job_dir, status)
     try:
         inherited = _inherit_from_last(last)
         inherit = {
@@ -295,5 +301,16 @@ def build_options_preview(job_dir: Path, status: dict[str, Any]) -> dict[str, An
             "ai_state": ai_track.get("state"),
         },
         "model": evaluate_model_state(last, job_dir),
+        "keep_ai": {
+            "available": reusable is not None,
+            "message": None if reusable is not None else "当前材料没有可复用的已保存大模型检查结果",
+            "ai_findings_count": len(reusable["ai_issues"]) if reusable is not None else 0,
+            "source_revision": reusable["source_revision"] if reusable is not None else None,
+            "ai_state": (
+                ((reusable["prior_execution"] or {}).get("state") or reusable.get("resolved_state"))
+                if reusable is not None
+                else None
+            ),
+        },
         "capabilities": capabilities(),
     }

@@ -66,7 +66,7 @@ class N04_SectionMismatch(Rule):
 
 _DETAIL_ITEMS = re.compile(r"(?<!\d)(?:\d{1,2}[、．]|\d{1,2}\.(?=[\u4e00-\u9fff]))(?P<title>[^。]{4,105}\((?:项|款)\))")
 _REASON = re.compile(r"决算数(?P<direction>小于|大于)(?:年初)?预算数的主要原因(?:是|为|:)(?P<reason>[^。]{1,240})。")
-_POSITIVE = re.compile(r"新增|增加|扩大|增设|调增")
+_POSITIVE = re.compile(r"新增|增加|扩大|增设|调增|追加")
 _NEGATIVE = re.compile(r"减少|取消|压减|缩减|调减")
 _QUALIFIED = re.compile(r"未|不再|没有|由于.+以及|但|然而|同时|抵减|抵消|另一方面|分项|压减后")
 _GENERIC = re.compile(
