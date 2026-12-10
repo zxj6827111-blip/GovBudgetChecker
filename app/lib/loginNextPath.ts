@@ -1,13 +1,13 @@
 /**
- * 登录后跳转目标的解析与安全校验（旧版入口）。
+ * 登录后跳转目标的解析与安全校验（正式版工作台入口）。
  *
  * 从登录页组件里抽出为独立 lib 的原因：这里的判定承载开放重定向防护
  * （安全红线），必须能被 jiti 单测直接断言，不能只靠 e2e。
  *
  * 规则：
- * 1. 默认落地 = /viewer/gbc-ui-demo（旧版工作台入口）。新版 /workbench
- *    已按产品决定下线，不再作为登录默认落点；
- * 2. 深链保留：?next=/task/... 这类站内路径登录后原样返回，不被无脑改写；
+ * 1. 默认落地 = /workbench（工作台总览）。登录后直接落到正式版工作台，
+ *    不再回落到早期单体 Demo /viewer/gbc-ui-demo；
+ * 2. 深链保留：?next=/task/... 或 ?next=/queue 这类站内路径登录后原样返回，不被无脑改写；
  * 3. 安全校验（不得削弱）：
  *    - 非以 "/" 开头的一律拒绝（https://evil.com、相对协议等）；
  *    - 以 "//" 开头的一律拒绝（协议相对 URL，如 //evil.com——这是旧实现
@@ -17,10 +17,10 @@
  *      "//evil.com" 等价，同样会跳到外部站点（查询串里以 %5C 编码的反
  *      斜杠经 URLSearchParams 解码后就是字面反斜杠，也在此一并覆盖）；
  *    - 指向 /login 自身的拒绝（否则登录成功又弹回登录页，形成死循环）。
- *    被拒绝的值一律回落到旧版入口，不会把用户带到站外。
+ *    被拒绝的值一律回落到默认 /workbench，不会把用户带到站外。
  */
 
-export const DEFAULT_NEXT_PATH = "/viewer/gbc-ui-demo";
+export const DEFAULT_NEXT_PATH = "/workbench";
 
 export function normalizeNextPath(rawPath: string | null): string {
   if (!rawPath) {

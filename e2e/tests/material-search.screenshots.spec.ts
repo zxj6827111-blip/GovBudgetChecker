@@ -136,7 +136,7 @@ test.describe("WP2-C 截图采集（默认跳过）", () => {
 
   test("WP2C_01 全局搜索（目标业务查询）", async ({ page }) => {
     await installMocks(page, { "规划和自然资源局 本部 2024 决算": body([item()]) });
-    await page.goto("/upload");
+    await page.goto("/workbench");
     await page.getByTestId("gbc-global-search-trigger").click();
     await page.getByTestId("gbc-global-search-input").fill("规划和自然资源局 本部 2024 决算");
     await expect(page.getByTestId("gbc-global-search-item")).toBeVisible();
@@ -149,7 +149,7 @@ test.describe("WP2-C 截图采集（默认跳过）", () => {
     await installMocks(page, {
       "规划和自然资源局 2024 决算 普陀": body([item(), SUBORDINATE]),
     });
-    await page.goto("/upload");
+    await page.goto("/workbench");
     await page.getByTestId("gbc-global-search-trigger").click();
     await page.getByTestId("gbc-global-search-input").fill("规划和自然资源局 2024 决算 普陀");
     await expect(page.getByTestId("gbc-global-search-item")).toHaveCount(2);
@@ -169,7 +169,7 @@ test.describe("WP2-C 截图采集（默认跳过）", () => {
         }),
       ]),
     });
-    await page.goto("/upload");
+    await page.goto("/workbench");
     await page.getByTestId("gbc-global-search-trigger").click();
     await page.getByTestId("gbc-global-search-input").fill("old-final.pdf");
     await expect(page.getByTestId("gbc-global-search-historical-filename")).toBeVisible();
@@ -180,7 +180,7 @@ test.describe("WP2-C 截图采集（默认跳过）", () => {
 
   test("WP2C_04 导航收口（侧栏 + /history 兼容提示）", async ({ page }) => {
     await installMocks(page, {});
-    await page.goto("/upload");
+    await page.goto("/workbench");
     await expect(page.getByTestId("gbc-workspace-nav-materials")).toBeVisible();
     await page.screenshot({
       path: `${path.join(OUTPUT_DIR, "WP2C_04_history_navigation_cleanup.png")}`,
@@ -196,7 +196,7 @@ test.describe("WP2-C 截图采集（默认跳过）", () => {
 
   test("WP2C_05 搜索空态", async ({ page }) => {
     await installMocks(page, {});
-    await page.goto("/upload");
+    await page.goto("/workbench");
     await page.getByTestId("gbc-global-search-trigger").click();
     await page.getByTestId("gbc-global-search-input").fill("不存在的主体名称");
     await expect(page.getByTestId("gbc-global-search-empty")).toBeVisible();

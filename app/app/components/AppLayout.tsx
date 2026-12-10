@@ -20,8 +20,10 @@ interface AppLayoutProps {
 // 保持不动，仍走旧版 chrome，直到 Task 10 统一收尾时再下线。
 const WORKSPACE_ROUTE_PREFIXES = [
   "/supervision",
+  "/workbench",
   "/upload",
   "/queue",
+  "/review",
   "/materials",
   "/reports",
   "/history",

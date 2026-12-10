@@ -1359,6 +1359,96 @@ test("全部年度下导出决算不受其他年度预算影响", async ({ page 
 });
 
 test.describe("Tier 1: Feature Coverage", () => {
+  test("复核完成弹窗仅保留一键打包下载(.zip)并统一“红框定位”文案", async ({ page }) => {
+    test.setTimeout(60_000);
+    const harness = await installExportMocks(page);
+
+    await page.goto("/review?job=job-pt-dept-25f-pending");
+    await expect(page.getByTestId("gbc-review-issue-confirm-FIN-1")).toBeVisible();
+    await page.getByTestId("gbc-review-issue-confirm-FIN-1").click();
+
+    await expect(page.getByTestId("gbc-review-complete-dialog")).toBeVisible();
+    await page.getByTestId("gbc-review-complete-and-stay").click();
+
+    const exportPanel = page.getByTestId("gbc-complete-export-panel");
+    await expect(exportPanel).toBeVisible();
+    await expect(exportPanel).toContainText("红框定位");
+    await expect(page.getByTestId("gbc-complete-export-zip")).toBeVisible();
+    await assertNoForbiddenUiSurface(page);
+
+    const downloadPromise = page.waitForEvent("download");
+    await page.getByTestId("gbc-complete-export-zip").click();
+    const download = await downloadPromise;
+    await assertValidZipDownload(download);
+
+    expect(harness.singleDownloads).toHaveLength(1);
+    expect(harness.singleDownloads[0].jobId).toBe("job-pt-dept-25f-pending");
+    expect(["zip", "bundle"]).toContain(harness.singleDownloads[0].format);
+    expect(harness.pageErrors).toEqual([]);
+  });
+
+  test("复核工作台状态条与更多菜单仅提供单个 .zip 打包下载且保留内部留档导出", async ({ page }) => {
+    test.setTimeout(60_000);
+    const harness = await installExportMocks(page);
+
+    await page.goto("/review?job=job-pt-dept-26b");
+    await expect(page.getByTestId("gbc-review-completed-summary")).toBeVisible();
+    await expect(page.getByTestId("gbc-workbench-export-zip")).toBeVisible();
+    await assertNoForbiddenUiSurface(page);
+
+    const stripDownloadPromise = page.waitForEvent("download");
+    await page.getByTestId("gbc-workbench-export-zip").click();
+    await assertValidZipDownload(await stripDownloadPromise);
+
+    await page.getByTestId("gbc-review-tab-more").click();
+    await expect(page.getByTestId("gbc-review-export-zip")).toBeVisible();
+    await expect(page.getByTestId("gbc-review-export-zip")).toContainText("红框定位");
+    await expect(page.getByTestId("gbc-review-export")).toBeVisible();
+    await assertNoForbiddenUiSurface(page);
+
+    const menuDownloadPromise = page.waitForEvent("download");
+    await page.getByTestId("gbc-review-export-zip").click();
+    await assertValidZipDownload(await menuDownloadPromise);
+
+    expect(harness.singleDownloads).toHaveLength(2);
+    expect(harness.singleDownloads.every((item) => item.jobId === "job-pt-dept-26b")).toBe(true);
+    expect(harness.pageErrors).toEqual([]);
+  });
+
+  test("复核清单与预览抽屉在已完成材料上提供一键打包下载", async ({ page }) => {
+    test.setTimeout(60_000);
+    const harness = await installExportMocks(page);
+
+    await page.goto("/review");
+    await expect(page.getByTestId("gbc-review-list-table")).toBeVisible();
+    await page.getByTestId("gbc-review-list-status-all").click();
+
+    await expect(page.getByTestId("gbc-review-list-export-job-pt-dept-26b")).toBeVisible();
+    await expect(page.getByTestId("gbc-review-list-export-job-pt-dept-25f-pending")).toHaveCount(0);
+    await expect(page.getByTestId("gbc-review-list-export-job-pt-unit-26b-inprog")).toHaveCount(0);
+    await expect(page.getByTestId("gbc-review-list-export-job-ja-dept-26b-inv")).toHaveCount(0);
+    await assertNoForbiddenUiSurface(page);
+
+    const listDownloadPromise = page.waitForEvent("download");
+    await page.getByTestId("gbc-review-list-export-job-pt-dept-26b").click();
+    await assertValidZipDownload(await listDownloadPromise);
+    await expect(page.getByTestId("gbc-review-preview-drawer")).toHaveCount(0);
+
+    await page.getByTestId("gbc-review-list-row-job-pt-dept-26b").click();
+    const drawer = page.getByTestId("gbc-review-preview-drawer");
+    await expect(drawer).toBeVisible();
+    await expect(drawer).toContainText("红框定位");
+    await expect(page.getByTestId("gbc-review-preview-export-zip")).toBeVisible();
+    await assertNoForbiddenUiSurface(page);
+
+    const drawerDownloadPromise = page.waitForEvent("download");
+    await page.getByTestId("gbc-review-preview-export-zip").click();
+    await assertValidZipDownload(await drawerDownloadPromise);
+
+    expect(harness.singleDownloads).toHaveLength(2);
+    expect(harness.pageErrors).toEqual([]);
+  });
+
   test("材料卡片与表格行统一使用单份 .zip 导出并清理旧双按钮与文案", async ({ page }) => {
     test.setTimeout(60_000);
     const harness = await installExportMocks(page);
@@ -1611,6 +1701,22 @@ test.describe("Tier 2: Boundary & Corner Cases", () => {
     expect(harness.pageErrors).toEqual([]);
   });
 
+  test("复核未完成各状态（待复核/复核中/需重新复核/等待分析）均不展示单份导出入口", async ({ page }) => {
+    test.setTimeout(60_000);
+    await installExportMocks(page);
+
+    await page.goto("/review");
+    await expect(page.getByTestId("gbc-review-list-table")).toBeVisible();
+
+    for (const status of ["pending", "in_progress", "invalidated", "waiting_analysis"] as const) {
+      await page.getByTestId(`gbc-review-list-status-${status}`).click();
+      await expect(page.locator('[data-testid^="gbc-review-list-export-"]')).toHaveCount(0);
+    }
+
+    await page.getByTestId("gbc-review-list-status-completed").click();
+    await expect(page.locator('[data-testid^="gbc-review-list-export-"]')).toHaveCount(3);
+  });
+
   test("详情页 2026 年度卡片联动 gbc-reports-card-kind 传递正确年度与类型", async ({ page }) => {
     test.setTimeout(60_000);
     const harness = await installExportMocks(page);
@@ -1719,11 +1825,13 @@ test.describe("Tier 3: Cross-Feature Combinations", () => {
     });
   });
 
-  test("全系统三大界面巡检：零旧版“清爽红框定位版/导出定位原件”文案及旧双按钮 testid", async ({ page }) => {
+  test("全系统五大界面巡检：零旧版“清爽红框定位版/导出定位原件”文案及旧双按钮 testid", async ({ page }) => {
     test.setTimeout(60_000);
     await installExportMocks(page);
 
     for (const url of [
+      "/review?job=job-pt-dept-26b",
+      "/review",
       "/reports",
       "/reports/pt-dept",
       "/reports/district-pt",
@@ -1740,6 +1848,58 @@ test.describe("Tier 3: Cross-Feature Combinations", () => {
 // =============================================================================
 
 test.describe("Tier 4: Real-World Application Scenarios", () => {
+  test("真实端到端业务流：复核确认并完成 -> 弹窗下载 -> 工作台下载 -> 清单/抽屉下载 -> 目录批量导出", async ({
+    page,
+  }) => {
+    test.setTimeout(90_000);
+    const harness = await installExportMocks(page);
+
+    // 1. Complete a pending review in workbench
+    await page.goto("/review?job=job-pt-dept-25f-pending");
+    await page.getByTestId("gbc-review-issue-confirm-FIN-1").click();
+    await expect(page.getByTestId("gbc-review-complete-dialog")).toBeVisible();
+    await page.getByTestId("gbc-review-complete-and-stay").click();
+    await expect(page.getByTestId("gbc-complete-export-zip")).toBeVisible();
+
+    const dialogDl = page.waitForEvent("download");
+    await page.getByTestId("gbc-complete-export-zip").click();
+    await assertValidZipDownload(await dialogDl);
+
+    await page.getByRole("button", { name: "关闭弹窗" }).click();
+    await expect(page.getByTestId("gbc-workbench-export-zip")).toBeVisible();
+
+    const stripDl = page.waitForEvent("download");
+    await page.getByTestId("gbc-workbench-export-zip").click();
+    await assertValidZipDownload(await stripDl);
+
+    // 2. Review list + preview drawer download for newly completed item
+    await page.goto("/review");
+    await page.getByTestId("gbc-review-list-status-completed").click();
+    await expect(page.getByTestId("gbc-review-list-export-job-pt-dept-25f-pending")).toBeVisible();
+    await page.getByTestId("gbc-review-list-row-job-pt-dept-25f-pending").click();
+    await expect(page.getByTestId("gbc-review-preview-export-zip")).toBeVisible();
+
+    const drawerDl = page.waitForEvent("download");
+    await page.getByTestId("gbc-review-preview-export-zip").click();
+    await assertValidZipDownload(await drawerDl);
+
+    // 3. Directory batch export now includes newly completed 2025 final report
+    await page.goto("/reports");
+    await page.getByTestId("gbc-reports-management-district").click();
+    await page.getByTestId("gbc-reports-district-district-pt").click();
+    await page.getByTestId("gbc-reports-directory-year").selectOption("2026");
+    await page.getByTestId("gbc-reports-directory-kind").selectOption("final");
+
+    const batchDl = page.waitForEvent("download");
+    await page.getByTestId("gbc-reports-org-export-pt-dept").click();
+    await confirmBatchExportModal(page);
+    await assertValidZipDownload(await batchDl);
+
+    expect(harness.singleDownloads).toHaveLength(3);
+    expect(harness.batchExports).toHaveLength(1);
+    expect(harness.pageErrors).toEqual([]);
+  });
+
   test("真实多层级巡检流：区级汇总导出 -> 部门本级与下属单位导出 -> 单单位导出 -> 空筛选拦截", async ({
     page,
   }) => {
@@ -1780,7 +1940,7 @@ test.describe("Tier 4: Real-World Application Scenarios", () => {
     expect(harness.pageErrors).toEqual([]);
   });
 
-  test("真实市级部门巡检流：市级目录筛选 -> 部门批量导出 -> 单份卡片导出", async ({
+  test("真实市级部门巡检流：市级目录筛选 -> 部门批量导出 -> 单份卡片导出 -> 更多菜单留档保留", async ({
     page,
   }) => {
     test.setTimeout(90_000);
@@ -1812,6 +1972,12 @@ test.describe("Tier 4: Real-World Application Scenarios", () => {
     await card.getByTestId("material-report-export-zip").click();
     await assertValidZipDownload(await cardDl);
 
+    await page.goto("/review?job=job-city-dept-25f");
+    await page.getByTestId("gbc-review-tab-more").click();
+    await expect(page.getByTestId("gbc-review-export-zip")).toBeVisible();
+    await expect(page.getByTestId("gbc-review-export")).toBeVisible();
+    await assertNoForbiddenUiSurface(page);
+
     expect(harness.pageErrors).toEqual([]);
   });
 });
@@ -1842,6 +2008,150 @@ test.describe("Tier 5: Adversarial Hardening & Edge Scenarios", () => {
       year: "2026",
       kind: "final",
     });
+    expect(harness.pageErrors).toEqual([]);
+  });
+
+  test("工作台导出失败横幅可手动关闭，且重试成功时自动清除", async ({ page }) => {
+    test.setTimeout(60_000);
+    const harness = await installExportMocks(page);
+    let failNextDownload = true;
+
+    await page.route("**/api/reports/download*", async (route) => {
+      if (failNextDownload) {
+        failNextDownload = false;
+        await route.fulfill({
+          status: 500,
+          contentType: "application/json",
+          body: JSON.stringify({ detail: "模拟导出服务暂不可用" }),
+        });
+        return;
+      }
+      await route.fallback();
+    });
+
+    await page.goto("/review?job=job-pt-dept-26b");
+    await expect(page.getByTestId("gbc-workbench-export-zip")).toBeVisible();
+
+    // 1. 首次导出失败弹出横幅，支持手动关闭
+    await page.getByTestId("gbc-workbench-export-zip").click();
+    const notice = page.getByTestId("gbc-review-action-notice");
+    await expect(notice).toBeVisible();
+    await expect(notice).toContainText("模拟导出服务暂不可用");
+    await page.getByTestId("gbc-review-action-notice-close").click();
+    await expect(notice).toHaveCount(0);
+
+    // 2. 再次失败后直接点击重试，成功后旧横幅自动清除
+    failNextDownload = true;
+    await page.getByTestId("gbc-workbench-export-zip").click();
+    await expect(notice).toBeVisible();
+
+    const dlPromise = page.waitForEvent("download");
+    await page.getByTestId("gbc-workbench-export-zip").click();
+    await assertValidZipDownload(await dlPromise);
+    await expect(notice).toHaveCount(0);
+    expect(harness.pageErrors).toEqual([]);
+  });
+
+  test("复核预览抽屉：全部问题已表态但未完成仍显示进入复核，且切换/关闭抽屉隔离进行中导出", async ({
+    page,
+  }) => {
+    test.setTimeout(60_000);
+    const harness = await installExportMocks(page);
+
+    // 模拟 in_progress 材料的所有问题都已判定，但尚未点击完成复核
+    await page.route("**/api/reviews/slot-pt-unit-26b-inprog/preview", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          ok: true,
+          data: {
+            slot_id: "slot-pt-unit-26b-inprog",
+            job_id: "job-pt-unit-26b-inprog",
+            review_status: "in_progress",
+            organization_name: "普陀区国库收付中心",
+            fiscal_year: 2026,
+            report_kind: "budget",
+            filename: "普陀区国库收付中心2026年度单位预算.pdf",
+            pages: 10,
+            problem_pages: [2],
+            pending_by_severity: {},
+            total_findings: 1,
+            decided_findings: 1,
+            reference_count: 0,
+            items: [
+              {
+                id: "ISS-1",
+                num: 1,
+                severity: "high",
+                title: "已表态待完成条目",
+                page: 2,
+                status: "confirmed",
+              },
+            ],
+          },
+        }),
+      });
+    });
+
+    await page.goto("/review");
+    await page.getByTestId("gbc-review-list-status-in_progress").click();
+    await page.getByTestId("gbc-review-list-row-job-pt-unit-26b-inprog").click();
+    await expect(page.getByTestId("gbc-review-preview-drawer")).toBeVisible();
+    await expect(page.getByTestId("gbc-review-preview-enter")).toHaveText("进入复核 →");
+    await expect(page.getByTestId("gbc-review-preview-export-zip")).toHaveCount(0);
+    await page.getByTestId("gbc-review-preview-close").click();
+
+    // 切换抽屉并发竞态：进行中的导出请求在切换抽屉后才返回失败，不应污染新抽屉
+    let resolveSlowRouteEntered!: () => void;
+    const slowRouteEntered = new Promise<void>((resolve) => {
+      resolveSlowRouteEntered = resolve;
+    });
+    const slowExportGate: { release: (() => void) | null } = { release: null };
+    let interceptSlow = true;
+    let downloadCount = 0;
+    page.on("download", () => {
+      downloadCount += 1;
+    });
+    await page.route("**/api/reports/download*", async (route) => {
+      if (interceptSlow) {
+        interceptSlow = false;
+        await new Promise<void>((resolve) => {
+          slowExportGate.release = resolve;
+          resolveSlowRouteEntered();
+        });
+        try {
+          await route.fulfill({
+            status: 500,
+            contentType: "application/json",
+            body: JSON.stringify({ detail: "旧抽屉过期导出失败" }),
+          });
+        } catch {
+          // 若旧请求已被 AbortController 取消，忽略 fulfill 竞态异常
+        }
+        return;
+      }
+      await route.fallback();
+    });
+
+    await page.getByTestId("gbc-review-list-status-completed").click();
+    await page.getByTestId("gbc-review-list-row-job-pt-dept-26b").click();
+    await expect(page.getByTestId("gbc-review-preview-export-zip")).toBeVisible();
+    await page.getByTestId("gbc-review-preview-export-zip").click();
+    await expect(page.getByTestId("gbc-review-preview-export-zip")).toBeDisabled();
+    await slowRouteEntered;
+
+    // 在请求未完成时关闭并切换到另一条已完成记录
+    await page.getByTestId("gbc-review-preview-close").click();
+    await page.getByTestId("gbc-review-list-row-job-city-dept-25f").click();
+    await expect(page.getByTestId("gbc-review-preview-export-zip")).toBeEnabled();
+
+    // 释放旧请求并确认不会触发下载也不会在新抽屉展示旧错误
+    slowExportGate.release?.();
+    await page.waitForTimeout(200);
+    await expect(page.getByTestId("gbc-review-preview-export-error")).toHaveCount(0);
+    await expect(page.getByTestId("gbc-review-preview-export-zip")).toBeEnabled();
+    expect(downloadCount).toBe(0);
     expect(harness.pageErrors).toEqual([]);
   });
 

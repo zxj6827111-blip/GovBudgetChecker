@@ -237,7 +237,7 @@ assert.ok(normalView.reviewBlockedReason);
 const reviewable = view({
   review_candidate: { job_uuid: "job-current-001", status: "done" },
 });
-assert.equal(reviewable.reviewHref, "/task/job-current-001", "已完成任务可进入复核");
+assert.equal(reviewable.reviewHref, "/review?job=job-current-001", "已完成任务可进入复核");
 
 const reviewing = view({
   review_candidate: { job_uuid: "job-current-001", status: "processing" },
@@ -253,7 +253,7 @@ assert.ok(failedCandidate.reviewBlockedReason && failedCandidate.reviewBlockedRe
 
 // job uuid 需要编码，避免拼出坏链接
 const encoded = view({ review_candidate: { job_uuid: "job/with space", status: "review_required" } });
-assert.equal(encoded.reviewHref, "/task/job%2Fwith%20space");
+assert.equal(encoded.reviewHref, "/review?job=job%2Fwith%20space");
 
 // ---- 文案：不得泄露存在性、不得静默降级 -------------------------------------
 

@@ -15,12 +15,9 @@ import {
 /**
  * 导航结构定义（唯一权威来源）。
  *
- * 当前形态（旧版任务页恢复后）：**8 项一级导航**
- * - 「工作区」组 5 项：上传中心 / 处理队列 / 材料台账 / 部门报告 / 导出归档；
+ * 当前形态：**10 项一级导航**（7 工作区 + 3 管理）
+ * - 「工作区」组 7 项：工作台总览 / 上传中心 / 处理队列 / 人工复核 / 材料台账 / 部门报告 / 导出归档；
  * - 「管理」组 3 项：质量管理 / 规则与版本 / 系统设置。
- *
- * 新版复核工作台（/review）与工作台总览（/workbench）已按产品决定下线，
- * 不再出现在一级导航；旧版任务复核页由 /task/[job_id] 承载。
  *
  * 两次结构调整的来龙去脉（都是显式决定，不是顺手挪动）：
  *
@@ -56,6 +53,7 @@ export interface NavItem {
 }
 
 export const NAV_ITEMS: NavItem[] = [
+  { id: "workbench", label: "工作台总览", href: "/workbench", icon: LayoutDashboard, group: "workspace", adminOnly: false },
   { id: "upload", label: "上传中心", href: "/upload", icon: FileUp, group: "workspace", adminOnly: false },
   {
     id: "queue",
@@ -65,6 +63,15 @@ export const NAV_ITEMS: NavItem[] = [
     group: "workspace",
     adminOnly: false,
     badgeKey: "analyzing",
+  },
+  {
+    id: "review",
+    label: "人工复核",
+    href: "/review",
+    icon: ClipboardCheck,
+    group: "workspace",
+    adminOnly: false,
+    badgeKey: "review_required",
   },
   // 「材料台账」（WP2-A 引入，WP2-C 定位于审核工作台之后）：
   // 按地区/主管部门/主体看"应收材料到没到、处理到哪一步"。

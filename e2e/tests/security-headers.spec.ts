@@ -13,16 +13,16 @@ import { test, expect } from "../../app/node_modules/playwright/test";
  */
 test.describe("Security response headers", () => {
   test("anonymous login redirect retains the requesting origin and encoded next path", async ({ page }) => {
-    const response = await page.request.get("/queue?filter=high", { maxRedirects: 0 });
+    const response = await page.request.get("/review?filter=high", { maxRedirects: 0 });
     expect(response.status()).toBe(307);
     const location = response.headers()["location"];
     const requestedOrigin = new URL(String(test.info().project.use.baseURL)).origin;
     const target = new URL(location, requestedOrigin);
     expect(target.pathname).toBe("/login");
     expect(target.origin).toBe(requestedOrigin);
-    expect(target.searchParams.get("next")).toBe("/queue?filter=high");
+    expect(target.searchParams.get("next")).toBe("/review?filter=high");
     expect(response.headers()["x-content-type-options"]).toBe("nosniff");
-    await page.goto("/queue?filter=high");
+    await page.goto("/review?filter=high");
     await expect(page).toHaveURL(target.toString());
   });
 

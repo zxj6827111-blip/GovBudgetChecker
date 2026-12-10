@@ -17,16 +17,16 @@ import { resolveServiceHealthState } from "../app/components/workspace/serviceHe
 
 assert.equal(
   NAV_ITEMS.length,
-  8,
-  "旧版任务页恢复后，一级导航必须恰好 8 项（5 工作区 + 3 管理）",
+  10,
+  "一级导航必须恰好 10 项（7 工作区 + 3 管理）",
 );
 
 const workspaceItems = NAV_ITEMS.filter((item) => item.group === "workspace");
 const adminItems = NAV_ITEMS.filter((item) => item.group === "admin");
 assert.equal(
   workspaceItems.length,
-  5,
-  "工作区组应有 上传中心/处理队列/材料台账/部门报告/导出归档 = 5 项",
+  7,
+  "工作区组应有 工作台总览/上传中心/处理队列/人工复核/材料台账/部门报告/导出归档 = 7 项",
 );
 assert.equal(adminItems.length, 3, "管理组应有质量管理/规则与版本/系统设置 3 项");
 
@@ -69,12 +69,12 @@ assert.equal(isAdminOnlyPathname("/materials/district/d-1"), false, "子路径�
 const workspaceOrder = workspaceItems.map((item) => item.id);
 assert.deepEqual(
   workspaceOrder,
-  ["upload", "queue", "materials", "reports", "archive"],
-  "旧版入口恢复后，工作区顺序必须是 上传中心 → 处理队列 → 材料台账 → 部门报告 → 导出归档",
+  ["workbench", "upload", "queue", "review", "materials", "reports", "archive"],
+  "工作区顺序必须是 工作台总览 → 上传中心 → 处理队列 → 人工复核 → 材料台账 → 部门报告 → 导出归档",
 );
 assert.ok(
-  workspaceOrder.indexOf("materials") > workspaceOrder.indexOf("queue"),
-  "材料台账必须在处理队列之后",
+  workspaceOrder.indexOf("materials") > workspaceOrder.indexOf("review"),
+  "材料台账必须在人工复核之后",
 );
 assert.ok(
   workspaceOrder.indexOf("materials") < workspaceOrder.indexOf("archive"),
@@ -88,6 +88,7 @@ assert.equal(
   "任务运行历史（兼容）",
   "REGRESSION: 已退出一级导航的路径不能显示裸路径，必须有正式标题",
 );
+assert.equal(resolveNavLabel("/workbench"), "工作台总览", "一级导航项仍用导航里的标题");
 assert.equal(resolveNavLabel("/upload"), "上传中心", "一级导航项仍用导航里的标题");
 assert.equal(resolveNavLabel("/materials/slots/slot-1"), "区域报送台账", "子路径继承父导航项标题");
 assert.equal(resolveNavLabel("/unknown-route"), "/unknown-route", "未知路由原样显示，不编名字");

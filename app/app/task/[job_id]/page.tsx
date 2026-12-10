@@ -3,8 +3,10 @@
 import type { Route } from "next";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
-import { useEffect, useMemo, useState } from "react";
+import { Suspense, useEffect, useMemo, useState } from "react";
 import { ArrowLeft, Download, RefreshCw, FileText, Link2 } from "lucide-react";
+
+import { ReviewWorkbenchPage } from "@/components/review-workbench/ReviewWorkbenchPage";
 
 import AssociateDialog from "@/components/AssociateDialog";
 import { AiScopeBanner } from "@/components/AiScopeBanner";
@@ -83,6 +85,22 @@ export default function TaskDetail() {
       ? ""
       : new URLSearchParams(window.location.search).get("analysis_revision") ?? "",
   );
+
+  if (!selectedRevision) {
+    return (
+      <Suspense
+        fallback={
+          <div className="flex h-full items-center justify-center">
+            <span className="text-sm text-slate-500">正在加载…</span>
+          </div>
+        }
+      >
+        <div className="h-screen overflow-hidden">
+          <ReviewWorkbenchPage key={job_id} initialJobId={job_id} />
+        </div>
+      </Suspense>
+    );
+  }
 
   return <LegacyRevisionTaskDetail jobId={job_id} initialRevision={selectedRevision} />;
 }
@@ -626,6 +644,7 @@ function LegacyRevisionTaskDetail({
           </div>
         ) : null}
       </div>
+
 
       {historyDecisions.length > 0 ? (
         <section className="border-b border-border bg-white px-6 py-2" data-testid="task-revision-history-panel">
