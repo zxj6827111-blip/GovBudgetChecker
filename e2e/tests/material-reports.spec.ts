@@ -47,7 +47,7 @@ test("材料主行、复核结果、历史展开、新版不继承结论及失�
   await expect(history).toContainText("文件版本 1");
   await expect(history).toContainText("确认问题 6 项");
   await expect(history.getByRole("link", { name: "下载此版本原件" })).toHaveAttribute("href", `/api/files/current23/source?checksum=${"a".repeat(64)}`);
-  await expect(history.getByRole("link", { name: "查看材料与复核记录" }).first()).toHaveAttribute("href", "/task/current23");
+  await expect(history.getByRole("link", { name: "查看材料与复核记录" }).first()).toHaveAttribute("href", /^\/review\?job=current23&returnTo=%2Fmaterials%2Fslots%2Fslot23%3Ftab%3Dversions%26returnTo%3D%252Freports%252Finsurance/);
   await history.getByRole("button", { name: "查看分析代际" }).first().click();
   await expect(history).toContainText("当前分析");
   await page.screenshot({ path: testInfo.outputPath("material-reports-history.png"), fullPage: true });

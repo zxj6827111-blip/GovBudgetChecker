@@ -2,9 +2,56 @@ import { buildDepartmentReportPageLocally } from "../../app/app/components/repor
 import type { JobSummaryRecord } from "../../app/lib/uiAdapters";
 import { expect, test, type Page } from "../../app/node_modules/playwright/test";
 
+/** 问题列表在 Plan A 右栏手风琴中默认展开。 */
+async function openIssueList(page: Page) {
+  await expect(page.getByTestId("gbc-review-issues-list")).toBeVisible();
+}
+
 async function mockSession(page: Page) {
   await page.context().addCookies([{ name: "gbc_session", value: "e2e-session", url: "http://127.0.0.1:3000", sameSite: "Lax" }]);
 }
+
+const evidence = { page: 2, quote: "原文金额 123.45", text: "原文金额 123.45", bbox: [72, 60, 300, 90], location_level: "exact_span", verification_status: "verified" };
+const ai = { id: "ai-common", source: "ai", rule_id: "AI-001", severity: "high", title: "大模型共同发现", page_number: 2, claimed_page_number: 1, bbox: evidence.bbox, location_level: "exact_span", verification_status: "verified", evidence_status: "complete", evidence_verification: { status: "verified", source_identity_complete: true }, evidence: [evidence], location: { page: 2 } };
+const rule = { ...ai, id: "rule-common", source: "rule", title: "规则共同发现", rule_id: "C-003", claimed_page_number: undefined };
+
+test("来源按钮显示完整 AI/规则结果，共同发现仍可单独查看，定位和分类同步", async ({ page }) => {
+  await mockSession(page);
+  await page.route("**/api/**", async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    let body: unknown = {};
+    if (path === "/api/auth/me") body = { user: { username: "reviewer", is_admin: false } };
+    if (path === "/api/health") body = { status: "ok" };
+    if (path === "/api/jobs/source-fixture") body = {
+      job_id: "source-fixture", filename: "来源测试.pdf", status: "review_required",
+      result: { ai_findings: [ai], rule_findings: [rule], merged: { merged_ids: ["rule-common"], relations: [{ status: "agreement", ai_issue_ids: ["ai-common"], rule_issue_ids: ["rule-common"] }] }, meta: { pages: 3, ai_execution: { state: "succeeded" } } },
+    };
+    if (path.startsWith("/api/files/")) return route.fulfill({ status: 200, contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="600" height="840"><rect width="600" height="840" fill="white"/></svg>' });
+    return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+  });
+  await page.goto("/review?job=source-fixture");
+  // AI 侧与规则侧一致时，必须处理的是合并结果里的规则条目；来源筛选可按需切换大模型。
+  await openIssueList(page);
+  await page.getByTestId("gbc-review-toggle-source-details").click();
+  await page.getByTestId("gbc-review-source-ai").click();
+  await expect(page.getByTestId("gbc-review-issue-card-ai-common")).toBeVisible();
+  await expect(page.getByTestId("gbc-review-issue-card-rule-common")).toHaveCount(0);
+  await page.getByTestId("gbc-review-issue-card-ai-common").click();
+  await expect(page.getByTestId("gbc-review-pdf-page-input")).toHaveValue("2");
+  await expect(page.getByTestId("gbc-review-evidence-highlight")).toBeVisible();
+  await expect(page.getByTestId("gbc-review-ai-location-unavailable")).toHaveCount(0);
+  await page.getByTestId("gbc-review-toggle-source-details").click();
+  await page.getByTestId("gbc-review-source-rule").click();
+  await expect(page.getByTestId("gbc-review-issue-card-rule-common")).toBeVisible();
+  await page.getByTestId("gbc-review-toggle-source-details").click();
+  await page.getByTestId("gbc-review-source-common").click();
+  const ruleCard = page.getByTestId("gbc-review-issue-card-rule-common");
+  if ((await ruleCard.getAttribute("aria-expanded")) !== "true") await ruleCard.click();
+  const basis = page.getByTestId("gbc-review-basis-rule-common");
+  await basis.locator("summary").click();
+  await expect(basis).toContainText("本地规则");
+  await expect(basis).toContainText("大模型");
+});
 
 test("部门报告同时保留 2026 预算、2025 和 2024 决算及未归属历史材料", async ({ page }) => {
   await mockSession(page);
@@ -42,7 +89,7 @@ test("部门报告同时保留 2026 预算、2025 和 2024 决算及未归属历
   // 下属单位发布的部门汇总写明主体。
   await expect(page.getByTestId("material-report-final24")).toContainText("单位甲");
   await expect(page.getByTestId("material-report-final25")).toHaveCount(0);
-  await expect(page.getByTestId("material-report-final24").getByRole("link", { name: "进入复核" })).toHaveAttribute("href", "/task/final24");
+  await expect(page.getByTestId("material-report-final24").getByRole("link", { name: "进入复核" })).toHaveAttribute("href", "/review?job=final24&returnTo=%2Freports%2Fdept%3Fyear%3D2025");
   await page.getByTestId("gbc-reports-back-directory").click();
   await page.getByTestId("gbc-reports-org-unassigned").click();
   await expect(page.getByTestId("material-report-legacy")).toBeVisible();

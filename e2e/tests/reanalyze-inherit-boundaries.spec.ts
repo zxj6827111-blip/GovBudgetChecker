@@ -120,9 +120,11 @@ async function installTaskMocks(
   return bodies;
 }
 
-async function openReanalyzeFromTask(page: Page) {
-  await page.goto("/task/job-001");
-  const button = page.getByTestId("task-reanalyze-button");
+/** 重新分析入口位于复核工作台「更多」菜单里。 */
+async function openReanalyzeFromWorkbench(page: Page) {
+  await page.goto("/review?job=job-001");
+  await page.getByTestId("gbc-review-tab-more").click();
+  const button = page.getByTestId("gbc-review-reanalyze");
   await expect(button).toBeEnabled({ timeout: 20_000 });
   await button.click();
 }
@@ -133,7 +135,7 @@ for (const kind of ["history-unknown", "model-deleted"] as const) {
     await page.context().addCookies([sessionCookie]);
     const bodies = await installTaskMocks(page, kind);
 
-    await openReanalyzeFromTask(page);
+    await openReanalyzeFromWorkbench(page);
 
     const inherit = page.getByTestId("reanalyze-method-picker-inherit");
     const ai = page.getByTestId("reanalyze-method-picker-ai");
@@ -180,7 +182,7 @@ test("当前材料的预览返回前显式大模型选项不能提交", async ({
   const confirm = page.getByTestId("reanalyze-method-confirm");
 
   try {
-    await openReanalyzeFromTask(page);
+    await openReanalyzeFromWorkbench(page);
     await expect(ai).toBeDisabled();
     await expect(confirm).toBeDisabled();
     expect(bodies).toHaveLength(0);

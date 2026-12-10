@@ -166,7 +166,9 @@ export function MaterialReviewHistory({ slotId, returnTo }: { slotId: string; re
           return <p key={review.review_session_id ?? review.analysis_basis_token} className="mt-2 text-xs text-slate-600">
             {report?.isCurrent ? "当前复核" : "历史复核结论"} · {materialTime(review.completed_at)} · {review.completed_by ?? "复核人未记录"} · {typeof review.confirmed_count === "number" ? `确认问题 ${review.confirmed_count} 项` : "问题数未记录"}
             {report?.analysisRevision && report.reviewSessionId ? <>
-              {" · "}<Link className="text-primary-700 underline" href={`/task/${encodeURIComponent(report.jobId)}?analysis_revision=${encodeURIComponent(report.analysisRevision)}` as Route}>查看该次复核</Link>
+              {" · "}<Link className="text-primary-700 underline" href={`/review?${new URLSearchParams({
+                job: report.jobId, analysis_revision: report.analysisRevision, review_session_id: report.reviewSessionId,
+              })}` as Route}>查看该次复核</Link>
               {" · "}<button type="button" disabled={Boolean(downloadingKey)} className="text-primary-700 underline"
                 onClick={() => void handleExportVersion(report)}>导出该次报告</button>
             </> : review.review_session_id ? " · 分析版本未能定位" : null}

@@ -20,7 +20,7 @@ import { useEffect, useState } from "react";
  * 保持一致，也让 e2e 可以复用已验证的 mock 方式。
  *
  * 反例（Task 2 权限测试要求）：
- * - 未拿到会话或 is_admin=false -> 重定向到旧版入口，不渲染 children；
+ * - 未拿到会话或 is_admin=false -> 重定向到 /workbench，不渲染 children；
  * - 加载中（尚未确认身份）-> 显示"正在校验访问权限…"过渡态，
  *   不能在校验完成前就先渲染出管理页面内容再补一个"没权限"提示——
  *   那样会让非管理员看到一闪而过的真实内容。
@@ -60,7 +60,7 @@ export function AdminOnlyGuard({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     if (state === "denied") {
-      router.replace("/viewer/gbc-ui-demo");
+      router.replace("/workbench");
     }
   }, [state, router]);
 

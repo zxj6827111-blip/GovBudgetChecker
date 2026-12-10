@@ -237,7 +237,7 @@ test("搜索同名单位显示真实归属，切换地区，历史原件与复�
   await page.getByTestId("gbc-reports-management-city").click();
   await page.getByTestId("gbc-reports-org-search").fill("预算绩效中心");
   await page.getByTestId("gbc-reports-org-unit").click();
-  await expect(page.getByTestId("material-report-unit24").getByRole("link", { name: "进入复核" })).toHaveAttribute("href", "/task/unit24");
+  await expect(page.getByTestId("material-report-unit24").getByRole("link", { name: "进入复核" })).toHaveAttribute("href", "/review?job=unit24&returnTo=%2Freports%2Funit%3Fyear%3D2025");
   await expect(page.getByTestId("material-report-unit24").getByRole("link", { name: "下载原件" })).toHaveAttribute("href", `/api/files/unit24/source?checksum=${"b".repeat(64)}`);
   await page.getByTestId("gbc-reports-back-directory").click();
   await expect(page.getByTestId("gbc-reports-unassigned-alert")).toContainText("1 份材料尚未确认所属部门");
@@ -363,7 +363,7 @@ test("收藏按用户保存，检查明细可展开且质量状态不误报", as
   // 版本与复核记录移到材料详情，部门报告只给入口。
   await expect(page.getByTestId("material-history-budget26")).toHaveCount(0);
   await expect(row.getByRole("link", { name: "版本与复核记录" })).toHaveAttribute("href", "/materials/slots/budget26?tab=versions&returnTo=%2Freports%2Ffinance%3Fyear%3D2026");
-  await expect(row.getByRole("link", { name: "进入复核" })).toHaveAttribute("href", "/task/budget26");
+  await expect(row.getByRole("link", { name: "进入复核" })).toHaveAttribute("href", "/review?job=budget26&returnTo=%2Freports%2Ffinance%3Fyear%3D2026");
   await page.getByTestId("gbc-reports-favorite").click();
   await expect(page.getByTestId("gbc-reports-favorite")).toHaveAttribute("aria-pressed", "true");
   await page.reload();

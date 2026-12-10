@@ -7,7 +7,7 @@ import { expect, test, type Page } from "../../app/node_modules/playwright/test"
  * 1. 管理员进入 /settings 看到既有 SystemManagementPanel（含概览卡片，
  *    组织数据来自真实 /api/organizations 响应的拉平）；
  * 2. 面板内部导航可用（切到"用户与权限"分区，UserManagementPanel 渲染）；
- * 3. 非管理员被拦（重定向 /viewer/gbc-ui-demo，不渲染管理面板）；
+ * 3. 非管理员被拦（重定向 /workbench，不渲染管理面板）；
  * 4. 组织列表加载失败时优雅降级（提示条），不崩页。
  */
 
@@ -248,7 +248,7 @@ test.describe("Settings page (Task 8.4)", () => {
     await page.goto("/settings");
 
     // 超时放宽原因见 quality-management.spec.ts 同名用例注释（dev-server 并行抢占）
-    await expect(page).toHaveURL(/\/viewer\/gbc-ui-demo/, { timeout: 15_000 });
+    await expect(page).toHaveURL(/\/workbench/, { timeout: 15_000 });
     await expect(page.getByTestId("gbc-settings-page")).toHaveCount(0);
   });
 

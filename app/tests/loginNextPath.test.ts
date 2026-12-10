@@ -3,19 +3,20 @@ import assert from "node:assert/strict";
 import { DEFAULT_NEXT_PATH, normalizeNextPath } from "../lib/loginNextPath";
 
 // 断言意图（修复 D：入口切换到新 UI）：
-// 1. 默认落地 /viewer/gbc-ui-demo（旧版工作台入口），不再是旧单体所在的 "/"；
+// 1. 默认落地 /workbench（正式版工作台总览），不再是旧单体所在的 "/" 或 /viewer/gbc-ui-demo；
 // 2. ?next= 深链能力保留（登录后回到目标页，不被无脑改写）；
 // 3. 开放重定向防护不得削弱：非 "/" 开头、协议相对 URL（//）、/login 自指
 //    一律拒绝并回落默认值——其中 "//" 是旧实现真实存在的漏洞（旧代码
 //    startsWith("/") 放行了 //evil.com，会被 assign 解析成外部站点）。
 
-// --- 正例：默认落地是旧版入口 ----------------------------------------------
+// --- 正例：默认落地是新版工作台 ----------------------------------------------
 
-assert.equal(DEFAULT_NEXT_PATH, "/viewer/gbc-ui-demo", "默认落地必须是 /viewer/gbc-ui-demo（旧版工作台入口）");
+assert.equal(DEFAULT_NEXT_PATH, "/workbench", "默认落地必须是 /workbench（新版工作台总览）");
 
 // --- 正例：合法深链原样保留 ----------------------------------------------------
 
-assert.equal(normalizeNextPath("/queue"), "/queue", "站内深链必须原样返回，不得被改写成 /viewer/gbc-ui-demo");
+assert.equal(normalizeNextPath("/queue"), "/queue", "站内深链必须原样返回，不得被改写成 /workbench");
+assert.equal(normalizeNextPath("/review?job=job-1"), "/review?job=job-1", "复核工作台带查询参数的深链同样保留");
 assert.equal(normalizeNextPath("/task/job-1?analysis_revision=2"), "/task/job-1?analysis_revision=2", "带查询参数的深链同样保留");
 assert.equal(normalizeNextPath("/archive"), "/archive");
 assert.equal(normalizeNextPath("/viewer/gbc-ui-demo"), "/viewer/gbc-ui-demo", "旧入口深链也保留（Task 10 前仍可访问）");
@@ -25,7 +26,7 @@ assert.equal(normalizeNextPath("/viewer/gbc-ui-demo"), "/viewer/gbc-ui-demo", "�
 assert.equal(
   normalizeNextPath(null),
   DEFAULT_NEXT_PATH,
-  "缺失 next 时回落默认（登录后进旧版入口）",
+  "缺失 next 时回落默认（登录后进新版工作台）",
 );
 assert.equal(
   normalizeNextPath(""),

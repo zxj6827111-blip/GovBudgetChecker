@@ -169,7 +169,7 @@ test.describe("History page (Task 8.2)", () => {
 
     const row = page.getByTestId("gbc-workbench-queue-row-job-review");
     await expect(row).toContainText("已生成结果");
-    await expect(row.getByRole("link", { name: /查看核对状态/ })).toHaveAttribute("href", "/task/job-review");
+    await expect(row.getByRole("link", { name: /查看核对状态/ })).toHaveAttribute("href", /[?&]tab=checks/);
   });
 
   test("non-admin reviewer can access the history page", async ({ page }) => {
@@ -183,8 +183,8 @@ test.describe("History page (Task 8.2)", () => {
   });
 
   // -------------------------------------------------------------------------
-  // 修复 B：审核入口（任务历史一侧）。新版复核工作台已下线，入口统一指向
-  // 旧版任务页 /task/<job>；失败任务禁用入口并说明原因。
+  // 修复 B：审核工作台入口（任务历史一侧）。终态且有分析结果的任务可进入
+  // 审核台；失败任务禁用入口并说明原因。
   // -------------------------------------------------------------------------
   test("REGRESSION (fix B): history rows expose a review entry; done/review_required link out, failed is disabled", async ({
     page,
@@ -195,10 +195,10 @@ test.describe("History page (Task 8.2)", () => {
 
     const doneEntry = page.getByTestId("gbc-workbench-queue-review-job-done");
     await expect(doneEntry).toBeVisible();
-    await expect(doneEntry).toHaveAttribute("href", /\/task\/job-done/);
+    await expect(doneEntry).toHaveAttribute("href", /\/review\?job=job-done/);
 
     const reviewEntry = page.getByTestId("gbc-workbench-queue-review-job-review");
-    await expect(reviewEntry).toHaveAttribute("href", /\/task\/job-review/);
+    await expect(reviewEntry).toHaveAttribute("href", /\/review\?job=job-review/);
 
     // 失败任务：没有可复核的分析结果，入口禁用并说明原因
     const failedEntry = page.getByTestId("gbc-workbench-queue-review-job-error");

@@ -8,7 +8,7 @@ import { expect, test, type Page } from "../../app/node_modules/playwright/test"
  * 2. 反例：页面不出现 "3.8.1"（原型图设计稿占位版本号）；
  * 3. 反例：端点不可用时显示"未识别到"，不出现编造的版本号；
  * 4. 规则条目清单渲染（rule_id/标题/严重级别/适用范围）；
- * 5. 非管理员被拦（重定向 /viewer/gbc-ui-demo）；
+ * 5. 非管理员被拦（重定向 /workbench）；
  * 6. 版本留痕说明（历史任务版本去哪里看）。
  */
 
@@ -174,7 +174,7 @@ test.describe("Rules & versions page (Task 8.3)", () => {
     await page.goto("/rules");
 
     // 超时放宽原因见 quality-management.spec.ts 同名用例注释（dev-server 并行抢占）
-    await expect(page).toHaveURL(/\/viewer\/gbc-ui-demo/, { timeout: 15_000 });
+    await expect(page).toHaveURL(/\/workbench/, { timeout: 15_000 });
     await expect(page.getByTestId("gbc-rules-page")).toHaveCount(0);
   });
 
