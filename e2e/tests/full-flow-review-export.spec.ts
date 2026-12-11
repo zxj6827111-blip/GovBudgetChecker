@@ -4,14 +4,14 @@ import { expect, test } from "../../app/node_modules/playwright/test";
  * Task 15.3：关键流程 E2E —— 上传 → 等待 → 复核 → 导出。
  *
  * 为什么这条链要单独测：
- * 既有 e2e 分别覆盖了上传（gbc-ui-demo-upload）、报告动作（report-actions）、
+ * 既有 e2e 分别覆盖了上传（upload-center）、报告动作（report-actions）、
  * 安全头（security-headers），但**没有一条用例把"上传后等分析跑完、再复核、再导出"
  * 串起来**。这条链恰好是 PLAN 第 15 节 Gate 5「上传、处理、复核和导出流程可用」的
  * 验收对象，也是最容易在改动状态模型（M1 引入 review_required）时被打断的路径。
  *
  * 两条用例：
- * 1. 完整闭环：上传 → 轮询等待（processing → done）→ 确认问题 → 导出 PDF；
- * 2. 反例：终态是 review_required 时，界面必须显示"需人工复核"，
+ * 1. 完整闭环：上传（/upload）→ 队列轮询等待（/queue: processing → done）→ 复核工作台确认问题（/review）→ 导出 PDF；
+ * 2. 反例：终态是 review_required 时，界面必须显示"需要人工复核"，
  *    **不得**显示成"分析完成"——这正是整改前"虚假成功"的表现形式。
  */
 
@@ -46,6 +46,7 @@ function jobSummary(overrides: Record<string, unknown> = {}) {
     organization_id: organization.id,
     organization_name: organization.name,
     organization_level: "department",
+    merged_issue_total: 0,
     created_ts: "2026-08-27T01:00:00Z",
     updated_ts: "2026-08-27T01:00:00Z",
     ...overrides,
@@ -58,7 +59,17 @@ const finding = {
   severity: "high",
   title: "三公经费合计不等于分项之和",
   message: "合计 35.20 万元，分项之和 33.00 万元",
-  evidence: [{ page: 12, text: "合计 35.20，其中因公出国 10.00" }],
+  evidence_status: "complete",
+  evidence_verification: { status: "verified", source_identity_complete: true },
+  evidence: [
+    {
+      page: 12,
+      bbox: [100, 200, 400, 260],
+      text: "合计 35.20，其中因公出国 10.00",
+      location_level: "exact_span",
+      verification_status: "verified",
+    },
+  ],
   location: { page: 12 },
 };
 
@@ -66,15 +77,24 @@ test.describe("关键流程：上传 → 等待 → 复核 → 导出", () => {
   test("完成一次上传、等待分析结束、确认问题并导出 PDF", async ({ page }) => {
     test.setTimeout(120_000);
 
-    // 状态机：轮询前两次返回 processing，之后返回 done —— 用来验证界面真的在等
+    // 状态机：上传完成后先返回 processing（校验队列入口禁用），开放 finish 后轮询切换为 done
     let analysisStarted = false;
-    let jobsPolls = 0;
-    let runCalls = 0;
-    let workflowUpdates: Array<Record<string, unknown>> = [];
-    let downloadCalls = 0;
-    const POLLS_BEFORE_DONE = 2;
+    let allowFinish = false;
+    let jobsPollsAfterAllow = 0;
+    let uploadCalls = 0;
+    const workflowUpdates: Array<Record<string, unknown>> = [];
+    const workflowIssues: Record<string, Record<string, unknown>> = {};
 
-    const isFinished = () => analysisStarted && jobsPolls > POLLS_BEFORE_DONE;
+    const isFinished = () => analysisStarted && allowFinish && jobsPollsAfterAllow >= 1;
+
+    await page.addInitScript(() => {
+      const opened: string[] = [];
+      (window as unknown as { __openedUrls: string[] }).__openedUrls = opened;
+      window.open = ((url?: string | URL) => {
+        opened.push(String(url ?? ""));
+        return null;
+      }) as typeof window.open;
+    });
 
     await page.context().addCookies([sessionCookie]);
     await page.route("**/api/**", async (route) => {
@@ -88,28 +108,74 @@ test.describe("关键流程：上传 → 等待 → 复核 → 导出", () => {
       if (path === "/api/auth/me") {
         return json({ user: { username: "e2e-admin", is_admin: true } });
       }
+      if (path === "/api/health") {
+        return json({ status: "ok" });
+      }
+      if (path === "/api/config") {
+        return json({ max_upload_mb: 30, max_upload_pages: 800 });
+      }
       if (path === "/api/organizations") {
-        return json({ tree: [{ ...organization, children: [] }] });
+        return json({ tree: [{ ...organization, children: [] }], total: 1 });
       }
       if (path === "/api/organizations/list") {
         return json({ organizations: [organization], total: 1 });
       }
-      if (path === "/api/gbc-ui-demo/workflow") {
+      if (path === "/api/workflow") {
         if (method === "POST") {
-          workflowUpdates.push(request.postDataJSON() as Record<string, unknown>);
-          return json({ issues: {}, packages: [] });
+          const body = request.postDataJSON() as Record<string, unknown>;
+          workflowUpdates.push(body);
+          const issueId = String(body.issue_id ?? "");
+          if (issueId) {
+            workflowIssues[issueId] = {
+              issue_id: issueId,
+              job_id: String(body.job_id ?? ""),
+              status: String(body.status ?? ""),
+              note: typeof body.note === "string" ? body.note : null,
+            };
+          }
+          return json({ issues: workflowIssues, packages: [] });
         }
-        return json({ issues: {}, packages: [] });
+        return json({ issues: workflowIssues, packages: [] });
+      }
+      if (path === "/api/reviews") {
+        return json({
+          data: {
+            review_context: { available: true, slot_id: "slot-full-flow" },
+            review: {
+              slot_id: "slot-full-flow",
+              current_document_version_id: 101,
+              current_analysis: {
+                job_uuid: JOB_ID,
+                document_version_id: 101,
+                analysis_basis_token: `${JOB_ID}:1`,
+                completed: true,
+              },
+              current_session: {
+                review_session_id: "session-full-flow",
+                slot_id: "slot-full-flow",
+                document_version_id: 101,
+                analysis_job_uuid: JOB_ID,
+                analysis_basis_token: `${JOB_ID}:1`,
+                status: "in_progress",
+                started_by: "e2e-admin",
+              },
+              history: [],
+              completion_gate: { can_complete: false, blockers: [] },
+            },
+          },
+        });
       }
       if (path === "/api/jobs") {
         if (!analysisStarted) {
-          return json({ items: [], total: 0, limit: 500, offset: 0 });
+          return json([]);
         }
-        jobsPolls += 1;
+        if (allowFinish) {
+          jobsPollsAfterAllow += 1;
+        }
         const item = isFinished()
-          ? jobSummary({ status: "done", stage: "完成", progress: 100 })
+          ? jobSummary({ status: "done", stage: "完成", progress: 100, merged_issue_total: 1 })
           : jobSummary();
-        return json({ items: [item], total: 1, limit: 500, offset: 0 });
+        return json([item]);
       }
       if (path === "/api/documents/preflight" && method === "POST") {
         return json({
@@ -117,6 +183,7 @@ test.describe("关键流程：上传 → 等待 → 复核 → 导出", () => {
           report_year: 2026,
           doc_type: "dept_budget",
           report_kind: "budget",
+          page_count: 24,
           current: {
             organization_id: organization.id,
             organization_name: organization.name,
@@ -124,99 +191,101 @@ test.describe("关键流程：上传 → 等待 → 复核 → 导出", () => {
             confidence: 0.97,
             match_basis: "cover",
           },
+          suggestions: [],
         });
       }
       if (path === "/api/documents/upload" && method === "POST") {
-        return json({ job_id: JOB_ID });
+        uploadCalls += 1;
+        analysisStarted = true;
+        return json({ job_id: JOB_ID, analysis: { started: true, status: "started" } });
       }
-      if (path === `/api/documents/${JOB_ID}/run` && method === "POST") {
-        runCalls += 1;
+      if (path === `/api/analyze/${JOB_ID}` && method === "POST") {
         analysisStarted = true;
         return json({ job_id: JOB_ID, status: "started" });
       }
       if (path === `/api/jobs/${JOB_ID}`) {
         if (!isFinished()) {
-          // 分析中：还没有结果，界面不该显示任何问题
           return json(jobSummary());
         }
         return json({
-          ...jobSummary({ status: "done", stage: "完成", progress: 100 }),
+          ...jobSummary({ status: "done", stage: "完成", progress: 100, merged_issue_total: 1 }),
           analysis_conclusion: "findings_detected",
           page_coverage: 1.0,
           scanned_page_count: 0,
-          result: { rule_findings: [finding] },
+          result: {
+            rule_findings: [finding],
+            meta: { pages: 24 },
+          },
         });
       }
       if (path === `/api/jobs/${JOB_ID}/structured-ingest`) {
         return json({ status: "done", review_item_count: 0, review_items: [] });
       }
-      if (path === "/api/reports/download" && method === "GET") {
-        downloadCalls += 1;
-        expect(url.searchParams.get("job_id")).toBe(JOB_ID);
-        expect(url.searchParams.get("format")).toBe("pdf");
-        return route.fulfill({
-          status: 200,
-          contentType: "application/pdf",
-          headers: { "content-disposition": 'attachment; filename="full-flow.pdf"' },
-          body: "%PDF-1.4\n% e2e full flow\n%%EOF\n",
-        });
-      }
       if (path.startsWith("/api/files/")) {
         return route.fulfill({
           status: 200,
-          contentType: "image/png",
-          body: Buffer.from(
-            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=",
-            "base64",
-          ),
+          contentType: "image/svg+xml",
+          body: '<svg xmlns="http://www.w3.org/2000/svg" width="600" height="840"><rect width="100%" height="100%" fill="white"/></svg>',
         });
       }
       return json({});
     });
 
-    // ---- 第 1 步：上传 ----
-    await page.goto("/viewer/gbc-ui-demo");
-    await page.getByTestId("gbc-nav-upload").click();
-    await page.getByTestId("gbc-upload-open-batch").click();
-    await page.getByTestId("batch-upload-file-input").setInputFiles({
+    // ---- 第 1 步：正式上传中心上传并启动分析 ----
+    await page.goto("/upload");
+    await expect(page.getByTestId("gbc-upload-limit-hint")).toContainText("单个文件不超过", {
+      timeout: 15_000,
+    });
+    await page.getByTestId("gbc-upload-file-input").setInputFiles({
       name: FILENAME,
       mimeType: "application/pdf",
       buffer: Buffer.from("%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n", "utf-8"),
     });
-    await expect(page.getByTestId("batch-start")).toBeEnabled({ timeout: 20_000 });
-    await page.getByTestId("batch-start").click();
-    await expect(page.getByTestId("batch-upload-modal")).toBeHidden({ timeout: 30_000 });
-    expect(runCalls).toBe(1);
+    const row = page.locator('[data-testid^="gbc-upload-file-row-"]').first();
+    await expect(row).toContainText("校验通过", { timeout: 15_000 });
+    await expect(page.getByTestId("gbc-upload-submit")).toBeEnabled({ timeout: 15_000 });
+    await page.getByTestId("gbc-upload-submit").click();
 
-    // ---- 第 2 步：等待分析结束 ----
-    // 详情页已打开，但分析未完成时不能出现任何问题条目（反例断言：
-    // 若此时就显示问题，说明界面在拿旧数据或伪造结果）
-    await expect(page.getByTestId("gbc-detail-export")).toBeVisible({ timeout: 30_000 });
-    await expect(page.getByText(RULE_ID, { exact: false })).toHaveCount(0);
+    await expect(page).toHaveURL(new RegExp(`/queue\\?job=${JOB_ID}`), { timeout: 30_000 });
+    expect(uploadCalls).toBe(1);
 
-    // 界面每 5s 轮询一次；轮询到 done 之后问题才会出现。
-    // 这一步同时证明"等待"不是靠固定 sleep，而是真的跟着状态变化走。
-    await expect(page.getByText(RULE_ID, { exact: false }).first()).toBeVisible({
+    // ---- 第 2 步：队列页等待分析结束（反例：processing 时不得进入复核）----
+    const reviewEntry = page.getByTestId(`gbc-workbench-queue-review-${JOB_ID}`);
+    await expect(reviewEntry).toBeVisible({ timeout: 20_000 });
+    await expect(reviewEntry).toBeDisabled();
+
+    allowFinish = true;
+    await expect(reviewEntry).toHaveAttribute("href", new RegExp(`/review\\?job=${JOB_ID}`), {
       timeout: 60_000,
     });
-    expect(jobsPolls).toBeGreaterThan(POLLS_BEFORE_DONE);
+    expect(jobsPollsAfterAllow).toBeGreaterThanOrEqual(1);
 
-    // ---- 第 3 步：复核（确认问题）----
-    await page.getByTestId("gbc-detail-confirm").click();
-    await expect
-      .poll(() => workflowUpdates.length, { timeout: 20_000 })
-      .toBeGreaterThan(0);
+    // ---- 第 3 步：进入复核工作台确认问题 ----
+    await reviewEntry.click();
+    await expect(page.getByTestId("gbc-review-workbench-page")).toBeVisible({ timeout: 20_000 });
+    const issueRow = page.getByTestId("gbc-review-issue-card-FIN-FULL-1");
+    await expect(issueRow).toBeVisible({ timeout: 20_000 });
+    if ((await issueRow.getAttribute("aria-expanded")) !== "true") {
+      await issueRow.click();
+    }
+    await expect(page.getByTestId("gbc-review-issue-detail")).toContainText(RULE_ID);
+
+    await page.getByTestId("gbc-review-issue-confirm-FIN-FULL-1").click();
+    await expect.poll(() => workflowUpdates.length, { timeout: 20_000 }).toBeGreaterThan(0);
     const update = workflowUpdates[0];
     expect(update.action).toBe("update_issue");
     expect(update.job_id).toBe(JOB_ID);
+    expect(update.issue_id).toBe("FIN-FULL-1");
     expect(update.status).toBe("confirmed");
 
-    // ---- 第 4 步：导出 PDF ----
-    const downloadPromise = page.waitForEvent("download");
-    await page.getByTestId("gbc-detail-export").click();
-    const download = await downloadPromise;
-    expect(download.suggestedFilename()).toContain("report.pdf");
-    await expect.poll(() => downloadCalls, { timeout: 20_000 }).toBe(1);
+    // ---- 第 4 步：从复核工作台导出 PDF ----
+    await page.getByTestId("gbc-review-tab-more").click();
+    await page.getByTestId("gbc-review-export").click();
+    await expect
+      .poll(() => page.evaluate(() => (window as unknown as { __openedUrls: string[] }).__openedUrls ?? []), {
+        timeout: 15_000,
+      })
+      .toEqual([expect.stringMatching(new RegExp(`/api/reports/download\\?job_id=${JOB_ID}&format=pdf`))]);
   });
 
   test("终态 review_required 必须显示为需要人工复核，而不是分析完成", async ({ page }) => {

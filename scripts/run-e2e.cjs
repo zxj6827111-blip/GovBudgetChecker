@@ -18,11 +18,8 @@ const readyURL = new URL("/e2e/batch-upload", parsedBaseURL).toString();
 // 路径来源：e2e/tests/**/*.spec.ts 里的 page.goto()。
 const WARMUP_PATHS = [
   "/e2e/batch-upload",
-  "/viewer/gbc-ui-demo",
   "/task/job-001",
   "/department/dept-001",
-  "/viewer/gbc-ui-demo?page=settings",
-  "/viewer/gbc-ui-demo?page=settings&section=organization",
   "/login",
   "/dev/ui-preview",
   "/workbench",

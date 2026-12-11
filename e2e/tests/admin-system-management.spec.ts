@@ -320,11 +320,6 @@ async function installAdminMocks(page: Page, state: AdminState) {
       return;
     }
 
-    if (path === "/api/gbc-ui-demo/workflow" && method === "GET") {
-      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ issues: {}, packages: [] }) });
-      return;
-    }
-
     if (path === "/api/jobs/reanalyze-all" && method === "POST") {
       state.reanalyzeAllBodies.push(req.postDataJSON() as Record<string, unknown>);
       await route.fulfill({
@@ -487,7 +482,7 @@ async function installAdminMocks(page: Page, state: AdminState) {
 async function openSettings(page: Page, state: AdminState) {
   await page.context().addCookies([sessionCookie]);
   await installAdminMocks(page, state);
-  await page.goto("/viewer/gbc-ui-demo?page=settings");
+  await page.goto("/settings");
   await expect(page.getByTestId("admin-system-management")).toBeVisible({ timeout: 20_000 });
 }
 
